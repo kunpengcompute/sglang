@@ -114,11 +114,24 @@ bash update.sh kernel
 
 ### 2. 执行 NUMA 副本复制
 
+全量打包会先清理旧 `dist`，再自动复制；手动更新 tp0 后，不能直接在已有副本上重复运行复制脚本。脚本使用 `cp -r`，目标目录已存在时会把 tp0 嵌套复制到目标下，原有 `_internal` 仍然保留旧文件。
+
+手动重新分发前，先停止使用这些副本的服务。在 `scripts/cpu_kunpeng/pyinstall` 目录确认更新后的 tp0 已就绪，且没有待重命名的 `dist/sglang_server`，然后将旧 tp1～tp15 移到独立备份目录，再复制：
+
 ```bash
+test -d dist/sglang_server_tp0 || exit 1
+test ! -e dist/sglang_server || exit 1
+backup_dir="$(mktemp -d ./numa-backup.XXXXXX)" || exit 1
+for i in $(seq 1 15); do
+    replica="dist/sglang_server_tp$i"
+    if [ -e "$replica" ]; then
+        mv "$replica" "$backup_dir/" || exit 1
+    fi
+done
 bash numa_duplication.sh
 ```
 
-该脚本将 `dist/sglang_server` 重命名为 `dist/sglang_server_tp0`，然后复制出 `sglang_server_tp1` ~ `sglang_server_tp15` 共 16 份。
+该流程保留 tp0 作为复制源，旧副本留在 `$backup_dir` 指向的备份目录中（可用 `echo "$backup_dir"` 查看路径）。确认重新启动正常后，再按需处理备份。若 `dist/sglang_server` 仍存在，请先核对打包产物状态，或重新全量打包，不要混用两套源目录。
 
 > `pyinstall.sh` 末尾已自动调用 `numa_duplication.sh`，全量打包后无需手动执行。
 
@@ -131,7 +144,7 @@ bash numa_duplication.sh
 | 首次部署 | 配置 `env.sh` → `bash pyinstall.sh` | 较长 |
 | 修改了 `.py` 源码 | 直接调用 `launch.sh`（自动增量更新）或 `bash update.sh` | 较短 |
 | 新增/升级了 pip 依赖 | `bash pyinstall.sh` 全量打包 | 较长 |
-| 只想重新分发 NUMA 副本 | `bash numa_duplication.sh` | 较短 |
+| 只想重新分发 NUMA 副本 | 停止服务、备份旧副本，再按第三节复制 | 较短 |
 
 ---
 
