@@ -20,7 +20,7 @@ pyinstall/
 
 ### 1. 配置环境变量
 
-编辑 `scripts/cpu_kunpeng/env.sh`，按实际环境设置以下路径：
+在 `scripts/cpu_kunpeng/runtime/.user_env_base.sh` 中设置本机路径（文件不存在时新建）。`env.sh` 会先加载 `runtime/env_base.sh` 的默认值，再加载此覆盖文件；不要只在调用前导出路径，否则部分变量会被默认值覆盖。
 
 | 变量 | 说明 |
 |---|---|
@@ -40,6 +40,8 @@ export HPCKIT_PATH="/path/to/HPCKit_26.0.RC1/HPCKit"
 export OpenBLAS_PATH="/path/to/openblas"
 export KUTACC_PATH="/path/to/kutacc/kutacc-630"
 export SGLANG_PATH="/path/to/sglang/sglang-0.5.11-open"
+export CONDA_BASE_PATH="/path/to/conda"
+export CONDA_ENV_NAME="sglang"
 export CONDA_ENV_PATH="$CONDA_BASE_PATH/envs/$CONDA_ENV_NAME"
 export PYINSTALL_PATH="$SGLANG_PATH/scripts/cpu_kunpeng/pyinstall"
 ```
@@ -60,7 +62,7 @@ bash pyinstall.sh
 ```
 
 `pyinstall.sh` 会依次完成：
-1. 读取 `env.sh` 中的环境变量
+1. 通过 `source ../env.sh router` 加载基础配置、本地覆盖文件与工具链/Conda 环境
 2. 生成 `sglang_server.spec`（包括依赖的 `.so` 库、数据文件、hidden-import）
 3. 自动修改 spec 将 `sglang`/`sgl_kernel` 移出 PYZ（确保更新时可直接替换源码）
 4. 执行 `pyinstaller` 全量打包
@@ -86,20 +88,23 @@ bash launch.sh native
 
 `runtime/launch_cluster.sh` 中的自动更新逻辑（`bash ./pyinstall/update.sh`）会直接拷贝最新源码覆盖各 NUMA 副本的 `_internal` 目录，**无需重新执行 PyInstaller**，速度远快于全量打包。
 
-也可以手动执行增量更新：
+也可以手动执行增量更新。与全量打包不同，`update.sh` 不会自行加载 `env.sh`，需先在同一 shell 中加载环境：
 
 ```bash
-# 更新所有（sglang + sgl_kernel）
+cd scripts/cpu_kunpeng/pyinstall
+source ../env.sh router
+
+# 更新所有（sglang + sgl_kernel + torch）
 bash update.sh
 
-# 只更新 sglang 源码
+# 选择更新 sglang（公共依赖库仍按变更检测更新）
 bash update.sh sglang
 
-# 只更新 sgl_kernel 源码
+# 选择更新 sgl_kernel（公共依赖库仍按变更检测更新）
 bash update.sh kernel
 ```
 
-> **注意**：增量更新只替换 Python 源码（`.py` 文件）。如果依赖库发生变化（如 PyTorch、Triton 升级），仍需重新执行 `pyinstall.sh` 全量打包或手动更新。
+> **注意**：增量更新并非仅替换 `.py`。默认模式更新 `sglang`、`sgl_kernel`、`torch` 目录及 torch 的 dist-info；各模式还会按变更检测更新 KUTACC/KUPL 动态库，启用 KUCCL 时也会更新其库和包装模块。新增依赖或打包资源变化仍需重新全量打包。更新前应停止使用这些产物的服务，避免运行中替换依赖。
 
 ---
 
@@ -128,7 +133,7 @@ bash numa_duplication.sh
 
 | 场景 | 操作 | 耗时 |
 |---|---|---|
-| 首次部署 | 配置 `env.sh` → `bash pyinstall.sh` | 较长 |
+| 首次部署 | 配置 `runtime/.user_env_base.sh` → `bash pyinstall.sh` | 较长 |
 | 修改了 `.py` 源码 | 直接调用 `launch.sh`（自动增量更新）或 `bash update.sh` | 较短 |
 | 新增/升级了 pip 依赖 | `bash pyinstall.sh` 全量打包 | 较长 |
 | 只想重新分发 NUMA 副本 | `bash numa_duplication.sh` | 较短 |
