@@ -181,7 +181,32 @@ sh launch.sh all
 
 ### 3.3 非DeepSeek模型使用
 
-使用非DeepSeek模型时，需要注释掉`srt/models/registry.py`中第99\~114行的条件判断，这段逻辑会跳过白名单之外模型依赖的加载，其目的是提升启动加载速度。也可以将条件判断的值改成具体所用模型对应的值，例如`sglang.srt.models.qwen3`。当前白名单已包含DeepSeek系列与GLM-5.3（`sglang.srt.models.glm4_moe`，见3.2节，无需修改）；Qwen3.5系列（`qwen3_5`/`qwen3_5_mtp`）可通过设置`SGLANG_KUNPENG_QWEN=1`放行，Qwen3.8单节点部署请参考[Qwen3.8部署指南](docs/kunpeng/Qwen3.8_README.md)。
+启用`SGLANG_USE_CPU_920F`时，`python/sglang/srt/models/registry.py`中的`import_model_classes`按模块名过滤模型。当前白名单已包含DeepSeek系列与GLM-5.3（`sglang.srt.models.glm4_moe`，见3.2节，无需修改）；Qwen3.5系列（`qwen3_5`/`qwen3_5_mtp`）可通过设置`SGLANG_KUNPENG_QWEN=1`放行，Qwen3.8单节点部署请参考[Qwen3.8部署指南](docs/kunpeng/Qwen3.8_README.md)。
+
+对于其他已适配模型，可在该函数的过滤条件中为其完整模块名添加例外，并保留现有分支。例如精确放行Qwen3，不改变Qwen3.5的环境变量控制：
+
+```python
+if (
+    envs.SGLANG_USE_CPU_920F.get()
+    and name != "sglang.srt.models.qwen3"
+    and not any(
+        allowed in name
+        for allowed in (
+            # DeepSeek family (incl. V3.2 DSA) plus the DSA GLM MoE
+            # (GlmMoeDsaForCausalLM reuses the DeepseekV2 stack).
+            "sglang.srt.models.deepseek",
+            "sglang.srt.models.glm4_moe",
+        )
+    )
+    and not (
+        name.endswith((".qwen3_5", ".qwen3_5_mtp"))
+        and os.environ.get("SGLANG_KUNPENG_QWEN") == "1"
+    )
+):
+    continue
+```
+
+请按函数及完整条件块定位修改，不要注释固定行号范围，以免留下未闭合的括号或孤立的`continue`。示例保留了原有Qwen3.5环境变量分支；修改仅影响模块注册，模型仍需具备对应的鲲鹏适配实现。
 
 ### 3.4 部署模式
 
