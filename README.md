@@ -151,7 +151,7 @@ python split_weights_glm5.py --moe \
 
 - `q_a_proj` + `kv_a_proj_with_mqa`融合为`fused_qkv_a_proj_with_mqa`，并按`--socket_tp_size`（默认8）沿dim0切分。
 - DSA indexer投影默认跟随模型侧attention-TP切分（`indexer.wq_b`沿dim0切分；`indexer.wk` / `indexer.weights_proj`沿dim1切分）。如需改为在每个rank上复制，请传入`--replicate-indexer`并在服务侧设置`SGLANG_KUNPENG_DISABLE_INDEXER_TP_SPLIT=1`。
-- 无scale的bf16张量（`kv_b_proj`、`indexer.wk`、`weights_proj`、`lm_head`、embedding等）原样拷贝。
+- bf16张量无需scale，但仍按模块的并行规则处理：`kv_b_proj`沿dim0切分，indexer投影遵循上一条的切分或复制设置；`lm_head`、embedding等未走并行切分分支的张量才复制到各rank。
 - 源分片为标准safetensors时，MoE专家走字节级快速路径（sendfile）；专家输出布局与DeepSeek脚本一致（`experts/layer_L/expert_E.safetensors`，`w13_weight` = 融合后的`[gate; up]`）。
 
 **2. 配置**
