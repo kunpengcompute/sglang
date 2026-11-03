@@ -31,7 +31,7 @@ cd "$SCRIPT_DIR"
 
 # Source config for the specified role (+ optional instance)
 # Exports NODE_IPS_LIST, CONDA_ACTIVATE_CMD, WORLD_SIZE, etc.
-SKIP_CONDA=1 source ./env.sh "$ROLE" "$INSTANCE"
+SKIP_CONDA=1 source ./env.sh "$ROLE" "$INSTANCE" || exit 1
 
 # HiCache tp0-bcast leaves a POSIX shm segment (sgk_hicache_bcast_*) on each
 # node. It is created lazily at the first prefetch and never unlinked, so it
