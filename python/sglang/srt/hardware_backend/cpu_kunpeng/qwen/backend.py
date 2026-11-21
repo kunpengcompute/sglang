@@ -589,6 +589,8 @@ def prepare_gqa_swap(runner):
 def _prepare_gqa_kv(layer, fb, k, v, loc, save_kv_cache, requests, lengths):
     """Keep DDR authoritative and mirror new rows only after swap-in waits."""
     owner = fb.token_to_kv_pool
+    dim = layer.qk_head_dim
+    kv_width = layer.tp_k_head_num * dim
     key = owner.get_key_buffer(layer.layer_id)
     value = owner.get_value_buffer(layer.layer_id)
     manager = gqa_swap_manager()
@@ -601,15 +603,15 @@ def _prepare_gqa_kv(layer, fb, k, v, loc, save_kv_cache, requests, lengths):
     else:
         kb, vb = key, value
     if save_kv_cache:
-        cache_k = contiguous(k.reshape(-1, 256))
-        cache_v = contiguous(v.reshape(-1, 256))
+        cache_k = contiguous(k.reshape(-1, kv_width))
+        cache_v = contiguous(v.reshape(-1, kv_width))
         # Synchronous DDR stores cover speculative tails, acceptance rollback,
         # slot reuse and PD sends; there is no deferred SDMA write-back state.
-        ops.set_kv_buffer_kunpeng(key.view(-1, 256), loc, cache_k, profile_name="set_kv_buffer_kunpeng@main_kv_ddr_k")
-        ops.set_kv_buffer_kunpeng(value.view(-1, 256), loc, cache_v, profile_name="set_kv_buffer_kunpeng@main_kv_ddr_v")
+        ops.set_kv_buffer_kunpeng(key.view(-1, kv_width), loc, cache_k, profile_name="set_kv_buffer_kunpeng@main_kv_ddr_k")
+        ops.set_kv_buffer_kunpeng(value.view(-1, kv_width), loc, cache_v, profile_name="set_kv_buffer_kunpeng@main_kv_ddr_v")
         if manager is not None:
-            ops.set_kv_buffer_kunpeng(kb.view(-1, 256), loc, cache_k, profile_name="set_kv_buffer_kunpeng@main_kv_hbw_k")
-            ops.set_kv_buffer_kunpeng(vb.view(-1, 256), loc, cache_v, profile_name="set_kv_buffer_kunpeng@main_kv_hbw_v")
+            ops.set_kv_buffer_kunpeng(kb.view(-1, kv_width), loc, cache_k, profile_name="set_kv_buffer_kunpeng@main_kv_hbw_k")
+            ops.set_kv_buffer_kunpeng(vb.view(-1, kv_width), loc, cache_v, profile_name="set_kv_buffer_kunpeng@main_kv_hbw_v")
     if manager is not None:
         # Publish only after copy wait AND all fresh DDR/HBW stores completed.
         manager.commit_draft_mirror_reuse(
@@ -644,6 +646,7 @@ class QwenAttention:
         if loc is not None and loc.numel() > tokens:
             _note_draft_extend_clip(tokens, loc, fb.extend_seq_lens)
             loc = loc[:tokens]
+        dim = layer.qk_head_dim
         # The provider precomputes the ragged mapping; the ordinary eager path
         # has no binding and derives it here.
         ragged = getattr(fb, "_draft_extend_ragged", None)
@@ -653,7 +656,7 @@ class QwenAttention:
         kb, vb = _prepare_gqa_kv(
             layer, fb, k, v, loc, save_kv_cache, requests, lengths
         )
-        query = q.reshape(-1, layer.tp_q_head_num, 256).contiguous()
+        query = q.reshape(-1, layer.tp_q_head_num, dim).contiguous()
         _prefetch_gqa_kv_before_attention(layer, fb)
         output = rowwise_gqa(
             query,
@@ -665,9 +668,10 @@ class QwenAttention:
             float(layer.scaling),
         )
         _prefetch_gqa_kv(layer, fb)
-        return output.reshape(-1, layer.tp_q_head_num * 256)
+        return output.reshape(-1, layer.tp_q_head_num * dim)
 
     def forward_verify(self, q, k, v, layer, fb, save_kv_cache=True):
+        dim = layer.qk_head_dim
         steps = fb.spec_info.draft_token_num
         requests = getattr(fb.spec_info, "_kunpeng_verify_requests", None)
         lengths = getattr(fb.spec_info, "_kunpeng_verify_lengths", None)
@@ -683,7 +687,7 @@ class QwenAttention:
         kb, vb = _prepare_gqa_kv(
             layer, fb, k, v, fb.out_cache_loc, save_kv_cache, requests, lengths
         )
-        query = contiguous(q.reshape(-1, layer.tp_q_head_num, 256))
+        query = contiguous(q.reshape(-1, layer.tp_q_head_num, dim))
         _prefetch_gqa_kv_before_attention(layer, fb)
         output = rowwise_gqa(
             query,
@@ -695,16 +699,17 @@ class QwenAttention:
             float(layer.scaling),
         )
         _prefetch_gqa_kv(layer, fb)
-        return output.reshape(-1, layer.tp_q_head_num * 256)
+        return output.reshape(-1, layer.tp_q_head_num * dim)
 
     def forward_decode(self, q, k, v, layer, fb, save_kv_cache=True):
         # Reject unsupported geometry before the first persistent KV write.
+        dim = layer.qk_head_dim
         get_capabilities().require_decode(fb.batch_size, fb.input_ids.numel())
         kb, vb = _prepare_gqa_kv(
             layer, fb, k, v, fb.out_cache_loc, save_kv_cache,
             fb.req_pool_indices, fb.seq_lens
         )
-        query = contiguous(q.reshape(-1, layer.tp_q_head_num, 256))
+        query = contiguous(q.reshape(-1, layer.tp_q_head_num, dim))
         _prefetch_gqa_kv_before_attention(layer, fb)
         output = rowwise_gqa(
             query,
@@ -716,7 +721,7 @@ class QwenAttention:
             float(layer.scaling),
         )
         _prefetch_gqa_kv(layer, fb)
-        return output.reshape(-1, layer.tp_q_head_num * 256)
+        return output.reshape(-1, layer.tp_q_head_num * dim)
 
 
 def compact_weight_loaders(module):

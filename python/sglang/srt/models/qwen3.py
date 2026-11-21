@@ -31,7 +31,14 @@ from sglang.srt.models.qwen2 import Qwen2MLP as Qwen3MLP
 from sglang.srt.models.qwen2 import Qwen2Model
 from sglang.srt.models.utils import apply_qk_norm
 from sglang.srt.server_args import get_global_server_args
-from sglang.srt.utils import add_prefix, get_bool_env_var, is_cuda, is_hip, is_npu
+from sglang.srt.utils import (
+    add_prefix,
+    get_bool_env_var,
+    is_cpu_920f,
+    is_cuda,
+    is_hip,
+    is_npu,
+)
 
 Qwen3Config = None
 
@@ -368,6 +375,14 @@ class Qwen3DecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps, **norm_kwargs
         )
 
+        if is_cpu_920f():
+            # LayerCommunicator only folds RMSNorm into the int8 quantized
+            # tuple for DeepSeek-style models. Qwen3 dense keeps bf16
+            # activations (its attention consumes a plain tensor), so mark
+            # the norms as Qwen-family to take the plain fused-add path.
+            self.input_layernorm._kunpeng_qwen = True
+            self.post_attention_layernorm._kunpeng_qwen = True
+
         self.layer_scatter_modes = LayerScatterModes.init_new(
             layer_id=layer_id,
             num_layers=config.num_hidden_layers,
@@ -500,6 +515,21 @@ class Qwen3ForCausalLM(nn.Module):
 
         # For EAGLE3 support
         self.capture_aux_hidden_states = False
+
+        if is_cpu_920f():
+            # The generic 920F packed-bf16 lm_head kernel produces incorrect
+            # logits for dense Qwen3; use the plain bf16 matmul path instead.
+            # Logits must stay bf16 because argmax_kunpeng requires bf16.
+            self.lm_head._cpu_lm_head_bypass_packed = True
+
+            from sglang.srt.hardware_backend.cpu_kunpeng.qwen import (
+                enabled as kunpeng_qwen_enabled,
+            )
+
+            if kunpeng_qwen_enabled():
+                # Enter the Kunpeng CPU attention backend instead of falling
+                # back to torch_native for this dense GQA model.
+                self._kunpeng_dense_gqa = True
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.get_input_embeddings()

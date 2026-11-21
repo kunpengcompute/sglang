@@ -28,8 +28,9 @@ from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
 )
+from sglang.srt.utils import cpu_has_amx_support, set_weight_attrs
 
-from .gptq import GPTQConfig
+from .gptq import GPTQConfig, GPTQLinearMethod, unpack_from_int32
 
 
 class CPUGPTQConfig(GPTQConfig):
@@ -47,10 +48,19 @@ class CPUGPTQConfig(GPTQConfig):
         from sglang.srt.layers.moe.fused_moe_triton import FusedMoE
 
         if isinstance(layer, FusedMoE):
+            if not cpu_has_amx_support():
+                raise NotImplementedError(
+                    "GPTQ MoE is only supported on CPUs with Intel AMX; "
+                    "use gptq_marlin or another MoE-capable quantization."
+                )
             return GPTQMoEIntelAMXMethod(self)
 
         if isinstance(layer, LinearBase):
-            return GPTQLinearIntelAMXMethod(self)
+            if cpu_has_amx_support():
+                return GPTQLinearIntelAMXMethod(self)
+            # CPUs without AMX (e.g. Kunpeng 920F) have no GPTQ GEMM kernel,
+            # so dequantize once after loading and use a plain matmul.
+            return GPTQLinearCPUMethod(self)
 
 
 class GPTQLinearIntelAMXMethod(LinearMethodBase):
@@ -190,6 +200,88 @@ class GPTQLinearIntelAMXMethod(LinearMethodBase):
             layer.scales,
             bias,
         )
+
+
+class GPTQLinearCPUMethod(GPTQLinearMethod):
+    """GPTQ linear for CPUs without Intel AMX (e.g. Kunpeng 920F).
+
+    The packed checkpoint is loaded exactly like the generic GPTQ path, then
+    dequantized once into a regular ``weight`` in ``params_dtype``.  Forward
+    uses a plain matmul, so no exllama/Marlin/AMX kernel is required.
+    """
+
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs,
+    ):
+        super().create_weights(
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            **extra_weight_attrs,
+        )
+        # The fused linear weight loaders read ``param.pack_factor`` while the
+        # packed parameter classes only expose ``packed_factor``. Mirror the
+        # NPU GPTQ method so QKV/merged column loading can divide the shards.
+        set_weight_attrs(layer.qzeros, {"pack_factor": self.quant_config.pack_factor})
+        set_weight_attrs(layer.qweight, {"pack_factor": self.quant_config.pack_factor})
+        # g_idx has no output_dim and is identical across TP shards.
+        set_weight_attrs(layer.g_idx, {"ignore_warning": True})
+
+    def _dequantize_weight(self, layer: torch.nn.Module) -> torch.Tensor:
+        bits = self.quant_config.weight_bits
+        # qweight: [input / pack, output], packed along the input dim.
+        q = unpack_from_int32(layer.qweight.data, bits, packed_dim=0)
+        # qzeros: [groups, output / pack], packed along the output dim.
+        z = unpack_from_int32(layer.qzeros.data, bits, packed_dim=1)
+        z = z.to(torch.int32)
+        if not self.use_v2_format:
+            z += 1
+
+        scales = layer.scales.data
+        if self.quant_config.desc_act:
+            g_idx = layer.g_idx.data.to(z.device)
+            z = z.index_select(0, g_idx)
+            s = scales.index_select(0, g_idx.to(scales.device))
+        else:
+            group_size = self.quant_config.group_size
+            if group_size == -1:
+                group_size = q.shape[0]
+            z = z.repeat_interleave(group_size, dim=0)
+            s = scales.repeat_interleave(group_size, dim=0)
+            if z.shape[0] < q.shape[0]:
+                raise ValueError(
+                    f"GPTQ dequant group mismatch: {z.shape[0]} rows of "
+                    f"zeros/scales for {q.shape[0]} weight rows."
+                )
+            z = z[: q.shape[0]]
+            s = s[: q.shape[0]]
+
+        weight = (q.to(torch.float32) - z.to(torch.float32)) * s.to(torch.float32)
+        # [input, output] -> [output, input] for F.linear.
+        return weight.to(scales.dtype).t().contiguous()
+
+    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        weight = self._dequantize_weight(layer)
+        layer.weight = torch.nn.Parameter(weight, requires_grad=False)
+        del layer.qweight, layer.qzeros, layer.scales, layer.g_idx
+
+    def apply(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        return torch.nn.functional.linear(x, layer.weight, bias)
 
 
 class GPTQMoEIntelAMXMethod(FusedMoEMethodBase):

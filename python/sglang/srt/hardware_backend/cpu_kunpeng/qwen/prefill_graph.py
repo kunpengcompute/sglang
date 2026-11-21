@@ -417,13 +417,13 @@ def validate_extend_metadata(qsl, indices, slots):
     ops.qwen_validate_extend_metadata(qsl, indices, slots)
 
 
-def resources():
+def resources(heads=2, dim=256):
     from .prefill import _shared_flash_workspace
 
     maximum = int(os.environ["SGLANG_KUNPENG_MAX_SEQ_LEN"])
     chunk = int(os.environ.get("SGLANG_KUNPENG_MAX_CUR_LEN", "4096"))
     assert chunk >= get_capabilities().prefill_max_tokens
-    return _shared_flash_workspace(maximum, chunk, 2, 256)
+    return _shared_flash_workspace(maximum, chunk, heads, dim)
 
 
 def _conv_window_view_supported(windows):
@@ -521,11 +521,12 @@ def forward_attention(q, k, v, layer, fb, save_kv_cache):
     assert reason is None or reason == "mamba_state_tracking", reason
     register()
     heads, dim = layer.tp_q_head_num, layer.qk_head_dim
-    assert heads == 2 and dim == layer.v_head_dim == 256
+    kv_heads = layer.tp_k_head_num
+    assert heads > 0 and dim > 0 and kv_heads > 0 and heads % kv_heads == 0
     assert not layer.is_cross_attention
     keys = fb.token_to_kv_pool.get_key_buffer(layer.layer_id)
     values = fb.token_to_kv_pool.get_value_buffer(layer.layer_id)
-    qbuf, packed_k, packed_v, outbuf, scratch = resources()
+    qbuf, packed_k, packed_v, outbuf, scratch = resources(heads, dim)
     # Validate the entire batch before either KV store. The shared node below
     # only reads KV and serially reuses the existing packed workspace.
     ops.qwen_validate_prefill_kv(
@@ -535,12 +536,13 @@ def forward_attention(q, k, v, layer, fb, save_kv_cache):
         bool(save_kv_cache),
     )
     if save_kv_cache:
+        kv_width = kv_heads * dim
         ops.set_kv_buffer_kunpeng(
-            keys.view(-1, dim), fb.out_cache_loc, contiguous(k.reshape(-1, dim)),
+            keys.view(-1, kv_width), fb.out_cache_loc, contiguous(k.reshape(-1, kv_width)),
             profile_name="set_kv_buffer_kunpeng@main_kv_ddr_k",
         )
         ops.set_kv_buffer_kunpeng(
-            values.view(-1, dim), fb.out_cache_loc, contiguous(v.reshape(-1, dim)),
+            values.view(-1, kv_width), fb.out_cache_loc, contiguous(v.reshape(-1, kv_width)),
             profile_name="set_kv_buffer_kunpeng@main_kv_ddr_v",
         )
     query = contiguous(q.reshape(-1, heads, dim))

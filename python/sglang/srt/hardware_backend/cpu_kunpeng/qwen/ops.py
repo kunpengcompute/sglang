@@ -117,6 +117,13 @@ def register_primitives():
             + [ctypes.c_float, ctypes.c_void_p, ctypes.c_int64]
         )
         fn.restype = ctypes.c_int
+    dense_gqa = gqa.qwen36_gqa_decode_dense_bf16_with_workspace
+    dense_gqa.argtypes = (
+        [ctypes.c_void_p] * 6
+        + [ctypes.c_int64] * 6
+        + [ctypes.c_float, ctypes.c_void_p, ctypes.c_int64]
+    )
+    dense_gqa.restype = ctypes.c_int
     for name, symbol in [
         ("qwen_gdn_decode", "qwen_graph_gdn_dispatch"),
         ("qwen_gdn_verify", "qwen_graph_gdn_verify_dispatch"),
@@ -378,36 +385,66 @@ def register_primitives():
     def gqa_shape(q, k, v, table, requests, lengths, scale):
         return [
             (tuple(q.shape), q.dtype),
-            ((q.shape[1] * (table.shape[1] + 256),), torch.float32),
+            ((q.shape[1] * (table.shape[1] + q.shape[2]),), torch.float32),
         ]
 
     def gqa_eager(q, k, v, table, requests, lengths, scale):
         output = torch.empty_like(q)
-        scratch = torch.empty(q.shape[1] * (table.shape[1] + 256), dtype=torch.float32)
+        heads, dim, kv_heads = q.shape[1], q.shape[2], k.shape[1]
+        assert q.shape[2] == k.shape[2] == v.shape[2]
+        assert k.shape[1] == v.shape[1] == kv_heads
+        scratch = torch.empty(
+            heads * (table.shape[1] + dim), dtype=torch.float32
+        )
         validate_workspace(scratch, (q, k, v, table, requests, lengths, output))
+        dense = not (dim == 256 and kv_heads == 1 and heads in (2, 6))
+        pv_offset = heads * table.shape[1] * 4
+        pv_numel = heads * dim
         for row in range(q.shape[0]):
             length = int(lengths[row])
             idx = table[int(requests[row]), :length].contiguous()
-            fn = (
-                gqa.qwen36_gqa_decode_bf16_parallel_with_workspace
-                if length >= 384
-                else gqa.qwen36_gqa_decode_bf16_serial_with_workspace
-            )
-            rc = fn(
-                q[row].data_ptr(),
-                k.data_ptr(),
-                v.data_ptr(),
-                idx.data_ptr(),
-                output[row].data_ptr(),
-                scratch.data_ptr(),
-                length,
-                k.shape[0],
-                q.shape[1],
-                q.shape[2],
-                scale,
-                scratch.data_ptr() + q.shape[1] * table.shape[1] * 4,
-                q.shape[1] * 256,
-            )
+            if dense:
+                fn = gqa.qwen36_gqa_decode_dense_bf16_with_workspace
+            else:
+                fn = (
+                    gqa.qwen36_gqa_decode_bf16_parallel_with_workspace
+                    if length >= 384
+                    else gqa.qwen36_gqa_decode_bf16_serial_with_workspace
+                )
+            if dense:
+                rc = fn(
+                    q[row].data_ptr(),
+                    k.data_ptr(),
+                    v.data_ptr(),
+                    idx.data_ptr(),
+                    output[row].data_ptr(),
+                    scratch.data_ptr(),
+                    length,
+                    k.shape[0],
+                    heads,
+                    kv_heads,
+                    dim,
+                    k.stride(0),
+                    scale,
+                    scratch.data_ptr() + pv_offset,
+                    pv_numel,
+                )
+            else:
+                rc = fn(
+                    q[row].data_ptr(),
+                    k.data_ptr(),
+                    v.data_ptr(),
+                    idx.data_ptr(),
+                    output[row].data_ptr(),
+                    scratch.data_ptr(),
+                    length,
+                    k.shape[0],
+                    heads,
+                    dim,
+                    scale,
+                    scratch.data_ptr() + pv_offset,
+                    pv_numel,
+                )
             if rc:
                 raise RuntimeError(f"GQA eager failed {rc}")
         return output, scratch

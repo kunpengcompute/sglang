@@ -46,6 +46,7 @@ from sglang.srt.layers.quantization.w8a8_fp8 import W8A8Fp8Config
 from sglang.srt.layers.quantization.w8a8_int8 import W8A8Int8Config
 from sglang.srt.utils import (
     cpu_has_amx_support,
+    is_cpu_920f,
     is_cuda,
     is_hip,
     is_npu,
@@ -122,6 +123,12 @@ def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
             )
         else:
             return CPU_QUANTIZATION_METHODS[quantization]
+
+    # Kunpeng 920F (arm64) has neither Intel AMX nor the GPU GPTQ kernels.
+    # Route GPTQ to the CPU config, whose non-AMX linear method dequantizes
+    # the packed weights after loading and runs a plain matmul.
+    if is_cpu_920f() and quantization == "gptq":
+        return CPU_QUANTIZATION_METHODS["gptq"]
 
     return QUANTIZATION_METHODS[quantization]
 

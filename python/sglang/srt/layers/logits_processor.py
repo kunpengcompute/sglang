@@ -932,7 +932,9 @@ class LogitsProcessor(nn.Module):
                 )
             elif _is_cpu_920f and getattr(lm_head, '_cpu_lm_head_apply', None) is not None:
                 logits = lm_head._cpu_lm_head_apply(hidden_states, lm_head, embedding_bias)
-            elif _is_cpu_920f:
+            elif _is_cpu_920f and not getattr(
+                lm_head, "_cpu_lm_head_bypass_packed", False
+            ):
                 M, K = hidden_states.shape
                 # The optimal kernel of BGEMM requires M to be a multiple of 64, so we need to align M to 64.
                 M_aligned = (M + 63) // 64 * 64

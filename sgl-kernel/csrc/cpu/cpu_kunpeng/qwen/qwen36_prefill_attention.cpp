@@ -86,12 +86,13 @@ void qwen_prefill_flash_shared_gather(at::Tensor q, at::Tensor k, at::Tensor v, 
     const auto threads = kutacc::get_thread_num();
     auto [br, bc] = kutacc::get_flash_attention_block();
     TORCH_CHECK(heads > 0 && dim > 0 && dim % 64 == 0 && k.size(0) > 0 && k.size(2) == dim &&
-                    (k.size(1) == 1 || k.size(1) == heads) && packed_k.size(1) == heads &&
+                    k.size(1) > 0 && heads % k.size(1) == 0 && packed_k.size(1) == heads &&
                     packed_k.size(2) == dim && count > 0 && count <= length && count <= q.size(0) &&
                     length <= INT32_MAX && capacity > 0 && capacity % 1024 == 0 &&
                     length <= capacity && br > 0 && bc > 0 && bc % 16 == 0 && capacity % bc == 0 &&
                     threads > 0 && std::isfinite(scale) && scale > 0,
                 "Indexed shared prefill lengths/configuration");
+    const auto group = heads / k.size(1);
     const auto head_span = (capacity / 1024) * 1024 / heads * heads;
     const auto blocks = (length + bc - 1) / bc;
     TORCH_CHECK(head_span >= blocks * bc, "Indexed shared prefill packed head capacity");
@@ -123,7 +124,7 @@ void qwen_prefill_flash_shared_gather(at::Tensor q, at::Tensor k, at::Tensor v, 
     kutacc::parallel_for(0, heads * blocks, 1, [&](int64_t begin, int64_t end) {
         for (auto task = begin; task < end; ++task) {
             const auto head = task / blocks, block = task % blocks, first = block * bc;
-            const auto live = std::min(bc, length - first), kv_head = k.size(1) == 1 ? 0 : head;
+            const auto live = std::min(bc, length - first), kv_head = head / group;
             auto *dst_k = pk + (head * head_span + first) * dim * 2;
             auto *dst_v = pv + (head * head_span + first) * dim * 2;
             // K: [16-row panel, D/2, row-in-panel, BF16 pair]. The

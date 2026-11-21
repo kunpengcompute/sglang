@@ -107,6 +107,7 @@ def import_model_classes(package_name: str, strict: bool = False):
                         "sglang.srt.models.glm4_moe",
                     )
                 )
+                and not name.endswith(".qwen3")
                 and not (
                     name.endswith((".qwen3_5", ".qwen3_5_mtp"))
                     and os.environ.get("SGLANG_KUNPENG_QWEN") == "1"

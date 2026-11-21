@@ -359,13 +359,16 @@ void shared(std::vector<at::Tensor> &t, double scale, bool metadata_validated = 
         check(t[i], at::kBFloat16);
     check(t[3], at::kInt);
     check(t[14], at::kByte);
-    TORCH_CHECK(t[0].dim() == 3 && t[0].size(1) == 2 && t[0].size(2) == 256 && t[0].size(0) > 0 &&
+    TORCH_CHECK(t[0].dim() == 3 && t[0].size(1) > 0 && t[0].size(2) > 0 &&
+                    t[0].size(2) % 64 == 0 && t[0].size(0) > 0 &&
                     t[0].size(0) <= 4096 && t[9].sizes() == t[0].sizes(),
                 "Shared prefill query/output shape");
     const auto m = t[0].size(0), dim = t[0].size(2), heads = t[0].size(1);
-    TORCH_CHECK(t[1].dim() == 3 && t[1].size(1) == 1 && t[1].size(2) == dim &&
+    TORCH_CHECK(t[1].dim() == 3 && t[1].size(1) > 0 && t[1].size(2) == dim &&
                     t[2].sizes() == t[1].sizes(),
                 "Shared prefill KV shape");
+    const auto kv_heads = t[1].size(1);
+    TORCH_CHECK(heads % kv_heads == 0, "Shared prefill GQA grouping");
     TORCH_CHECK(t[11].dim() == 3 && t[11].size(1) == heads && t[11].size(2) == dim &&
                     t[12].sizes() == t[11].sizes(),
                 "Shared prefill packed buffers");
