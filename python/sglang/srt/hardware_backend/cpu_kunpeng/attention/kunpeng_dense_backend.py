@@ -43,13 +43,17 @@ class KunpengDenseGQABackend(KunpengGQABackend, AttentionBackend):
         )
 
     def get_kunpeng_graph_provider(self, runner):
-        return None
+        from sglang.srt.hardware_backend.cpu_kunpeng.attention.dense_graph_provider import (
+            KunpengDenseGraphProvider,
+        )
 
-    def graph_unsupported_reason(self, forward_batch, kwargs):
-        return "dense_gqa_graph_pending"
+        return KunpengDenseGraphProvider(runner)
 
     def support_triton(self):
         return False
 
     def get_cuda_graph_seq_len_fill_value(self):
         return 0
+
+    def get_cpu_graph_seq_len_fill_value(self):
+        return 1

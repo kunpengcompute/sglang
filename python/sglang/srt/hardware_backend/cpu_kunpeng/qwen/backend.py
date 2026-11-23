@@ -524,6 +524,17 @@ def rowwise_gqa(query, kb, vb, table, requests, lengths, scale):
     free of a row-count limit above the kernel's single-call capacity.
     """
     rows = query.shape[0]
+    dense = (
+        query.shape[2] != 256
+        or query.shape[1] not in (2, 6)
+        or kb.shape[1] != 1
+    )
+    if dense:
+        # The batched row scheduler is specialised for the Qwen3.5 geometry.
+        # Dense GQA uses the shape-generic registered decode op in both eager
+        # and captured forwards.
+        output, _ = ops.qwen_gqa_decode(query, kb, vb, table, requests, lengths, scale)
+        return output
     if not is_capturing() or rows <= GQA_ROW_BLOCK:
         op = ops.qwen_gqa_rows if is_capturing() else ops.qwen_gqa_decode
         output, _ = op(

@@ -32,6 +32,9 @@ extern "C" int qwen36_gqa_decode_bf16_parallel_with_workspace(const uint16_t *, 
                                                               uint16_t *, float *, int64_t, int64_t,
                                                               int64_t, int64_t, float, float *,
                                                               int64_t);
+extern "C" int qwen36_gqa_decode_dense_bf16_with_workspace(
+    const uint16_t *, const uint16_t *, const uint16_t *, const int32_t *, uint16_t *, float *,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, float *, int64_t);
 static std::atomic<uint64_t> conv_calls{0}, gqa_calls{0};
 extern "C" int qwen36_attention_qkv_layout_bf16(const uint16_t *, uint16_t *, uint16_t *,
                                                 uint16_t *, uint16_t *, int64_t, int64_t);
@@ -296,11 +299,15 @@ extern "C" void qwen_graph_gqa_dispatch(std::vector<at::Tensor> &t,
     TORCH_CHECK(t[0].dim() == 3 && t[1].dim() == 3 && t[2].sizes() == t[1].sizes() &&
                     t[3].dim() == 2,
                 "GQA graph ranks");
-    auto batch = t[0].size(0), heads = t[0].size(1), capacity = t[3].size(1), slots = t[1].size(0);
-    TORCH_CHECK(batch > 0 && batch <= qwen_graph_limits::decode_tokens && (heads == 2 || heads == 6) && t[0].size(2) == 256 &&
-                    t[1].size(1) == 1 && t[1].size(2) == 256 && t[4].numel() == batch &&
-                    t[5].numel() == batch && t[6].sizes() == t[0].sizes() && t[7].dim() == 1 &&
-                    t[7].numel() >= heads * (capacity + 256),
+    auto batch = t[0].size(0), heads = t[0].size(1), dim = t[0].size(2),
+         capacity = t[3].size(1), slots = t[1].size(0);
+    const auto kv_heads = t[1].size(1);
+    const bool dense = !(heads == 2 || heads == 6) || dim != 256 || kv_heads != 1;
+    TORCH_CHECK(batch > 0 && batch <= qwen_graph_limits::decode_tokens && heads > 0 &&
+                    dim > 0 && dim % 64 == 0 && kv_heads > 0 && heads % kv_heads == 0 &&
+                    t[1].size(2) == dim && t[4].numel() == batch && t[5].numel() == batch &&
+                    t[6].sizes() == t[0].sizes() && t[7].dim() == 1 &&
+                    t[7].numel() >= heads * (capacity + dim),
                 "GQA graph shapes");
     const uintptr_t scratch_begin = reinterpret_cast<uintptr_t>(t[7].data_ptr());
     const uintptr_t scratch_end = scratch_begin + t[7].numel() * t[7].element_size();
@@ -319,12 +326,23 @@ extern "C" void qwen_graph_gqa_dispatch(std::vector<at::Tensor> &t,
         const auto *indices = table + req * capacity;
         for (int64_t j = 0; j < len; ++j)
             TORCH_CHECK(indices[j] >= 0 && indices[j] < slots, "GQA graph KV slot out of bounds");
-        auto fn = len >= 384 ? qwen36_gqa_decode_bf16_parallel_with_workspace
-                             : qwen36_gqa_decode_bf16_serial_with_workspace;
-        int rc = fn(bf(t[0]) + row * heads * 256, bf(t[1]), bf(t[2]), indices,
-                    bf_out(t[6]) + row * heads * 256, static_cast<float *>(t[7].data_ptr()), len,
-                    slots, heads, 256, static_cast<float>(std::get<double>(s[0])),
-                    static_cast<float *>(t[7].data_ptr()) + heads * capacity, heads * 256);
+        int rc;
+        if (dense) {
+            rc = qwen36_gqa_decode_dense_bf16_with_workspace(
+                bf(t[0]) + row * heads * dim, bf(t[1]), bf(t[2]), indices,
+                bf_out(t[6]) + row * heads * dim,
+                static_cast<float *>(t[7].data_ptr()), len, slots, heads, kv_heads, dim,
+                t[1].stride(0), static_cast<float>(std::get<double>(s[0])),
+                static_cast<float *>(t[7].data_ptr()) + heads * capacity, heads * dim);
+        } else {
+            auto fn = len >= 384 ? qwen36_gqa_decode_bf16_parallel_with_workspace
+                                 : qwen36_gqa_decode_bf16_serial_with_workspace;
+            rc = fn(bf(t[0]) + row * heads * dim, bf(t[1]), bf(t[2]), indices,
+                    bf_out(t[6]) + row * heads * dim,
+                    static_cast<float *>(t[7].data_ptr()), len, slots, heads, dim,
+                    static_cast<float>(std::get<double>(s[0])),
+                    static_cast<float *>(t[7].data_ptr()) + heads * capacity, heads * dim);
+        }
         TORCH_CHECK(rc == 0, "GQA graph native failure: ", rc);
     }
     ++gqa_calls;

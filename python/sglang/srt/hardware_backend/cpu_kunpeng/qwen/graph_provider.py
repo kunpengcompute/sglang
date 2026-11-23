@@ -199,6 +199,9 @@ class QwenHybridGraphProvider:
         if deepstack is not None:
             kwargs["input_deepstack_embeds"] = deepstack
 
+    def prefill_resources(self):
+        return prefill_graph.resources()
+
     def bind(self, runner, fb, kwargs):
         from sglang.srt.graph.collect_weights import collect_model_weights
 
@@ -384,7 +387,7 @@ class QwenHybridGraphProvider:
             prefill_graph.register()
             for name, tensor in zip(
                 ("q", "packed_k", "packed_v", "out", "scratch"),
-                prefill_graph.resources(),
+                self.prefill_resources(),
             ):
                 persistent("prefill.shared." + name, tensor)
         persistent("request_table", runner.req_to_token_pool.req_to_token)
@@ -397,9 +400,10 @@ class QwenHybridGraphProvider:
 
         communicator = get_tp_group().kunpeng_communicator
         reserve_vision_collectives(runner)
-        for shm_width, tensor in sorted(communicator.shm_tensors.items()):
-            persistent(f"collective.shm.{shm_width}", tensor)
-        persistent("collective.dummy", communicator.dummy_tensor)
+        if communicator is not None:
+            for shm_width, tensor in sorted(communicator.shm_tensors.items()):
+                persistent(f"collective.shm.{shm_width}", tensor)
+            persistent("collective.dummy", communicator.dummy_tensor)
         return GraphBindings(
             inputs,
             fixed,
