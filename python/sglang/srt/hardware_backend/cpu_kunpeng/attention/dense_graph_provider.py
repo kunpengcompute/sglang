@@ -77,6 +77,12 @@ class KunpengDenseGraphProvider(QwenHybridGraphProvider):
     @contextlib.contextmanager
     def capture_context(self):
         _register_activation_shape()
-        self.context = AutomaticTorchCapture()
+        decompositions = {
+            ("sgl_kernel::bgemm_find_optimal_tiling_plan", ""):
+                lambda M, N, K: torch.ops.sgl_kernel.bgemm_find_optimal_tiling_plan(
+                    M, N, K
+                ),
+        }
+        self.context = AutomaticTorchCapture(decompositions)
         with self.context:
             yield self.context

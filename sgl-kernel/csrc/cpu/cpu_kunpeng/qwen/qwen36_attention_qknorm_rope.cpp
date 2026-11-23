@@ -36,24 +36,52 @@ inline bool valid_common(const uint16_t *query, const uint16_t *key, uint16_t *q
 
 int run_qknorm(uint16_t *query, uint16_t *key, const uint16_t *query_weight,
                const uint16_t *key_weight, uint16_t *query_output, uint16_t *key_output,
-               int64_t rows, float eps) {
+               int64_t rows, int64_t query_heads, int64_t key_heads, int64_t head_dim, float eps) {
     if (!valid_common(query, key, query_output, key_output, rows) || query_weight == nullptr ||
-        key_weight == nullptr || !std::isfinite(eps) || eps < 0.0f) {
+        key_weight == nullptr || query_heads <= 0 || key_heads <= 0 || head_dim <= 0 ||
+        !std::isfinite(eps) || eps < 0.0f) {
         return 1;
     }
-    kutacc::rmsnorm<false>(rows * kQueryHeads, kHeadDim, reinterpret_cast<bfloat16_t *>(query),
-                           kHeadDim, reinterpret_cast<const bfloat16_t *>(query_weight), eps,
+    kutacc::rmsnorm<false>(rows * query_heads, head_dim, reinterpret_cast<bfloat16_t *>(query),
+                           head_dim, reinterpret_cast<const bfloat16_t *>(query_weight), eps,
                            nullptr, reinterpret_cast<bfloat16_t *>(query_output));
-    kutacc::rmsnorm<false>(rows * kKeyHeads, kHeadDim, reinterpret_cast<bfloat16_t *>(key),
-                           kHeadDim, reinterpret_cast<const bfloat16_t *>(key_weight), eps, nullptr,
+    kutacc::rmsnorm<false>(rows * key_heads, head_dim, reinterpret_cast<bfloat16_t *>(key),
+                           head_dim, reinterpret_cast<const bfloat16_t *>(key_weight), eps, nullptr,
                            reinterpret_cast<bfloat16_t *>(key_output));
     return 0;
 }
 
+// Per-head RMSNorm that reads rows with an arbitrary row stride, so callers can
+// feed a q/k view split out of the fused QKV tensor without an extra copy.
+inline void rmsnorm_strided(const uint16_t *x, const uint16_t *weight, uint16_t *out,
+                            int64_t rows, int64_t row_stride, int64_t heads,
+                            int64_t head_dim, float eps) {
+    const float inv_dim = 1.0f / static_cast<float>(head_dim);
+    for (int64_t row = 0; row < rows; ++row) {
+        const uint16_t *src_row = x + row * row_stride;
+        uint16_t *dst_row = out + row * heads * head_dim;
+        for (int64_t head = 0; head < heads; ++head) {
+            const uint16_t *src = src_row + head * head_dim;
+            uint16_t *dst = dst_row + head * head_dim;
+            float sum = 0.0f;
+#pragma clang loop vectorize(enable)
+            for (int64_t i = 0; i < head_dim; ++i) {
+                const float v = bf16_to_float(src[i]);
+                sum += v * v;
+            }
+            const float rstd = 1.0f / std::sqrt(sum * inv_dim + eps);
+#pragma clang loop vectorize(enable)
+            for (int64_t i = 0; i < head_dim; ++i) {
+                dst[i] = float_to_bf16(bf16_to_float(src[i]) * rstd *
+                                       bf16_to_float(weight[i]));
+            }
+        }
+    }
+}
+
 template <bool kEagerRounding>
 inline void rotate_one_head_inplace(uint16_t *__restrict data, const uint16_t *__restrict cos,
-                                    const uint16_t *__restrict sin) {
-    constexpr int64_t half = kRotaryDim / 2;
+                                    const uint16_t *__restrict sin, int64_t half) {
 #pragma clang loop vectorize(enable) interleave(enable)
     for (int64_t index = 0; index < half; ++index) {
         const float first = bf16_to_float(data[index]);
@@ -74,11 +102,46 @@ inline void rotate_one_head_inplace(uint16_t *__restrict data, const uint16_t *_
     }
 }
 
+// Shape-generic single-axis RoPE: heads/head_dim/rotary_dim are runtime
+// parameters.  Used by the TP16 partial-NeoX entry and the dense GQA entry.
 template <bool kEagerRounding>
 int apply_rope_inplace(uint16_t *query, uint16_t *key, const uint16_t *cos_sin_cache,
                        const int64_t *positions, int64_t rows, int64_t cache_rows,
-                       int64_t axes = 1, int64_t section_t = 0, int64_t section_h = 0,
-                       int64_t section_w = 0, bool interleaved = false) {
+                       int64_t query_heads, int64_t key_heads, int64_t head_dim,
+                       int64_t rotary_dim) {
+    if (query == nullptr || key == nullptr || cos_sin_cache == nullptr || positions == nullptr ||
+        rows <= 0 || cache_rows <= 0 || query_heads <= 0 || key_heads <= 0 || head_dim <= 0 ||
+        rotary_dim <= 0 || rotary_dim > head_dim || (rotary_dim % 2) != 0) {
+        return 1;
+    }
+    const int64_t half = rotary_dim / 2;
+    for (int64_t row = 0; row < rows; ++row) {
+        const int64_t position = positions[row];
+        if (position < 0 || position >= cache_rows)
+            return 2;
+        const uint16_t *cache_row = cos_sin_cache + position * rotary_dim;
+        const uint16_t *cos = cache_row;
+        const uint16_t *sin = cache_row + half;
+        for (int64_t head = 0; head < query_heads; ++head) {
+            rotate_one_head_inplace<kEagerRounding>(
+                query + (row * query_heads + head) * head_dim, cos, sin, half);
+        }
+        for (int64_t head = 0; head < key_heads; ++head) {
+            rotate_one_head_inplace<kEagerRounding>(
+                key + (row * key_heads + head) * head_dim, cos, sin, half);
+        }
+    }
+    return 0;
+}
+
+// M-RoPE variant for the TP16 compact path (fixed 2 Q / 1 KV heads, 256 head
+// dim, 64 rotary dim).  Kept separate from the shape-generic variant above so
+// the multi-axis selection stays compile-time bounded.
+template <bool kEagerRounding>
+int apply_rope_inplace_mrope(uint16_t *query, uint16_t *key, const uint16_t *cos_sin_cache,
+                             const int64_t *positions, int64_t rows, int64_t cache_rows,
+                             int64_t axes, int64_t section_t, int64_t section_h,
+                             int64_t section_w, bool interleaved) {
     if (query == nullptr || key == nullptr || cos_sin_cache == nullptr || positions == nullptr ||
         rows <= 0 || cache_rows <= 0 || (axes != 1 && axes != 3) ||
         (axes == 3 && section_t + section_h + section_w != kRotaryDim / 2)) {
@@ -106,9 +169,10 @@ int apply_rope_inplace(uint16_t *query, uint16_t *key, const uint16_t *cos_sin_c
         }
         for (int64_t head = 0; head < kQueryHeads; ++head) {
             rotate_one_head_inplace<kEagerRounding>(query + (row * kQueryHeads + head) * kHeadDim,
-                                                    cos, sin);
+                                                    cos, sin, kRotaryDim / 2);
         }
-        rotate_one_head_inplace<kEagerRounding>(key + row * kKeyHeads * kHeadDim, cos, sin);
+        rotate_one_head_inplace<kEagerRounding>(key + row * kKeyHeads * kHeadDim, cos, sin,
+                                                kRotaryDim / 2);
     }
     return 0;
 }
@@ -126,10 +190,10 @@ int run_rope(const uint16_t *query, const uint16_t *key, const uint16_t *cos_sin
                 static_cast<size_t>(rows * kKeyHeads * kHeadDim) * sizeof(uint16_t));
     if (rounding_mode == 0) {
         return apply_rope_inplace<true>(query_output, key_output, cos_sin_cache, positions, rows,
-                                        cache_rows);
+                                        cache_rows, kQueryHeads, kKeyHeads, kHeadDim, kRotaryDim);
     }
     return apply_rope_inplace<false>(query_output, key_output, cos_sin_cache, positions, rows,
-                                     cache_rows);
+                                     cache_rows, kQueryHeads, kKeyHeads, kHeadDim, kRotaryDim);
 }
 
 } // namespace
@@ -142,7 +206,8 @@ extern "C" __attribute__((visibility("default"))) int
 qwen36_attention_qknorm_bf16(uint16_t *query, uint16_t *key, const uint16_t *query_weight,
                              const uint16_t *key_weight, uint16_t *query_output,
                              uint16_t *key_output, int64_t rows, float eps) {
-    return run_qknorm(query, key, query_weight, key_weight, query_output, key_output, rows, eps);
+    return run_qknorm(query, key, query_weight, key_weight, query_output, key_output, rows,
+                      kQueryHeads, kKeyHeads, kHeadDim, eps);
 }
 
 // Exact partial NeoX RoPE for q[B,2,256] and k[B,1,256].  The cache row is
@@ -169,16 +234,53 @@ extern "C" __attribute__((visibility("default"))) int qwen36_attention_qknorm_mr
     if (rounding_mode < 0 || rounding_mode > 1)
         return 1;
     const int norm_status =
-        run_qknorm(query, key, query_weight, key_weight, query_output, key_output, rows, eps);
+        run_qknorm(query, key, query_weight, key_weight, query_output, key_output, rows,
+                   kQueryHeads, kKeyHeads, kHeadDim, eps);
     if (norm_status != 0)
         return 10 + norm_status;
     if (rounding_mode == 0) {
-        const int rope_status = apply_rope_inplace<true>(query_output, key_output, cos_sin_cache,
-                                                         positions, rows, cache_rows, axes, section_t, section_h, section_w, interleaved);
+        const int rope_status = apply_rope_inplace_mrope<true>(
+            query_output, key_output, cos_sin_cache, positions, rows, cache_rows, axes, section_t,
+            section_h, section_w, interleaved);
         return rope_status == 0 ? 0 : 20 + rope_status;
     }
-    const int rope_status = apply_rope_inplace<false>(query_output, key_output, cos_sin_cache,
-                                                      positions, rows, cache_rows, axes, section_t, section_h, section_w, interleaved);
+    const int rope_status = apply_rope_inplace_mrope<false>(
+        query_output, key_output, cos_sin_cache, positions, rows, cache_rows, axes, section_t,
+        section_h, section_w, interleaved);
+    return rope_status == 0 ? 0 : 20 + rope_status;
+}
+
+// Shape-generic variant for dense GQA models (Qwen3: 16 Q / 8 KV / 128).
+// Same arithmetic as the TP16 entry above; heads, head_dim and rotary_dim are
+// runtime parameters.
+extern "C" __attribute__((visibility("default"))) int
+qwen36_attention_qknorm_rope_dense_bf16(
+    const uint16_t *query, const uint16_t *key, const uint16_t *query_weight,
+    const uint16_t *key_weight, const uint16_t *cos_sin_cache, const int64_t *positions,
+    uint16_t *query_output, uint16_t *key_output, int64_t rows, int64_t cache_rows,
+    int64_t query_row_stride, int64_t key_row_stride, int64_t query_heads, int64_t key_heads,
+    int64_t head_dim, int64_t rotary_dim, float eps, int64_t rounding_mode) {
+    if (rounding_mode < 0 || rounding_mode > 1) return 1;
+    if (!valid_common(query, key, query_output, key_output, rows) ||
+        query_weight == nullptr || key_weight == nullptr || cos_sin_cache == nullptr ||
+        positions == nullptr || cache_rows <= 0 || query_heads <= 0 || key_heads <= 0 ||
+        head_dim <= 0 || rotary_dim <= 0 || rotary_dim > head_dim || (rotary_dim % 2) != 0 ||
+        query_row_stride < query_heads * head_dim ||
+        key_row_stride < key_heads * head_dim || !std::isfinite(eps) || eps < 0.0f) {
+        return 1;
+    }
+    rmsnorm_strided(query, query_weight, query_output, rows, query_row_stride, query_heads,
+                    head_dim, eps);
+    rmsnorm_strided(key, key_weight, key_output, rows, key_row_stride, key_heads, head_dim, eps);
+    if (rounding_mode == 0) {
+        const int rope_status = apply_rope_inplace<true>(
+            query_output, key_output, cos_sin_cache, positions, rows, cache_rows, query_heads,
+            key_heads, head_dim, rotary_dim);
+        return rope_status == 0 ? 0 : 20 + rope_status;
+    }
+    const int rope_status = apply_rope_inplace<false>(
+        query_output, key_output, cos_sin_cache, positions, rows, cache_rows, query_heads,
+        key_heads, head_dim, rotary_dim);
     return rope_status == 0 ? 0 : 20 + rope_status;
 }
 

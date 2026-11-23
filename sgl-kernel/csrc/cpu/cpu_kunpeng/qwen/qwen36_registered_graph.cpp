@@ -42,6 +42,10 @@ extern "C" int qwen36_attention_qknorm_rope_bf16(const uint16_t *, const uint16_
                                                  const uint16_t *, const uint16_t *,
                                                  const uint16_t *, const int64_t *, uint16_t *,
                                                  uint16_t *, int64_t, int64_t, float, int64_t);
+extern "C" int qwen36_attention_qknorm_rope_dense_bf16(
+    const uint16_t *, const uint16_t *, const uint16_t *, const uint16_t *, const uint16_t *,
+    const int64_t *, uint16_t *, uint16_t *, int64_t, int64_t, int64_t, int64_t, int64_t,
+    int64_t, int64_t, int64_t, float, int64_t);
 
 extern "C" int qwen36_attention_qknorm_mrope_bf16(
     const uint16_t *, const uint16_t *, const uint16_t *, const uint16_t *,
@@ -112,6 +116,38 @@ extern "C" void qwen_graph_rope_dispatch(std::vector<at::Tensor> &t,
         t[4].size(0), static_cast<float>(std::get<double>(s[0])), std::get<int64_t>(s[1]),
         effective_axes, section_t, section_h, section_w, interleaved);
     TORCH_CHECK(rc == 0, "QKNorm RoPE kernel error ", rc);
+}
+
+extern "C" void qwen_graph_qknorm_rope_dense_dispatch(std::vector<at::Tensor> &t,
+                                                      const std::vector<ScalarArg> &s) {
+    TORCH_CHECK(t.size() == 8 && s.size() == 6, "Dense QKNorm RoPE graph ABI");
+    for (int i : {0, 1})
+        TORCH_CHECK(t[i].device().is_cpu() && t[i].scalar_type() == at::kBFloat16 &&
+                        t[i].dim() == 2 && t[i].stride(1) == 1,
+                    "Dense QKNorm RoPE requires a 2D BF16 q/k view with unit head stride");
+    for (int i : {2, 3, 4, 6, 7})
+        check(t[i], at::kBFloat16);
+    check(t[5], at::kLong);
+    const auto rows = t[0].size(0);
+    const auto query_heads = std::get<int64_t>(s[0]);
+    const auto key_heads = std::get<int64_t>(s[1]);
+    const auto head_dim = std::get<int64_t>(s[2]);
+    const auto rotary_dim = std::get<int64_t>(s[3]);
+    TORCH_CHECK(rows > 0 && t[0].dim() == 2 && t[1].dim() == 2 &&
+                    t[0].size(1) == query_heads * head_dim &&
+                    t[1].size(1) == key_heads * head_dim && t[5].numel() == rows &&
+                    t[4].dim() == 2 && t[4].size(1) == rotary_dim &&
+                    t[6].sizes() == t[0].sizes() && t[7].sizes() == t[1].sizes(),
+                "Dense QKNorm RoPE shapes");
+    auto *pos = static_cast<const int64_t *>(t[5].data_ptr());
+    for (int64_t row = 0; row < rows; ++row)
+        TORCH_CHECK(pos[row] >= 0 && pos[row] < t[4].size(0),
+                    "Dense RoPE position out of range");
+    auto rc = qwen36_attention_qknorm_rope_dense_bf16(
+        bf(t[0]), bf(t[1]), bf(t[2]), bf(t[3]), bf(t[4]), pos, bf_out(t[6]), bf_out(t[7]),
+        rows, t[4].size(0), t[0].stride(0), t[1].stride(0), query_heads, key_heads, head_dim,
+        rotary_dim, static_cast<float>(std::get<double>(s[4])), std::get<int64_t>(s[5]));
+    TORCH_CHECK(rc == 0, "Dense QKNorm RoPE kernel error ", rc);
 }
 
 extern "C" void qwen_graph_gdn_dispatch(std::vector<at::Tensor> &t,

@@ -27,6 +27,9 @@ extern "C" int qwen36_gqa_decode_bf16_parallel_with_workspace(const uint16_t *, 
                                                               uint16_t *, float *, int64_t, int64_t,
                                                               int64_t, int64_t, float, float *,
                                                               int64_t);
+extern "C" int qwen36_gqa_decode_dense_bf16_with_workspace(
+    const uint16_t *, const uint16_t *, const uint16_t *, const int32_t *, uint16_t *, float *,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, float *, int64_t);
 
 extern "C" int qwen36_gqa_decode_batch_with_workspace(
     const uint16_t *q, const uint16_t *k, const uint16_t *v, const int32_t *table,
@@ -115,14 +118,21 @@ extern "C" void qwen_graph_gqa_rows_dispatch(std::vector<at::Tensor> &t,
     TORCH_CHECK(t[0].dim() == 3 && t[1].dim() == 3 && t[2].sizes() == t[1].sizes() &&
                     t[3].dim() == 2,
                 "GQA rows ranks");
-    auto b = t[0].size(0), h = t[0].size(1), cap = t[3].size(1);
+    auto b = t[0].size(0), h = t[0].size(1), dim = t[0].size(2), cap = t[3].size(1);
+    const auto kv_heads = t[1].size(1);
+    const bool dense = !(h == 2 || h == 6) || dim != 256 || kv_heads != 1;
     const auto scratch_rows = std::min<int64_t>(b, 32);
-    const auto required = qwen36_gqa_flash_decode_workspace_numel(scratch_rows, h, cap);
-    TORCH_CHECK(b >= 1 && b <= qwen_graph_limits::decode_tokens && (h == 2 || h == 6) && t[0].size(2) == 256 &&
-                    t[1].size(1) == 1 && t[1].size(2) == 256 && t[4].numel() == b &&
-                    t[5].numel() == b && t[6].sizes() == t[0].sizes() && cap > 0 &&
-                    t[1].size(0) > 0 && t[3].size(0) > 0 && t[7].dim() == 1 &&
-                    required > 0 && t[7].numel() >= required,
+    // TP16 uses the validated Flash-Decoding layout; dense GQA reuses the
+    // eager decode scratch layout (score scratch + per-row PV workspace).
+    const auto required = dense
+        ? scratch_rows * h * (cap + dim)
+        : qwen36_gqa_flash_decode_workspace_numel(scratch_rows, h, cap);
+    TORCH_CHECK(b >= 1 && b <= qwen_graph_limits::decode_tokens && h > 0 && dim > 0 &&
+                    dim % 64 == 0 && kv_heads > 0 && h % kv_heads == 0 &&
+                    t[1].size(2) == dim && t[4].numel() == b && t[5].numel() == b &&
+                    t[6].sizes() == t[0].sizes() && cap > 0 && t[1].size(0) > 0 &&
+                    t[3].size(0) > 0 && t[7].dim() == 1 && required > 0 &&
+                    t[7].numel() >= required,
                 "GQA rows shapes");
     const uintptr_t scratch_begin = reinterpret_cast<uintptr_t>(t[7].data_ptr());
     const uintptr_t scratch_end = scratch_begin + t[7].numel() * t[7].element_size();
@@ -168,16 +178,35 @@ extern "C" void qwen_graph_gqa_rows_dispatch(std::vector<at::Tensor> &t,
                         "GQA rows KV index");
     }
     auto bf = [](const at::Tensor &x) { return reinterpret_cast<const uint16_t *>(x.data_ptr()); };
+    // Dense GQA reuses one per-row PV workspace (h * head_dim floats).
+    std::vector<float> dense_pv;
+    if (dense) dense_pv.resize(static_cast<size_t>(h * dim));
     // The entire graph-owned arena is reused after each completed <=32-row wave.
     // No old full-history score layout or external forward arena is used.
     for (int64_t row = 0; row < b; row += 32) {
         const auto chunk = std::min<int64_t>(32, b - row);
-        const int rc = qwen36_gqa_flash_decode_validated_with_workspace(
-            bf(t[0]) + row * h * 256, bf(t[1]), bf(t[2]), t[3].data_ptr<int32_t>(),
-            req + row, len + row,
-            reinterpret_cast<uint16_t *>(t[6].data_ptr()) + row * h * 256,
-            t[7].data_ptr<float>(), t[7].numel(), chunk, h, cap, scale);
-        TORCH_CHECK(rc == 0, "GQA Flash-Decoding native failure ", rc);
+        if (dense) {
+            // Shape-generic kernel: one call per row, reusing the chunked
+            // scheduler and the same scratch layout as the eager decode op.
+            int rc = 0;
+            for (int64_t inner = 0; inner < chunk && rc == 0; ++inner) {
+                const auto r = row + inner;
+                rc = qwen36_gqa_decode_dense_bf16_with_workspace(
+                    bf(t[0]) + r * h * dim, bf(t[1]), bf(t[2]),
+                    t[3].data_ptr<int32_t>() + int64_t(req[r]) * cap,
+                    reinterpret_cast<uint16_t *>(t[6].data_ptr()) + r * h * dim,
+                    t[7].data_ptr<float>() + r * h * cap, len[r], t[1].size(0), h, kv_heads,
+                    dim, t[1].stride(0), scale, dense_pv.data(), h * dim);
+            }
+            TORCH_CHECK(rc == 0, "GQA rows dense failure ", rc);
+        } else {
+            const int rc = qwen36_gqa_flash_decode_validated_with_workspace(
+                bf(t[0]) + row * h * 256, bf(t[1]), bf(t[2]), t[3].data_ptr<int32_t>(),
+                req + row, len + row,
+                reinterpret_cast<uint16_t *>(t[6].data_ptr()) + row * h * 256,
+                t[7].data_ptr<float>(), t[7].numel(), chunk, h, cap, scale);
+            TORCH_CHECK(rc == 0, "GQA Flash-Decoding native failure ", rc);
+        }
     }
     ++calls;
     ++parallel_calls; // candidate uses a split phase followed by one merge phase

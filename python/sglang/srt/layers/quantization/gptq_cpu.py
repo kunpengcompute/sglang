@@ -274,6 +274,14 @@ class GPTQLinearCPUMethod(GPTQLinearMethod):
         weight = self._dequantize_weight(layer)
         layer.weight = torch.nn.Parameter(weight, requires_grad=False)
         del layer.qweight, layer.qzeros, layer.scales, layer.g_idx
+        if getattr(layer, "_cpu_projection_role", None) is not None:
+            from sglang.srt.hardware_backend.cpu_kunpeng.qwen.linear import (
+                apply_dense,
+                prepare_dense,
+            )
+
+            prepare_dense(layer)
+            layer._cpu_linear_apply = apply_dense
 
     def apply(
         self,
@@ -281,6 +289,9 @@ class GPTQLinearCPUMethod(GPTQLinearMethod):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        apply = getattr(layer, "_cpu_linear_apply", None)
+        if apply is not None:
+            return apply(layer, x, bias)
         return torch.nn.functional.linear(x, layer.weight, bias)
 
 

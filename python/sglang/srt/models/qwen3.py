@@ -44,6 +44,11 @@ Qwen3Config = None
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
+from sglang.srt.hardware_backend.cpu_kunpeng.qwen import (
+    enabled as _kunpeng_qwen_enabled,
+)
+
+_USE_KUNPENG_QKNORM_ROPE = is_cpu_920f() and _kunpeng_qwen_enabled()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
@@ -158,6 +163,13 @@ class Qwen3Attention(nn.Module):
         )
         self.alt_stream = alt_stream
 
+        if _USE_KUNPENG_QKNORM_ROPE:
+            from sglang.srt.hardware_backend.cpu_kunpeng.qwen.backend import (
+                native_rope_cache,
+            )
+
+            native_rope_cache(self)
+
         self.use_fused_qk_norm_mrope = (
             _has_fused_qk_norm_mrope
             and isinstance(self.rotary_emb, MRotaryEmbedding)
@@ -174,15 +186,39 @@ class Qwen3Attention(nn.Module):
     def forward_prepare_native(self, positions, hidden_states):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        q, k = apply_qk_norm(
-            q=q,
-            k=k,
-            q_norm=self.q_norm,
-            k_norm=self.k_norm,
-            head_dim=self.head_dim,
-            alt_stream=self.alt_stream,
-        )
-        q, k = self.rotary_emb(positions, q, k)
+        if _USE_KUNPENG_QKNORM_ROPE:
+            from sglang.srt.graph import ops
+
+            qw = self.q_norm.weight
+            kw = self.k_norm.weight
+            if qw.dtype != torch.bfloat16:
+                qw = qw.to(torch.bfloat16)
+            if kw.dtype != torch.bfloat16:
+                kw = kw.to(torch.bfloat16)
+            q, k = ops.qwen_qknorm_rope_dense(
+                q,
+                k,
+                qw,
+                kw,
+                self.registered_graph_rope_cache,
+                positions,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.head_dim,
+                self.q_norm.variance_epsilon,
+                0,
+            )
+        else:
+            q, k = apply_qk_norm(
+                q=q,
+                k=k,
+                q_norm=self.q_norm,
+                k_norm=self.k_norm,
+                head_dim=self.head_dim,
+                alt_stream=self.alt_stream,
+            )
+            q, k = self.rotary_emb(positions, q, k)
         return q, k, v
 
     def forward_prepare_npu(self, positions, hidden_states, forward_batch):
@@ -517,8 +553,11 @@ class Qwen3ForCausalLM(nn.Module):
         self.capture_aux_hidden_states = False
 
         if is_cpu_920f():
-            # The generic 920F packed-bf16 lm_head kernel produces incorrect
-            # logits for dense Qwen3; use the plain bf16 matmul path instead.
+            # The generic 920F packed-bf16 lm_head branch feeds the *logical*
+            # weight to a kernel that expects a prepacked B operand, so it
+            # produces incorrect logits for dense Qwen3. Keep this flag as the
+            # fallback; KunpengDenseGQABackend installs a packed copy via
+            # lm_head._cpu_lm_head_apply when the HBW pool can hold it.
             # Logits must stay bf16 because argmax_kunpeng requires bf16.
             self.lm_head._cpu_lm_head_bypass_packed = True
 
@@ -530,6 +569,25 @@ class Qwen3ForCausalLM(nn.Module):
                 # Enter the Kunpeng CPU attention backend instead of falling
                 # back to torch_native for this dense GQA model.
                 self._kunpeng_dense_gqa = True
+                import os
+
+                torch.set_num_threads(
+                    int(os.environ.get("SGLANG_KUNPENG_TORCH_NUM_THREADS", "32"))
+                )
+
+                from sglang.srt.hardware_backend.cpu_kunpeng.qwen.linear import (
+                    declare_projection,
+                )
+
+                for name, module in self.model.named_modules():
+                    if name.endswith("qkv_proj"):
+                        declare_projection(module, "gqa.qkv")
+                    elif name.endswith("o_proj"):
+                        declare_projection(module, "gqa.out")
+                    elif name.endswith("gate_up_proj"):
+                        declare_projection(module, "gqa.gate_up")
+                    elif name.endswith("down_proj"):
+                        declare_projection(module, "gqa.down")
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.get_input_embeddings()

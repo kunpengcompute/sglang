@@ -530,10 +530,15 @@ def rowwise_gqa(query, kb, vb, table, requests, lengths, scale):
         or kb.shape[1] != 1
     )
     if dense:
-        # The batched row scheduler is specialised for the Qwen3.5 geometry.
-        # Dense GQA uses the shape-generic registered decode op in both eager
-        # and captured forwards.
-        output, _ = ops.qwen_gqa_decode(query, kb, vb, table, requests, lengths, scale)
+        # Dense GQA uses the shape-generic kernel. Batched decode reuses the
+        # chunked row scheduler inside a captured graph; eager forwards keep
+        # the direct decode op.
+        op = (
+            ops.qwen_gqa_rows
+            if is_capturing() and rows >= 8 and rows <= GQA_ROW_BLOCK
+            else ops.qwen_gqa_decode
+        )
+        output, _ = op(query, kb, vb, table, requests, lengths, scale)
         return output
     if not is_capturing() or rows <= GQA_ROW_BLOCK:
         op = ops.qwen_gqa_rows if is_capturing() else ops.qwen_gqa_decode
