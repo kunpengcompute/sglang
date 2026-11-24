@@ -178,26 +178,48 @@ extern "C" void qwen_graph_gqa_rows_dispatch(std::vector<at::Tensor> &t,
                         "GQA rows KV index");
     }
     auto bf = [](const at::Tensor &x) { return reinterpret_cast<const uint16_t *>(x.data_ptr()); };
-    // Dense GQA reuses one per-row PV workspace (h * head_dim floats).
+    // Dense GQA reuses a per-row PV workspace (h * head_dim floats) pooled
+    // across the <=32-row wave, so parallel rows never share one buffer.
     std::vector<float> dense_pv;
-    if (dense) dense_pv.resize(static_cast<size_t>(h * dim));
+    if (dense) dense_pv.resize(static_cast<size_t>(scratch_rows * h * dim));
     // The entire graph-owned arena is reused after each completed <=32-row wave.
     // No old full-history score layout or external forward arena is used.
     for (int64_t row = 0; row < b; row += 32) {
         const auto chunk = std::min<int64_t>(32, b - row);
         if (dense) {
-            // Shape-generic kernel: one call per row, reusing the chunked
-            // scheduler and the same scratch layout as the eager decode op.
-            int rc = 0;
-            for (int64_t inner = 0; inner < chunk && rc == 0; ++inner) {
+            // Shape-generic kernel: one call per row, reusing the same scratch
+            // layout as the eager decode op.  Offsets are chunk-local because
+            // the reserved blocks are scratch_rows == min(b, 32): indexing with
+            // the global row would walk past the pool for b > 32.
+            //
+            // Rows of 384 tokens or more already spread themselves over the
+            // pool inside the kernel, so they stay serial here (a nested launch
+            // would be unsafe).  Shorter rows run serially inside the kernel,
+            // so those rows can be spread over the pool instead.
+            int64_t longest = len[row];
+            for (int64_t j = 1; j < chunk; ++j)
+                longest = std::max<int64_t>(longest, len[row + j]);
+            int status[32] = {};
+            auto row_call = [&](int64_t inner) {
                 const auto r = row + inner;
-                rc = qwen36_gqa_decode_dense_bf16_with_workspace(
+                status[inner] = qwen36_gqa_decode_dense_bf16_with_workspace(
                     bf(t[0]) + r * h * dim, bf(t[1]), bf(t[2]),
                     t[3].data_ptr<int32_t>() + int64_t(req[r]) * cap,
                     reinterpret_cast<uint16_t *>(t[6].data_ptr()) + r * h * dim,
-                    t[7].data_ptr<float>() + r * h * cap, len[r], t[1].size(0), h, kv_heads,
-                    dim, t[1].stride(0), scale, dense_pv.data(), h * dim);
+                    t[7].data_ptr<float>() + inner * h * cap, len[r], t[1].size(0), h,
+                    kv_heads, dim, t[1].stride(0), scale, dense_pv.data() + inner * h * dim,
+                    h * dim);
+            };
+            if (chunk >= 2 && longest < 384) {
+                kutacc::parallel_for(0, chunk, 1, [&](int64_t begin, int64_t end) {
+                    for (int64_t inner = begin; inner < end; ++inner) row_call(inner);
+                });
+            } else {
+                for (int64_t inner = 0; inner < chunk; ++inner) row_call(inner);
             }
+            int rc = 0;
+            for (int64_t inner = 0; inner < chunk && rc == 0; ++inner)
+                if (status[inner]) rc = status[inner];
             TORCH_CHECK(rc == 0, "GQA rows dense failure ", rc);
         } else {
             const int rc = qwen36_gqa_flash_decode_validated_with_workspace(
