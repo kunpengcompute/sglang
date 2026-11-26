@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import logging
+import os
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, List, Optional
 
+import numpy as np
 import torch
 
 from sglang.srt.layers.moe import (
@@ -28,9 +32,161 @@ from sglang.srt.layers.amx_utils import (
     CPUQuantMethod,
     _amx_process_weight_after_loading,
 )
-from sglang.srt.utils import cpu_has_amx_support, set_weight_attrs
+from sglang.srt.utils import (
+    cpu_has_amx_support,
+    is_cpu_920f,
+    set_weight_attrs,
+)
 
 from .gptq import GPTQConfig, GPTQLinearMethod, unpack_from_int32
+
+logger = logging.getLogger(__name__)
+_native_int8_logged = False
+_native_int8_disabled_logged = False
+_requant_logged_shapes = set()
+
+
+def _bf16_bits_to_f32(t):
+    """bf16 tensor -> float32 numpy by bit reinterpretation (no torch compute)."""
+    bits = t.contiguous().view(torch.int16).numpy().astype(np.uint32) << 16
+    return bits.view(np.float32)
+
+
+def _requant_group_to_channel(weight_int8, group_scale, group_size):
+    """Fold GPTQ's per-group scales into one scale per output channel.
+
+    ``weight_int8`` is [K, N] with [K / group_size, N] scales; the result is
+    ([N, K] int8, [N] f32 scales, relative weight error), the operand layout
+    of the Kutacc int8 GEMM.  The channel scale is the largest group scale,
+    so only a -128 code is clipped (to -127); the other groups are re-rounded
+    on a coarser grid.
+
+    numpy on purpose: torch parallel loops are silently skipped by a 920F
+    shell without the KUPL executor, and the test must run the same code as
+    the server.
+    """
+    q = weight_int8.numpy()
+    scale = group_scale.detach().float().numpy()
+    channel = scale.max(axis=0)
+    ratio = scale / np.where(channel > 0, channel, 1.0)
+    requant = np.rint(q.astype(np.float32) * np.repeat(ratio, group_size, axis=0))
+    np.clip(requant, -127, 127, out=requant)
+    weight = np.ascontiguousarray(requant.T).astype(np.int8)
+    original = q.astype(np.float32) * np.repeat(scale, group_size, axis=0)
+    error = weight.T.astype(np.float32) * channel - original
+    rel_error = float(np.sqrt((error**2).sum() / max((original**2).sum(), 1e-30)))
+    return torch.from_numpy(weight), torch.from_numpy(channel.copy()), rel_error
+
+
+def _prepare_kutacc_int8(layer, weight_int8, group_scale, group_size) -> None:
+    """Turn an unpacked GPTQ weight into the operands of the Kutacc int8 GEMM.
+
+    ``weight_int8`` is [K, N] with [K / group_size, N] scales.  The layer
+    receives ``weight_int8`` [N, K] in the kernel's packed layout,
+    ``weight_scale`` [N] and ``gptq_int8_tile`` (tile_n, tile_k).  Raises
+    RuntimeError, leaving the layer untouched, when the shape has no valid
+    tiling plan or the int8 GEMM fails its probe row.
+    """
+    weight, channel_scale, rel_error = _requant_group_to_channel(
+        weight_int8, group_scale, group_size
+    )
+    n, k = weight.shape
+    # The plan depends on N and K only, so M=1 here serves every forward.
+    _, tile_n, tile_k = torch.ops.sgl_kernel.igemm_find_optimal_tiling_plan(1, n, k)
+    packed = torch.empty_like(weight)
+    torch.ops.sgl_kernel.s8_gemm_pack_kunpeng(weight, packed, tile_n, tile_k)
+
+    # The kernel's dequant path reads 16 scales at a time, so an N that is
+    # not a multiple of 16 reads past its last scale: own a readable tail.
+    scale_storage = torch.ones((n + 16,), dtype=torch.float32)
+    scale_storage[:n].copy_(channel_scale)
+
+    # Kutacc kernels return without an error when their executor is missing,
+    # and a pack or GEMM that did not run would serve noise silently.  One
+    # probe row through the real forward settles it before the layer commits.
+    operands = SimpleNamespace(
+        weight_int8=packed,
+        weight_scale=scale_storage[:n],
+        gptq_int8_tile=(tile_n, tile_k),
+    )
+    out = _apply_kutacc_int8(operands, torch.ones((1, k), dtype=torch.bfloat16))
+    # Ones quantize to exactly 127 and their activation scale cancels, so
+    # y[n] = channel_scale[n] * sum_k weight[n, k].  The output is bf16.
+    out = _bf16_bits_to_f32(out)
+    expected = channel_scale.numpy() * weight.numpy().sum(axis=1)
+    # The bf16 output and K-block partials stay far below 1%; values the
+    # kernels did not write are off by the full magnitude.  A NaN has to be
+    # tested for itself: it would pass the comparison below.
+    error = np.abs(out - expected).max()
+    if not np.isfinite(out).all() or error > 0.05 * np.abs(expected).max():
+        raise RuntimeError(
+            "the Kutacc int8 GEMM did not reproduce a probe row "
+            "(the weight pack or the GEMM did not execute)"
+        )
+
+    layer.weight_int8 = torch.nn.Parameter(packed, requires_grad=False)
+    layer.weight_scale = torch.nn.Parameter(scale_storage[:n], requires_grad=False)
+    # Keeps the 16-scale tail alive for as long as the layer lives.
+    layer._gptq_scale_storage = scale_storage
+    layer.gptq_int8_tile = (tile_n, tile_k)
+
+    global _requant_logged_shapes
+    if (n, k) not in _requant_logged_shapes:
+        _requant_logged_shapes.add((n, k))
+        logger.info(
+            "GPTQ-Int8: N=%d K=%d requantized to per-channel int8 "
+            "(tile_n=%d, tile_k=%d): relative weight error %.3f%%",
+            n,
+            k,
+            tile_n,
+            tile_k,
+            100.0 * rel_error,
+        )
+
+
+def _apply_kutacc_int8(layer, x, bias=None):
+    """y = x @ W^T with per-token int8 activations on the Kutacc int8 GEMM.
+
+    Same call sequence as the 920F branch of W8A8Int8LinearMethod.apply:
+    dynamic activation quantization, then the GEMM that packs the
+    activations on the fly.
+    """
+    from sglang.srt.graph import ops as kunpeng
+
+    shape = x.shape
+    flat = x.reshape(-1, shape[-1])
+    n, k = layer.weight_int8.shape
+    m = flat.shape[0]
+    if m == 0:
+        return x.new_empty((*shape[:-1], n))
+    if flat.dtype != torch.bfloat16:
+        flat = flat.to(torch.bfloat16)
+    act_int8, act_scale = kunpeng.quant_kunpeng(flat.contiguous())
+    tile_n, tile_k = layer.gptq_int8_tile
+    blocks_in_k = k // tile_k
+    # Without a K split the kernel does not read the workspace; 1 is the
+    # nonempty sentinel the other callers of this GEMM give it under capture.
+    workspace = kunpeng.alloc_buffer(
+        blocks_in_k * n * m + 1024 if blocks_in_k > 1 else 1, dtype=torch.bfloat16
+    )
+    # Scratch buffer the GEMM packs the activations into.
+    input_ptr = kunpeng.alloc_buffer(m * k, dtype=torch.int8)
+    output = kunpeng.s8_s8_gemm_bf16_dq_kunpeng(
+        act_int8,
+        input_ptr.view(m, k),
+        layer.weight_int8,
+        act_scale.view(-1),
+        layer.weight_scale.view(-1),
+        workspace,
+        m,
+        tile_n,
+        tile_k,
+        profile_name=f"s8_s8_gemm_bf16_dq_kunpeng@M{m}xN{n}xK{k}"
+        f"T{m}x{tile_n}x{tile_k}",
+    )
+    if bias is not None:
+        output += bias.reshape(1, -1).to(output.dtype)
+    return output.view(*shape[:-1], n)
 
 
 class CPUGPTQConfig(GPTQConfig):
@@ -205,9 +361,11 @@ class GPTQLinearIntelAMXMethod(LinearMethodBase):
 class GPTQLinearCPUMethod(GPTQLinearMethod):
     """GPTQ linear for CPUs without Intel AMX (e.g. Kunpeng 920F).
 
-    The packed checkpoint is loaded exactly like the generic GPTQ path, then
-    dequantized once into a regular ``weight`` in ``params_dtype``.  Forward
-    uses a plain matmul, so no exllama/Marlin/AMX kernel is required.
+    The packed checkpoint is loaded exactly like the generic GPTQ path.  By
+    default it is dequantized once into a regular ``weight`` in
+    ``params_dtype`` and forward uses a plain matmul, so no
+    exllama/Marlin/AMX kernel is required.  On 920F, 8-bit symmetric
+    checkpoints stay int8 instead (see ``_try_prepare_native_int8``).
     """
 
     def create_weights(
@@ -270,7 +428,94 @@ class GPTQLinearCPUMethod(GPTQLinearMethod):
         # [input, output] -> [output, input] for F.linear.
         return weight.to(scales.dtype).t().contiguous()
 
+    def _is_symmetric_zero_point(self, layer: torch.nn.Module, n: int) -> bool:
+        qzeros = layer.qzeros.data
+        if qzeros.dim() != 2 or qzeros.shape[1] * 4 != n:
+            return False
+        zeros = unpack_from_int32(qzeros, 8, packed_dim=1).to(torch.int32)
+        if not self.use_v2_format:
+            zeros += 1
+        return bool(torch.all(zeros == 0).item())
+
+    def _try_prepare_native_int8(self, layer: torch.nn.Module) -> bool:
+        """Convert the loaded GPTQ checkpoint into native int8 GEMM operands.
+
+        Only 8-bit symmetric GPTQ (desc_act=False) is supported; anything
+        else keeps the bf16 dequantize-once fallback.
+
+        SGLANG_GPTQ_NATIVE_INT8 selects the implementation on 920F: "0"
+        keeps the dequantized bf16 weights, anything else runs the Kutacc
+        int8 GEMM (its W8A8 kernel) on per-channel requantized weights.  That
+        is the library kernel the rest of the backend already uses, so the
+        layer materializes no bf16 weight of its own.  A layer it cannot
+        serve, or one that fails its load-time probe, falls back to bf16, so
+        a layer never runs on an unverified kernel.
+        """
+        mode = os.environ.get("SGLANG_GPTQ_NATIVE_INT8", "1")
+        if mode == "0":
+            # Keeps the dequantized bf16 path (the dense projection hooks
+            # where they apply), e.g. to benchmark against it.
+            global _native_int8_disabled_logged
+            if not _native_int8_disabled_logged:
+                logger.info(
+                    "GPTQ-Int8: native int8 GEMM disabled by "
+                    "SGLANG_GPTQ_NATIVE_INT8=0; using dequantized bf16 weights"
+                )
+                _native_int8_disabled_logged = True
+            return False
+        if not is_cpu_920f():
+            return False
+        qcfg = self.quant_config
+        if qcfg.weight_bits != 8 or qcfg.desc_act:
+            return False
+        qweight = layer.qweight.data
+        if qweight.dim() != 2 or qweight.dtype != torch.int32:
+            return False
+        k = qweight.shape[0] * 4
+        n = qweight.shape[1]
+        group_size = qcfg.group_size
+        if group_size == -1:
+            group_size = k
+        if group_size <= 0 or k % group_size != 0:
+            return False
+        scales = layer.scales.data
+        if tuple(scales.shape) != (k // group_size, n):
+            return False
+        if not self._is_symmetric_zero_point(layer, n):
+            return False
+
+        weight_int8 = unpack_from_int32(qweight, 8, packed_dim=0)
+        if tuple(weight_int8.shape) != (k, n):
+            return False
+
+        global _native_int8_logged
+        try:
+            _prepare_kutacc_int8(layer, weight_int8, scales, int(group_size))
+        except RuntimeError as exc:
+            # No (tile_n, tile_k) with (N / tile_n) * (K / tile_k) == 32,
+            # or the kernels did not reproduce the probe row: the Kutacc
+            # GEMM cannot serve this layer.
+            logger.warning(
+                "GPTQ-Int8: N=%d K=%d cannot use the Kutacc int8 GEMM (%s); "
+                "using dequantized bf16 weights",
+                n,
+                k,
+                exc,
+            )
+            return False
+        if not _native_int8_logged:
+            _native_int8_logged = True
+            logger.info(
+                "GPTQ-Int8: using the Kutacc int8 GEMM (W8A8 kernel) with "
+                "per-channel requantized weights"
+            )
+        layer._gptq_native_int8 = "kutacc"
+        del layer.qweight, layer.qzeros, layer.scales, layer.g_idx
+        return True
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        if self._try_prepare_native_int8(layer):
+            return
         weight = self._dequantize_weight(layer)
         layer.weight = torch.nn.Parameter(weight, requires_grad=False)
         del layer.qweight, layer.qzeros, layer.scales, layer.g_idx
@@ -289,6 +534,9 @@ class GPTQLinearCPUMethod(GPTQLinearMethod):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        mode = getattr(layer, "_gptq_native_int8", None)
+        if mode is not None:
+            return _apply_kutacc_int8(layer, x, bias)
         apply = getattr(layer, "_cpu_linear_apply", None)
         if apply is not None:
             return apply(layer, x, bias)
