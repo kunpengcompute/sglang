@@ -17,6 +17,8 @@
 #include <arm_bf16.h>
 #include <kutacc.h>
 
+#include <cstring>
+
 #ifndef SGLANG_KUTACC_HAS_BF16_PACKED_GEMM_F32
 #define SGLANG_KUTACC_HAS_BF16_PACKED_GEMM_F32 1
 #endif
@@ -198,8 +200,13 @@ void batched_bgemm_kunpeng(at::Tensor input, at::Tensor weight, at::Tensor outpu
 #endif
 }
 
-void bf16_packed_gemm_kunpeng(at::Tensor input, at::Tensor weight, at::Tensor output, at::Tensor workspace,
-                              int64_t num_threads)
+namespace {
+
+// Shared implementation of the bf16 packed GEMM entries: validates operands and
+// runs kutacc::bf16_packed_gemm. A non-positive tile_* means "resolve from the
+// tiling plan table"; the tuning entry passes the tiling explicitly.
+void run_bf16_packed_gemm(at::Tensor input, at::Tensor weight, at::Tensor output, at::Tensor workspace,
+                          int64_t tile_m, int64_t tile_n, int64_t tile_k)
 {
     TORCH_CHECK(input.scalar_type() == at::kBFloat16, "input must be bfloat16");
     TORCH_CHECK(weight.scalar_type() == at::kBFloat16, "weight must be bfloat16");
@@ -217,9 +224,13 @@ void bf16_packed_gemm_kunpeng(at::Tensor input, at::Tensor weight, at::Tensor ou
     TORCH_CHECK(weight.size(1) == k, "A.k != W.k");
     TORCH_CHECK(output.size(0) == m && output.size(1) == n, "output shape mismatch");
 
-    kutacc::MatrixTilingBlock t = bgemm_find_optimal_tiling_plan(m, n, k);
-    auto [tile_m, tile_n, tile_k] = t;
-
+    if (tile_m <= 0 || tile_n <= 0 || tile_k <= 0) {
+        std::tie(tile_m, tile_n, tile_k) = bgemm_find_optimal_tiling_plan(m, n, k);
+    }
+    TORCH_CHECK(tile_m > 0 && tile_n > 0 && tile_k > 0, "tiling must be positive, got [", tile_m, ", ", tile_n, ", ",
+                tile_k, "]");
+    TORCH_CHECK(n % tile_n == 0, "tile_n=", tile_n, " does not divide n=", n);
+    TORCH_CHECK(k % tile_k == 0, "tile_k=", tile_k, " does not divide k=", k);
     TORCH_CHECK(tile_k % 2 == 0, "bf16_packed_gemm kernel only support tile_k % 2 == 0");
 
     int64_t blocks_in_k = k / tile_k;
@@ -231,10 +242,60 @@ void bf16_packed_gemm_kunpeng(at::Tensor input, at::Tensor weight, at::Tensor ou
                     "], workspace.numel()=", workspace.numel());
     }
 
+    kutacc::MatrixTilingBlock t = std::make_tuple(tile_m, tile_n, tile_k);
     bfloat16_t *tmpc = reinterpret_cast<bfloat16_t *>(workspace.data_ptr());
     kutacc::bf16_packed_gemm(m, n, k, t, reinterpret_cast<bfloat16_t *>(input.data_ptr()),
                              reinterpret_cast<bfloat16_t *>(weight.data_ptr()),
                              reinterpret_cast<bfloat16_t *>(output.data_ptr()), tmpc);
+}
+
+}  // namespace
+
+void bf16_packed_gemm_kunpeng(at::Tensor input, at::Tensor weight, at::Tensor output, at::Tensor workspace,
+                              int64_t num_threads)
+{
+    run_bf16_packed_gemm(input, weight, output, workspace, -1, -1, -1);
+}
+
+// Benchmark/tuning entry: identical kernel to bf16_packed_gemm_kunpeng, but the
+// tiling comes from the caller instead of the plan lookup. Consumed by
+// scripts/cpu_kunpeng/tools/tune_bf16_decode_tiling.py; not used at runtime.
+void bf16_packed_gemm_tiled_kunpeng(at::Tensor input, at::Tensor weight, at::Tensor output, at::Tensor workspace,
+                                    int64_t tile_m, int64_t tile_n, int64_t tile_k)
+{
+    run_bf16_packed_gemm(input, weight, output, workspace, tile_m, tile_n, tile_k);
+}
+
+// Benchmark helper for the decode tiling autotuner: read every byte of the
+// buffer once with the KuTACC thread pool to evict L2/L3 between timed calls.
+// This mirrors kutacc's test/flash_mla/cache_flush.h. The flush must run on the
+// same KuPL executor pool as the GEMM: doing it with a torch/OpenMP team wakes
+// the KuPL workers afterwards and that wake-up latency lands in the next timed
+// call (observed as a ~200us "fixed cost" on a 28us kernel).
+void cache_flush_kunpeng(at::Tensor buffer)
+{
+    TORCH_CHECK(buffer.scalar_type() == at::kByte, "flush buffer must be uint8");
+    TORCH_CHECK(buffer.is_contiguous(), "flush buffer must be contiguous");
+
+    uint8_t *data = buffer.data_ptr<uint8_t>();
+    const int64_t nbytes = buffer.numel();
+    const int64_t num_threads = kutacc::get_thread_num();
+    kutacc::parallel_for(0, num_threads, 1, [&](int64_t, int64_t) {
+        const int64_t tid = kutacc::get_thread_id();
+        int64_t begin = nbytes * tid / num_threads;
+        int64_t end = nbytes * (tid + 1) / num_threads;
+        volatile uint64_t sink = 0;
+        // Word-wise XOR keeps the flush bandwidth-bound; volatile keeps the
+        // loads alive without needing the result anywhere.
+        while (begin < end && (begin & 7) != 0) sink ^= data[begin++];
+        for (; begin + 8 <= end; begin += 8) {
+            uint64_t word;
+            memcpy(&word, data + begin, sizeof(word));
+            sink ^= word;
+        }
+        for (; begin < end; ++begin) sink ^= data[begin];
+        (void)sink;
+    });
 }
 
 void bf16_packed_gemm_f32_kunpeng(at::Tensor input, at::Tensor weight, at::Tensor output, at::Tensor workspace,
