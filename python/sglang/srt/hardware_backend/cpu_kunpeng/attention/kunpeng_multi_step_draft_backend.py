@@ -15,15 +15,24 @@ The per-step slots were assigned into ``req_to_token`` at columns
 the kunpeng decode metadata contract in `kunpeng_cpu_backend.py`).
 
 This wrapper mirrors `TritonMultiStepDraftBackend`: it holds ``num_steps - 1``
-independent per-step `KunpengCpuBackend` instances and pre-initializes each
-one's decode metadata for the context length of its step. It is registered in
+independent per-step `KunpengCpuBackend` instances and builds each one's decode
+metadata for the context length of its step. It is registered in
 `draft_utils.DraftBackendFactory.create_decode_backend` under ``kunpeng_cpu``
 so that ``draft_attn_backend`` is non-None when ``speculative_num_steps > 1``.
+
+The metadata is built LAZILY, per step, by :meth:`prepare_step_metadata` right
+before that step's forward (see `EAGLEWorker.draft_forward`), not once for the
+whole chain up front. The kunpeng CPU backend publishes the per-step
+block-wise index-K page map and the remapped write loc to the process-wide
+`KunpengSwapManager` singleton; building every step's metadata before the
+chain started therefore left the singleton holding only the LAST step's map,
+while each chain forward (which skips the backend init) consumed it. The
+scoring kernel kept `map_i` but the block swap-in DMA and the index-K write
+used `map_last` -- a page shift whenever the per-step page sets differed, and
+write slots computed from step 0's `out_cache_loc` for every step.
 """
 
 from typing import List
-
-import torch
 
 from sglang.srt.hardware_backend.cpu_kunpeng.attention.kunpeng_cpu_backend import (
     KunpengCpuBackend,
@@ -72,79 +81,102 @@ class KunpengCpuMultiStepDraftBackend:
             backend._mtp_topk_share = enabled
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
-        """Initialize every per-step backend's decode metadata.
+        """Snapshot the chain's base state; build NO step metadata yet.
 
-        Step ``i`` sees context length ``seq_lens + i + 1`` (the query token
-        of step i sits at column ``seq_lens + i`` and its KV is already in the
-        pool / req_to_token).
+        Each step's decode metadata is built by :meth:`prepare_step_metadata`
+        immediately before that step's forward. ``init_forward_metadata`` runs
+        before the chain (``EAGLEWorker.draft()``) and therefore only records
+        what every step derives from: the real (unpadded) ``seq_lens`` and the
+        per-step ``out_cache_loc`` pool.
 
-        Padding: the kunpeng MLA all2all slices the batch across the socket
-        tp group (``batchsize_per_tp = B // all2all_size``), so the batch must
-        be padded (bs % socket_tp == 0) before any metadata init. Normally
-        `ModelRunner.forward` pads via `prepare_mlp_sync_batch`, but
-        `EAGLEWorker.draft()` calls `init_forward_metadata` BEFORE the first
-        forward. The wrapper therefore pads temporarily, computes each step's
-        metadata on the padded shapes, and then restores the batch to its
-        REAL (unpadded) state — mirroring what
-        ``post_forward_mlp_sync_batch`` does after a forward. That keeps the
-        downstream rhythm identical to non-kunpeng (GPU) runs:
-        ``draft_forward`` reshapes the real out_cache_loc pool as
-        ``(batch_size, topk, num_steps)``, and each step's in-forward
-        ``prepare_mlp_sync_batch`` re-pads (setting ``_original_batch_size``
-        from the real batch size) while ``post_forward_mlp_sync_batch`` trims
-        the logits back via ``hidden_states_backup``.
+        Why lazily: the kunpeng CPU backend publishes the block-wise index-K
+        page map and the remapped write loc to the process-wide
+        `KunpengSwapManager` singleton. Building every step up front left the
+        singleton holding only the last step's map while each chain forward
+        (``skip_attn_backend_init=True``) consumed it, so the scoring kernel
+        used ``map_i`` while the block swap-in DMA and the index-K write used
+        ``map_last``.
 
-        Two shape subtleties handled before the temporary pad:
-        - ``input_ids`` may still hold a stale tensor from the previous round
-          (e.g. the rolled prefill prompt); upstream never trips over it
-          because ``draft_forward`` replaces input_ids before the first
-          runner-side prepare. Shape it to the step-0 input (bs * topk rows).
-        - The out_cache_loc pool is ``bs * topk * num_steps`` (one slot per
-          chain step), larger than the decode ``num_tokens``; hand prepare a
-          step-sized slice and restore the full pool afterwards.
+        Step ``i`` sees context length ``seq_lens + i + 1``: the query token of
+        step i sits at column ``seq_lens + i`` and its KV is already in the
+        pool / req_to_token. Padding (the kunpeng MLA all2all slices the batch
+        across the socket tp group, so ``bs % socket_tp == 0``) is applied
+        temporarily in ``prepare_step_metadata`` and then undone, mirroring
+        what ``post_forward_mlp_sync_batch`` does after a forward; each step's
+        in-forward ``prepare_mlp_sync_batch`` re-pads (setting
+        ``_original_batch_size`` from the real batch size) while
+        ``post_forward_mlp_sync_batch`` trims the logits back via
+        ``hidden_states_backup``.
         """
-        if forward_batch.global_num_tokens_cpu is None:
-            # No mlp sync: nothing pads anywhere, init directly on the batch.
-            self._init_step_backends(forward_batch, forward_batch.seq_lens)
-            return
+        self._chain_base_seq_lens = forward_batch.seq_lens
 
-        bs = forward_batch.batch_size
-        full_pool = forward_batch.out_cache_loc
-        assert full_pool is not None and full_pool.numel() == bs * self.topk * (
-            self.speculative_num_steps
-        ), (
-            f"draft decode out_cache_loc pool has {0 if full_pool is None else full_pool.numel()} "
-            f"slots, expected bs*topk*steps = "
-            f"{bs}*{self.topk}*{self.speculative_num_steps}"
-        )
+        if forward_batch.global_num_tokens_cpu is not None:
+            # Only the padding path needs the pool: it hands `prepare` a
+            # step-sized slice of it. Without mlp sync the pool is never
+            # sliced, so leave it unchecked rather than newly reject a
+            # deployment that used to pass.
+            full_pool = forward_batch.out_cache_loc
+            assert full_pool is not None and full_pool.numel() == (
+                forward_batch.batch_size * self.topk * self.speculative_num_steps
+            ), (
+                f"draft decode out_cache_loc pool has "
+                f"{0 if full_pool is None else full_pool.numel()} slots, "
+                f"expected bs*topk*steps = {forward_batch.batch_size}*"
+                f"{self.topk}*{self.speculative_num_steps}"
+            )
+
+    def prepare_step_metadata(self, step: int, forward_batch: ForwardBatch):
+        """Build step ``step``'s decode metadata right before its forward.
+
+        ``draft_forward`` has already assigned this step's ``input_ids``,
+        rotated ``out_cache_loc`` to the step's slot and selected
+        ``attn_backends[step]``. The batch is padded temporarily so the
+        metadata matches the shape the step's forward will run at, its context
+        length is advanced to ``seq_lens + step + 1``, and the batch is then
+        restored to the real state -- exactly the rhythm the eager/graph
+        forward re-establishes for itself.
+
+        Publishing this step's block-wise index-K map here (instead of once
+        for the whole chain) is what keeps the swap manager's singleton in
+        sync with the per-step page table the scoring kernel consumes.
+        """
+        if forward_batch.forward_mode.is_idle():
+            # Idle rounds carry no tokens and the upstream draft() call skips
+            # init_forward_metadata for them entirely; nothing to build here.
+            return
+        if step >= len(self.attn_backends):
+            raise ValueError(
+                f"draft chain step {step} has no backend "
+                f"(chain holds {len(self.attn_backends)})"
+            )
+        if getattr(self, "_chain_base_seq_lens", None) is None:
+            raise RuntimeError(
+                "prepare_step_metadata called before init_forward_metadata; "
+                "the draft chain base state was never snapshotted"
+            )
+        backend = self.attn_backends[step]
         spec_info = forward_batch.spec_info
 
-        # --- shape the per-token inputs to the step-0 size (real bs * topk).
-        if (
-            spec_info is not None
-            and spec_info.topk_index is not None
-            and spec_info.topk_index.numel() > 0
-        ):
-            step0_input = spec_info.topk_index.reshape(-1)
-            if forward_batch.input_ids is not None:
-                step0_input = step0_input.to(forward_batch.input_ids.dtype)
-            real_input_ids = step0_input
-        elif forward_batch.input_ids is not None:
-            real_input_ids = forward_batch.input_ids[: bs * self.topk]
-        else:
-            real_input_ids = None
-
-        # --- snapshot the real (unpadded) state.
+        # --- snapshot the real (unpadded, step-sized) state.
         real = {
-            "input_ids": real_input_ids,
-            "out_cache_loc": full_pool,
+            "input_ids": forward_batch.input_ids,
+            "out_cache_loc": forward_batch.out_cache_loc,
             "seq_lens": forward_batch.seq_lens,
             "seq_lens_cpu": forward_batch.seq_lens_cpu,
             "req_pool_indices": forward_batch.req_pool_indices,
             "positions": forward_batch.positions,
-            "batch_size": bs,
+            "batch_size": forward_batch.batch_size,
             "seq_lens_sum": forward_batch.seq_lens_sum,
             "forward_mode": forward_batch.forward_mode,
+            # `prepare_mlp_sync_batch` rewrites this list in place (and may
+            # rebind it to the max-length broadcast). Snapshot a copy so the
+            # temporary pad cannot leak its padded counts into the caller's
+            # state or into the next chain step.
+            "global_num_tokens_cpu": (
+                None
+                if forward_batch.global_num_tokens_cpu is None
+                else list(forward_batch.global_num_tokens_cpu)
+            ),
             "spec_hidden_states": getattr(spec_info, "hidden_states", None),
             "spec_topk_p": getattr(spec_info, "topk_p", None),
             "spec_topk_index": getattr(spec_info, "topk_index", None),
@@ -152,12 +184,28 @@ class KunpengCpuMultiStepDraftBackend:
             "spec_num_accepted_tokens": getattr(spec_info, "num_accepted_tokens", None),
         }
 
-        # --- temporary pad, compute per-step metadata, restore.
-        forward_batch.input_ids = real_input_ids
-        forward_batch.out_cache_loc = full_pool[: bs * self.topk]
-        forward_batch.prepare_mlp_sync_batch(self.model_runner)
+        base_seq_lens = self._chain_base_seq_lens
+        # --- temporary pad on THIS step's shapes, build the metadata, restore.
+        #
+        # The pad starts from the REAL (unpadded) state every step -- the
+        # previous step's `post_forward_mlp_sync_batch` (and this step's own
+        # restore below) put the batch back -- so the padded result is
+        # identical for every step, which is what makes "pad, then add the
+        # step offset" reproduce exactly the numbers the up-front chain-wide
+        # init used to compute.
+        if forward_batch.global_num_tokens_cpu is not None:
+            forward_batch.prepare_mlp_sync_batch(self.model_runner)
         try:
-            self._init_step_backends(forward_batch, forward_batch.seq_lens)
+            if forward_batch.seq_lens.shape[0] < base_seq_lens.shape[0]:
+                raise RuntimeError(
+                    "draft chain step padding shrank the sequence count "
+                    f"({base_seq_lens.shape[0]} -> "
+                    f"{forward_batch.seq_lens.shape[0]})"
+                )
+            forward_batch.seq_lens = forward_batch.seq_lens + (step + 1)
+            if forward_batch.seq_lens_cpu is not None:
+                forward_batch.seq_lens_cpu = forward_batch.seq_lens_cpu + (step + 1)
+            backend.init_forward_metadata(forward_batch)
         finally:
             forward_batch.input_ids = real["input_ids"]
             forward_batch.out_cache_loc = real["out_cache_loc"]
@@ -168,6 +216,7 @@ class KunpengCpuMultiStepDraftBackend:
             forward_batch.batch_size = real["batch_size"]
             forward_batch.seq_lens_sum = real["seq_lens_sum"]
             forward_batch.forward_mode = real["forward_mode"]
+            forward_batch.global_num_tokens_cpu = real["global_num_tokens_cpu"]
             if spec_info is not None:
                 if real["spec_hidden_states"] is not None:
                     spec_info.hidden_states = real["spec_hidden_states"]
@@ -179,22 +228,3 @@ class KunpengCpuMultiStepDraftBackend:
                     spec_info.num_accepted_drafts = real["spec_num_accepted_drafts"]
                 if real["spec_num_accepted_tokens"] is not None:
                     spec_info.num_accepted_tokens = real["spec_num_accepted_tokens"]
-
-    def _init_step_backends(
-        self, forward_batch: ForwardBatch, base_seq_lens: torch.Tensor
-    ):
-        """Init each per-step backend's decode metadata for its step context.
-
-        The batch must already be in its (padded) forward shape; step ``i``'s
-        context is ``seq_lens + i + 1``. ``forward_batch.seq_lens`` is
-        restored to the caller's value afterwards (``draft_forward`` rotates
-        positions / out_cache_loc itself).
-        """
-        base_seq_lens_cpu = forward_batch.seq_lens_cpu
-        for step, backend in enumerate(self.attn_backends):
-            forward_batch.seq_lens = base_seq_lens + (step + 1)
-            if base_seq_lens_cpu is not None:
-                forward_batch.seq_lens_cpu = base_seq_lens_cpu + (step + 1)
-            backend.init_forward_metadata(forward_batch)
-        forward_batch.seq_lens = base_seq_lens
-        forward_batch.seq_lens_cpu = base_seq_lens_cpu

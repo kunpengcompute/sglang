@@ -453,6 +453,13 @@ class EagleDraftWorker(BaseDraftWorker):
             forward_batch.attn_backend = self.draft_attn_backend.attn_backends[i]
             spec_info.hidden_states = hidden_states
 
+            # Kunpeng CPU: build THIS step's decode metadata right before its
+            # forward so the swap-manager singleton holds the step's own
+            # block-wise index-K page map / write loc (see
+            # KunpengCpuMultiStepDraftBackend.prepare_step_metadata).
+            if hasattr(self.draft_attn_backend, "prepare_step_metadata"):
+                self.draft_attn_backend.prepare_step_metadata(i, forward_batch)
+
             # Run forward
             logits_output = self.draft_runner.forward(
                 forward_batch, skip_attn_backend_init=True

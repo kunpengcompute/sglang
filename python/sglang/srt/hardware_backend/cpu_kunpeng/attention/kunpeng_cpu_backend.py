@@ -1866,6 +1866,16 @@ class KunpengCpuBackend(AttentionBackend):
         unique_blocks = torch.unique(torch.cat([table_blocks, new_blocks]))
 
         num_unique = int(unique_blocks.shape[0])
+        if num_unique == 0:
+            # Degenerate step (all-padding batch mirror / every block table
+            # row <= 0 / every out_cache_loc slot -1): nothing is scored and
+            # nothing is written, so this step must not swap index-K at all.
+            # Leave the map unset (it was reset at forward entry) so every
+            # consumer takes the whole-layer / DDR path: `unique_blocks.max()`
+            # below would raise on an empty tensor, and an empty-but-published
+            # map would claim block-wise is active and then index the scorer's
+            # page table with an empty DDR->HBM table.
+            return
         # SDMA event budget: block-wise swap consumes one event per page and
         # two ping-pong mirrors stay in flight. Past the per-layer page cap the
         # driver cannot serve that many events (kupl_memcpy_async -> -1), so

@@ -48,7 +48,10 @@ Covers (see doc/GLM-5.3_Kunpeng_Indexer实现计划.md §9.4):
       scan starting at the first non-direct full indexer; the fp8 (e4m3 +
       ue8m0) pool paths (decode golden, store op, buffers, PD wire format)
       including the fp8 + HBM-swap double-write (code mirror only, scale
-      row stays DDR).
+      row stays DDR); the per-step block-wise map of a multi-step draft
+      chain (each chain step must publish ITS OWN page map / write loc --
+      building all steps up front left the swap-manager singleton holding
+      the last step's map) and the empty-page-set no-op guard.
 """
 
 import os
@@ -1176,6 +1179,284 @@ def test_index_k_blockwise_event_budget_fallback():
             os.environ.pop("SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS", None)
         else:
             os.environ["SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS"] = saved_limit
+
+
+def test_draft_chain_step_metadata_is_per_step():
+    """Each draft-chain step must publish ITS OWN index-K page map.
+
+    The kunpeng CPU backend publishes the block-wise index-K page map and the
+    remapped write loc to the process-wide `KunpengSwapManager` singleton,
+    while the scoring kernel reads the per-step `forward_metadata`. Building
+    every step's metadata before the chain started therefore left the
+    singleton holding only the LAST step's map: the swap-in DMA and the
+    index-K write used `map_last` while the scorer used `map_i` (a page shift
+    whenever the per-step page sets differed, and write slots computed from
+    step 0's `out_cache_loc` for every step).
+
+    The chain now builds each step lazily, right before its forward, so the
+    singleton always matches the step being forwarded. This test drives the
+    wrapper's two entry points and checks:
+      - `init_forward_metadata` builds no step metadata at all,
+      - `prepare_step_metadata(i)` builds exactly step `i`, with that step's
+        context (+i+1) and that step's out_cache_loc,
+      - the batch is restored afterwards, and
+      - only the last prepared step's map is live when the chain returns.
+    """
+    try:
+        from sglang.srt.hardware_backend.cpu_kunpeng.attention.kunpeng_multi_step_draft_backend import (
+            KunpengCpuMultiStepDraftBackend,
+        )
+        from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import (
+            KunpengSwapManager,
+        )
+    except Exception:
+        print("  [skip] draft backend / swap manager not importable")
+        return
+
+    from types import SimpleNamespace
+
+    num_steps = 3
+    page_size = 64
+    bs = 2
+    base = torch.tensor([100, 200], dtype=torch.int64)
+    # One slot per (step, sequence). Each step sits on a DIFFERENT DDR page AND
+    # at a DISTINCT offset inside it, so a wrong step's loc is detectable even
+    # after compaction (page ids compact to 0..N-1, so two steps on distinct
+    # pages could otherwise still land on the same HBM slot).
+    pool = torch.tensor(
+        [
+            [3, 5],  # step 0 -> DDR page 0, offsets 3/5
+            [page_size + 7, page_size + 9],  # step 1 -> page 1, offsets 7/9
+            [2 * page_size + 11, 2 * page_size + 13],  # step 2 -> page 2, 11/13
+        ],
+        dtype=torch.int64,
+    )
+
+    mgr = object.__new__(KunpengSwapManager)
+    mgr.enable_swap_index_k_in = True
+    mgr.enable_swap_index_k_blockwise = True
+    mgr._idle_forward = False
+    mgr._ensure_index_k_state()
+
+    seen = []
+
+    def make_backend(step):
+        backend = SimpleNamespace()
+
+        def init_forward_metadata(fb):
+            # Mirror what KunpengCpuBackend._init_index_k_blockwise_map does:
+            # derive the step's DDR page set from the loc it is handed and
+            # publish it to the singleton.
+            loc = fb.out_cache_loc
+            blocks = torch.unique(loc // page_size).to(torch.int32)
+            ddr_to_hbw = torch.full(
+                (int(blocks.max()) + 1,), -1, dtype=torch.int32
+            )
+            ddr_to_hbw[blocks] = torch.arange(
+                blocks.shape[0], dtype=torch.int32
+            )
+            mgr.set_index_k_blockwise_map(
+                blocks,
+                torch.arange(blocks.shape[0], dtype=torch.int32),
+                ddr_to_hbw,
+                page_size,
+            )
+            mgr.set_index_k_blockwise_cache_loc(
+                mgr.remap_index_k_slots(loc.to(torch.int64))
+            )
+            seen.append(
+                (
+                    step,
+                    fb.seq_lens.clone(),
+                    loc.clone(),
+                )
+            )
+
+        backend.init_forward_metadata = init_forward_metadata
+        return backend
+
+    wrapper = object.__new__(KunpengCpuMultiStepDraftBackend)
+    wrapper.topk = 1
+    wrapper.speculative_num_steps = num_steps
+    wrapper.model_runner = SimpleNamespace()
+    wrapper.attn_backends = [make_backend(i) for i in range(num_steps - 1)]
+
+    fb = SimpleNamespace(
+        input_ids=torch.zeros(bs, dtype=torch.int64),
+        out_cache_loc=pool,
+        seq_lens=base,
+        seq_lens_cpu=base,
+        req_pool_indices=torch.arange(bs),
+        positions=base.clone(),
+        batch_size=bs,
+        seq_lens_sum=int(base.sum()),
+        forward_mode=SimpleNamespace(is_idle=lambda: False),
+        global_num_tokens_cpu=None,  # no mlp sync -> no padding pass
+        spec_info=None,
+    )
+
+    # --- chain entry: snapshot only, no step metadata yet.
+    wrapper.init_forward_metadata(fb)
+    assert seen == [], f"init_forward_metadata must not build step metadata: {seen}"
+    assert not mgr.index_k_blockwise_active(), (
+        "no step has run yet, so no block-wise map may be live"
+    )
+
+    # --- per-step: each step publishes its own map right before its forward.
+    step_locs = [pool[i] for i in range(num_steps - 1)]
+    for step in range(num_steps - 1):
+        # draft_forward assigns the step's loc / backend before preparing.
+        fb.out_cache_loc = step_locs[step]
+        fb.attn_backend = wrapper.attn_backends[step]
+        wrapper.prepare_step_metadata(step, fb)
+
+        seen_step, seq_lens_at_init, loc_at_init = seen[-1]
+        assert seen_step == step, (seen_step, step)
+        # Step i's context is seq_lens + i + 1.
+        assert seq_lens_at_init.tolist() == (base + step + 1).tolist(), (
+            f"step {step} metadata built for {seq_lens_at_init.tolist()}, "
+            f"expected {(base + step + 1).tolist()}"
+        )
+        assert loc_at_init.tolist() == step_locs[step].tolist(), (
+            f"step {step} metadata built from loc {loc_at_init.tolist()}, "
+            f"expected {step_locs[step].tolist()}"
+        )
+        # The singleton must now hold THIS step's map, not an earlier one.
+        assert mgr.index_k_blockwise_active()
+        expect_blocks = torch.unique(step_locs[step] // page_size).to(torch.int32)
+        assert mgr._index_k_blockwise_ddr_block_ids.tolist() == expect_blocks.tolist()
+        expect_write = mgr.remap_index_k_slots(step_locs[step].to(torch.int64))
+        assert (
+            mgr.get_index_k_hbm_write_loc(step_locs[step]).tolist()
+            == expect_write.tolist()
+        )
+        # Invariant: this step's new-token pages must all resolve to a real
+        # HBM slot. A -1 here means the store kernel silently skips the row,
+        # so the step's index-K never reaches the mirror.
+        write_loc = mgr.get_index_k_hbm_write_loc(step_locs[step])
+        assert bool((write_loc >= 0).all()), (
+            f"step {step}: write loc {write_loc.tolist()} has -1 entries -- "
+            f"the live map {mgr._index_k_blockwise_ddr_block_ids.tolist()} "
+            f"does not cover this step's pages {expect_blocks.tolist()}"
+        )
+
+        # The batch is restored to its real state for the next step.
+        assert fb.out_cache_loc.tolist() == step_locs[step].tolist()
+        assert fb.seq_lens.tolist() == base.tolist(), (
+            f"step {step} left seq_lens at {fb.seq_lens.tolist()}, "
+            f"expected the chain base {base.tolist()}"
+        )
+        assert fb.seq_lens_cpu.tolist() == base.tolist()
+
+    assert len(seen) == num_steps - 1, seen
+
+    # --- the map live when the chain returns is the LAST prepared step's.
+    last_loc = step_locs[-1]
+    assert mgr.get_index_k_hbm_write_loc(last_loc).tolist() == (
+        mgr.remap_index_k_slots(last_loc.to(torch.int64)).tolist()
+    )
+    # ...and NOT step 0's map (the bug: the last init won while step 0's map
+    # was the one every earlier step needed). The page sets here are distinct
+    # by construction, so this is a real witness, not a coincidence.
+    assert mgr._index_k_blockwise_ddr_block_ids.tolist() != (
+        torch.unique(step_locs[0] // page_size).to(torch.int32).tolist()
+    ), "the singleton still holds step 0's map after the chain"
+
+    # --- preparing an EARLIER step again re-publishes THAT step (not a no-op),
+    # so a chain that revisits a step never inherits a later step's map.
+    fb.out_cache_loc = step_locs[0]
+    wrapper.prepare_step_metadata(0, fb)
+    assert seen[-1][0] == 0
+    assert seen[-1][1].tolist() == (base + 1).tolist()
+    assert mgr._index_k_blockwise_ddr_block_ids.tolist() == (
+        torch.unique(step_locs[0] // page_size).to(torch.int32).tolist()
+    )
+
+    # --- reproduce the OLD (buggy) ordering to prove the defect is real:
+    # build EVERY step's metadata up front, the way the removed eager
+    # `_init_step_backends` did, then let step 0 forward. The singleton keeps
+    # the LAST step's map and the LAST step's write loc, so step 0 writes its
+    # index-K to the LAST step's HBM slots -- the mirror rows the scorer reads
+    # for step 0 stay stale, and step 0's own slots are never written.
+    #
+    # First pin down step 0's CORRECT write loc under the fixed ordering.
+    mgr.reset_index_k_blockwise_map()
+    fb.out_cache_loc = step_locs[0]
+    wrapper.prepare_step_metadata(0, fb)
+    step0_correct = mgr.get_index_k_hbm_write_loc(step_locs[0]).clone()
+    assert bool((step0_correct >= 0).all())
+    # Now the old up-front ordering: step 0's forward would consume the LAST
+    # step's map / write loc instead.
+    mgr.reset_index_k_blockwise_map()
+    for s in range(num_steps - 1):
+        fb.out_cache_loc = step_locs[s]
+        wrapper.attn_backends[s].init_forward_metadata(fb)
+    fb.out_cache_loc = step_locs[0]
+    stale_write = mgr.get_index_k_hbm_write_loc(step_locs[0])
+    assert stale_write.tolist() != step0_correct.tolist(), (
+        "expected the up-front ordering to hand step 0 a WRONG write loc; got "
+        f"{stale_write.tolist()} == step 0's own {step0_correct.tolist()} -- "
+        "the reproduction no longer holds, so this test no longer guards the "
+        "ordering contract"
+    )
+    # ...whereas preparing step 0 right before its forward is correct again.
+    wrapper.prepare_step_metadata(0, fb)
+    fixed_write = mgr.get_index_k_hbm_write_loc(step_locs[0])
+    assert bool((fixed_write >= 0).all()), (
+        f"step 0's write loc still has -1 rows: {fixed_write.tolist()}"
+    )
+    assert fixed_write.tolist() == step0_correct.tolist()
+
+    mgr.reset_index_k_blockwise_map()
+    assert not mgr.index_k_blockwise_active()
+
+
+def test_index_k_blockwise_empty_page_set_is_a_no_op():
+    """An empty index-K page set must skip the map, not crash on max().
+
+    A DP padding mirror / an all-(-1) out_cache_loc step has nothing to score
+    and nothing to write, so block-wise swap must be skipped for that step.
+    `unique_blocks.max()` raises on an empty tensor, and a published empty map
+    would make `index_k_blockwise_active()` claim block-wise is on while the
+    remap table is empty.
+    """
+    try:
+        from sglang.srt.hardware_backend.cpu_kunpeng.attention.kunpeng_cpu_backend import (
+            KunpengCpuBackend,
+        )
+    except Exception:
+        print("  [skip] kunpeng backend not importable")
+        return
+
+    from types import SimpleNamespace
+
+    page_size = 64
+    backend = object.__new__(KunpengCpuBackend)
+    mgr = SimpleNamespace()
+    mgr.enable_swap_index_k_blockwise = True
+    mgr.index_k_blockwise_max_blocks = lambda: 512
+    mgr.index_k_blockwise_supported = lambda n: int(n) <= 512
+    mgr.index_k_hbm_capacity_pages = lambda ps: 1 << 20
+    published = []
+    mgr.set_index_k_blockwise_map = lambda *a, **k: published.append(a)
+    mgr.set_index_k_blockwise_cache_loc = lambda *a, **k: published.append(a)
+    mgr.remap_index_k_slots = lambda loc: loc
+    backend.swap_mgr = mgr
+
+    metadata = SimpleNamespace(
+        page_size=page_size,
+        # All-zero block table of width 0 == "no sequence in this batch".
+        indexer_block_table=torch.zeros((2, 0), dtype=torch.int32),
+        indexer_block_table_hbm=None,
+    )
+    # Every new-token slot is -1 (DP padding mirror).
+    fb = SimpleNamespace(out_cache_loc=torch.full((4,), -1, dtype=torch.int64))
+
+    backend._init_index_k_blockwise_map(metadata, fb)
+    assert published == [], (
+        f"an empty page set must not publish a block-wise map: {published}"
+    )
+    assert metadata.indexer_block_table_hbm is None
 
 
 def test_skip_topk_chain():
@@ -2721,6 +3002,8 @@ def main():
         ("M. test_index_k_swap_skips_direct_layers", test_index_k_swap_skips_direct_layers),
         ("M. test_index_k_blockwise_swap", test_index_k_blockwise_swap),
         ("M. test_index_k_blockwise_event_budget_fallback", test_index_k_blockwise_event_budget_fallback),
+        ("M. test_draft_chain_step_metadata_is_per_step", test_draft_chain_step_metadata_is_per_step),
+        ("M. test_index_k_blockwise_empty_page_set_is_a_no_op", test_index_k_blockwise_empty_page_set_is_a_no_op),
         ("D. test_skip_topk_chain", test_skip_topk_chain),
         ("E. test_index_topk_share", test_index_topk_share),
         ("E. test_index_topk_share_seed_capture", test_index_topk_share_seed_capture),
