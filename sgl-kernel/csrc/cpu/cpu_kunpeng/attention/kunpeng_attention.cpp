@@ -1256,6 +1256,110 @@ void bf16_packed_gemm_rows_kunpeng(
 }
 
 
+// Vision-tower fused rope + padding for the Kunpeng flash branch.
+//
+// The Qwen-VL vision tower evaluates the neox split-half rotary in bf16
+// (o1 = t1*c - t2*s; o2 = t2*c + t1*s) and then hands q/k/v to
+// flash_attention_with_workspace, whose operands must be zero-padded to
+// the 64-column head grid with BR/BC tail rows. Doing both through eager
+// ATen costs a ~16-op rope chain plus three padded strided copies per
+// block. This kernel applies the rotation while writing the padded
+// buffers in a single pass: rows are independent, the cos/sin tables are
+// [T, 1, rot] contiguous (head broadcast), and the padded tail rows /
+// head-dim tail columns are left at their pre-zeroed state (the Python
+// caller zeroes the buffers once per tower pass).
+//
+// Inputs are the UNROTATED q/k (the Python caller defers the rope when
+// this kernel is available) plus v (no rope). The math matches the bf16
+// Python fast path up to one bf16 ulp: ATen rounds after each mul/add
+// while this kernel accumulates in fp32 and rounds once; the Python
+// one-shot A/B check verifies the deviation and falls back on mismatch.
+void vision_rope_pad_kunpeng(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor cos, at::Tensor sin,
+                             at::Tensor padded_q, at::Tensor padded_k, at::Tensor padded_v)
+{
+    TORCH_CHECK(q.scalar_type() == at::kBFloat16 && k.scalar_type() == at::kBFloat16 &&
+                    v.scalar_type() == at::kBFloat16,
+                "q/k/v must be bfloat16");
+    TORCH_CHECK(cos.scalar_type() == at::kBFloat16 && sin.scalar_type() == at::kBFloat16,
+                "cos/sin must be bfloat16");
+    TORCH_CHECK(q.dim() == 3 && k.dim() == 3 && v.dim() == 3, "q/k/v must be 3D [rows, heads, head_dim]");
+    TORCH_CHECK(cos.dim() == 3 && sin.dim() == 3, "cos/sin must be 3D [rows, 1, rot]");
+
+    const int64_t rows = q.size(0);
+    const int64_t heads = q.size(1);
+    const int64_t qk_dim = q.size(2);
+    const int64_t vo_dim = v.size(2);
+    const int64_t rot = qk_dim / 2;
+
+    TORCH_CHECK(rows > 0 && qk_dim % 2 == 0, "qk_head_dim must be even and rows positive");
+    TORCH_CHECK(k.size(0) == rows && k.size(1) == heads && k.size(2) == qk_dim, "k shape mismatch");
+    TORCH_CHECK(v.size(0) == rows && v.size(1) == heads, "v shape mismatch");
+    TORCH_CHECK(cos.size(0) >= rows && cos.size(2) == rot, "cos shape mismatch");
+    TORCH_CHECK(sin.size(0) >= rows && sin.size(2) == rot, "sin shape mismatch");
+    TORCH_CHECK(padded_q.dim() == 3 && padded_q.size(0) >= rows && padded_q.size(1) == heads &&
+                    padded_q.size(2) >= qk_dim,
+                "padded_q shape mismatch");
+    TORCH_CHECK(padded_k.dim() == 3 && padded_k.size(0) >= rows && padded_k.size(1) == heads &&
+                    padded_k.size(2) >= qk_dim,
+                "padded_k shape mismatch");
+    TORCH_CHECK(padded_v.dim() == 3 && padded_v.size(0) >= rows && padded_v.size(1) == heads &&
+                    padded_v.size(2) >= vo_dim,
+                "padded_v shape mismatch");
+    TORCH_CHECK(q.is_contiguous() && k.is_contiguous() && v.is_contiguous(), "q/k/v must be contiguous");
+    TORCH_CHECK(cos.is_contiguous() && sin.is_contiguous(), "cos/sin must be contiguous");
+    TORCH_CHECK(padded_q.is_contiguous() && padded_k.is_contiguous() && padded_v.is_contiguous(),
+                "padded buffers must be contiguous");
+    TORCH_CHECK(padded_q.size(2) == padded_k.size(2), "padded_q/padded_k head-dim mismatch");
+
+    const int64_t pad_qk = padded_q.size(2);
+    const int64_t pad_vo = padded_v.size(2);
+
+    auto *q_ptr = reinterpret_cast<const c10::BFloat16 *>(q.data_ptr());
+    auto *k_ptr = reinterpret_cast<const c10::BFloat16 *>(k.data_ptr());
+    auto *v_ptr = reinterpret_cast<const c10::BFloat16 *>(v.data_ptr());
+    auto *c_ptr = reinterpret_cast<const c10::BFloat16 *>(cos.data_ptr());
+    auto *s_ptr = reinterpret_cast<const c10::BFloat16 *>(sin.data_ptr());
+    auto *pq_ptr = reinterpret_cast<c10::BFloat16 *>(padded_q.data_ptr());
+    auto *pk_ptr = reinterpret_cast<c10::BFloat16 *>(padded_k.data_ptr());
+    auto *pv_ptr = reinterpret_cast<c10::BFloat16 *>(padded_v.data_ptr());
+
+    // Rows are independent (each writes its own [heads, pad] slab of the
+    // padded buffers), so split over the kupl executors the same way the
+    // other kunpeng attention kernels do. Only the live columns
+    // [0, qk_dim) / [0, vo_dim) of each row are written; the tail columns
+    // stay zero from the Python-side one-time zero_.
+    kutacc::parallel_for(0, rows, 1, [&](int64_t start, int64_t end) {
+        for (int64_t i = start; i < end; ++i) {
+            const int64_t ro = i * rot;
+            for (int64_t h = 0; h < heads; ++h) {
+                const int64_t src = i * heads + h;
+                const c10::BFloat16 *qr = q_ptr + src * qk_dim;
+                const c10::BFloat16 *kr = k_ptr + src * qk_dim;
+                const c10::BFloat16 *vr = v_ptr + src * vo_dim;
+                c10::BFloat16 *pqr = pq_ptr + src * pad_qk;
+                c10::BFloat16 *pkr = pk_ptr + src * pad_qk;
+                c10::BFloat16 *pvr = pv_ptr + src * pad_vo;
+                for (int64_t d = 0; d < rot; ++d) {
+                    const float c = float(c_ptr[ro + d]);
+                    const float s = float(s_ptr[ro + d]);
+                    const float q1 = float(qr[d]);
+                    const float q2 = float(qr[rot + d]);
+                    pqr[d] = c10::BFloat16(q1 * c - q2 * s);
+                    pqr[rot + d] = c10::BFloat16(q2 * c + q1 * s);
+                    const float k1 = float(kr[d]);
+                    const float k2 = float(kr[rot + d]);
+                    pkr[d] = c10::BFloat16(k1 * c - k2 * s);
+                    pkr[rot + d] = c10::BFloat16(k2 * c + k1 * s);
+                }
+                for (int64_t d = 0; d < vo_dim; ++d) {
+                    pvr[d] = vr[d];
+                }
+            }
+        }
+    });
+}
+
+
 void flash_attention_with_workspace(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor out, at::Tensor workspace,
                                     bool causal, double softmax_scale, at::Tensor query_start_loc,
                                     at::Tensor key_start_loc, int64_t chunked_prefill_size,
