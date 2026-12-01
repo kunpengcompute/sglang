@@ -189,7 +189,7 @@ def _check_quant(kunpeng) -> bool:
     return True
 
 
-def _check_kutacc(m: int, n: int, k: int, kunpeng, with_bias: bool = False) -> None:
+def _check_kutacc(m: int, n: int, k: int, kunpeng) -> None:
     from sglang.srt.layers.quantization.gptq_cpu import (
         _apply_kutacc_int8,
         _prepare_kutacc_int8,
@@ -210,25 +210,29 @@ def _check_kutacc(m: int, n: int, k: int, kunpeng, with_bias: bool = False) -> N
 
     rng = np.random.default_rng(m * 37 + n * 131 + k)
     x = _f32_to_bf16_tensor((rng.standard_normal((m, k)) * 0.5).astype(np.float32))
-    bias = None
-    if with_bias:
-        bias = _f32_to_bf16_tensor((rng.standard_normal(n) * 0.1).astype(np.float32))
 
-    out = _apply_kutacc_int8(layer, x, bias)
+    # Biased layers never reach this operator (the load-time selection keeps
+    # them on bf16), so a bias is rejected instead of mutating the output.
+    try:
+        _apply_kutacc_int8(layer, x, torch.zeros(n, dtype=torch.bfloat16))
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("the int8 path accepted a bias")
+
+    out = _apply_kutacc_int8(layer, x)
 
     # Exact int8 math in f32, on the activations the kernel really received.
     act_int8, act_scale = kunpeng.quant_kunpeng(x)
     act = act_int8.numpy().astype(np.float32) * act_scale.numpy()[:, None]
     ref = act @ (weight_ref.astype(np.float32) * channel_ref[:, None]).T
-    if bias is not None:
-        ref = ref + _bf16_tensor_to_f32(bias)
 
     # The kernel rounds its K-block partials to bf16.
     diff = np.abs(_bf16_tensor_to_f32(out) - ref)
     tol = 0.02 * np.abs(ref).max()
     tile_n, tile_k = layer.gptq_int8_tile
     print(
-        f"  M={m:4d} N={n:4d} K={k:4d}{' bias' if with_bias else ''} "
+        f"  M={m:4d} N={n:4d} K={k:4d} "
         f"tile_n={tile_n} tile_k={tile_k} max_abs={diff.max():.4g} tol={tol:.4g}"
     )
     assert np.isfinite(_bf16_tensor_to_f32(out)).all(), f"non-finite output M={m} N={n} K={k}"
@@ -333,7 +337,6 @@ def main() -> int:
         try:
             for m in MS:
                 _check_kutacc(m, n, k, kunpeng)
-            _check_kutacc(7, n, k, kunpeng, with_bias=True)
         except Exception as exc:
             # One shape the kernel cannot serve must not hide the other shapes.
             failed = True

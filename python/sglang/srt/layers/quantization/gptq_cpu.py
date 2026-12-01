@@ -151,6 +151,10 @@ def _apply_kutacc_int8(layer, x, bias=None):
     dynamic activation quantization, then the GEMM that packs the
     activations on the fly.
     """
+    # Only bias-free layers are converted (see _try_prepare_native_int8): an
+    # in-place add on the GEMM output would not replay from a captured graph,
+    # and the bf16 weight no longer exists once the layer is on int8.
+    assert bias is None, "the native int8 GPTQ path does not support bias"
     from sglang.srt.graph import ops as kunpeng
 
     shape = x.shape
@@ -184,8 +188,10 @@ def _apply_kutacc_int8(layer, x, bias=None):
         profile_name=f"s8_s8_gemm_bf16_dq_kunpeng@M{m}xN{n}xK{k}"
         f"T{m}x{tile_n}x{tile_k}",
     )
-    if bias is not None:
-        output += bias.reshape(1, -1).to(output.dtype)
+    # The int8 path is only selected for bias-free layers (see
+    # _try_prepare_native_int8), so `bias` is always None here.
+    if output.dtype != x.dtype:
+        output = output.to(x.dtype)
     return output.view(*shape[:-1], n)
 
 
@@ -429,6 +435,10 @@ class GPTQLinearCPUMethod(GPTQLinearMethod):
         return weight.to(scales.dtype).t().contiguous()
 
     def _is_symmetric_zero_point(self, layer: torch.nn.Module, n: int) -> bool:
+        # The packing below (four int8 zeros per int32, 8-bit unpack) only
+        # holds for 8-bit checkpoints; other widths never take this path.
+        if self.quant_config.weight_bits != 8:
+            return False
         qzeros = layer.qzeros.data
         if qzeros.dim() != 2 or qzeros.shape[1] * 4 != n:
             return False
@@ -465,6 +475,12 @@ class GPTQLinearCPUMethod(GPTQLinearMethod):
             return False
         if not is_cpu_920f():
             return False
+        # The int8 path has no bias epilogue (an in-place add on the GEMM
+        # output would not replay from a captured graph), and the bf16 weight
+        # no longer exists once the layer is converted, so a biased layer has
+        # to keep the dequantize-once path.
+        if getattr(layer, "bias", None) is not None:
+            return False
         qcfg = self.quant_config
         if qcfg.weight_bits != 8 or qcfg.desc_act:
             return False
@@ -491,23 +507,29 @@ class GPTQLinearCPUMethod(GPTQLinearMethod):
         global _native_int8_logged
         try:
             _prepare_kutacc_int8(layer, weight_int8, scales, int(group_size))
-        except RuntimeError as exc:
-            # No (tile_n, tile_k) with (N / tile_n) * (K / tile_k) == 32,
-            # or the kernels did not reproduce the probe row: the Kutacc
-            # GEMM cannot serve this layer.
+        except Exception as exc:
+            # No (tile_n, tile_k) with (N / tile_n) * (K / tile_k) == 32, the
+            # kernels did not reproduce the probe row, or an operand could not
+            # be built (numpy dtype, a missing op, an allocator that needs a
+            # forward). Any of them means this layer keeps bf16; none of them
+            # may abort model load.
             logger.warning(
-                "GPTQ-Int8: N=%d K=%d cannot use the Kutacc int8 GEMM (%s); "
+                "GPTQ-Int8: N=%d K=%d cannot use the Kutacc int8 GEMM (%s: %s); "
                 "using dequantized bf16 weights",
                 n,
                 k,
+                type(exc).__name__,
                 exc,
             )
             return False
         if not _native_int8_logged:
             _native_int8_logged = True
-            logger.info(
-                "GPTQ-Int8: using the Kutacc int8 GEMM (W8A8 kernel) with "
-                "per-channel requantized weights"
+            logger.warning(
+                "GPTQ-Int8: running projections on the Kutacc int8 GEMM with "
+                "per-channel requantized weights; the per-group GPTQ scales are "
+                "folded at load time, which changes the numerics (about 1% "
+                "relative weight error). Set SGLANG_GPTQ_NATIVE_INT8=0 to keep "
+                "the dequantized bf16 path."
             )
         layer._gptq_native_int8 = "kutacc"
         del layer.qweight, layer.qzeros, layer.scales, layer.g_idx
