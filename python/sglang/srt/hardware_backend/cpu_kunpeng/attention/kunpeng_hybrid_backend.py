@@ -222,6 +222,12 @@ class KunpengGDNBackend(GDNAttnBackend):
                 q, k, v, g, beta, state_rows, qsl, workspace,
                 mixed_qkv, conv, plan.dst, plan.conv_start, plan.track_states,
                 plan.offsets, plan.tokens, prefill_graph.CHECKPOINT_GRAPH_GRAIN,
+                profile_name=(
+                    f"qwen_gdn_prefill_multi_checkpoint@M{q.shape[1]}"
+                    f"xS{qsl.numel() - 1}"
+                    f"xHQ{q.shape[2]}xHV{v.shape[2]}"
+                    f"xDK{q.shape[3]}xDV{v.shape[3]}"
+                ),
             )
             scatter(state, indices, state_rows)
             # Padding rows land in the reserved dummy slot.

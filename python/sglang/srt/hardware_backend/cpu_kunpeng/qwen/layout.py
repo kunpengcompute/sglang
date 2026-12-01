@@ -78,8 +78,14 @@ def gdn_projection_split(qkvz, ba, hk, hv, dk, dv):
     from sglang.srt.graph import ops
 
     # One graph-owned flat retains all four alias regions through last consumer.
-    flat = ops.qwen_gdn_projection_split_flat(qkvz, ba, hk, hv, dk, dv)
     rows = qkvz.shape[0]
+    flat = ops.qwen_gdn_projection_split_flat(
+        qkvz, ba, hk, hv, dk, dv,
+        profile_name=(
+            f"qwen_gdn_projection_split_flat@M{rows}"
+            f"xHK{hk}xHV{hv}xDK{dk}xDV{dv}"
+        ),
+    )
     qkv_width, v_width = 2 * hk * dk + hv * dv, hv * dv
     qkv_numel, z_numel, ba_numel = rows * qkv_width, rows * v_width, rows * hv
     offset = flat.storage_offset()

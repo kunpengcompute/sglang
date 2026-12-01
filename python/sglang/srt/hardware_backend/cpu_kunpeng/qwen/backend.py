@@ -115,7 +115,10 @@ class QwenGemmaRMSNorm(GemmaRMSNorm):
             flat_x = x.reshape(-1, x.shape[-1])
             if residual is None:
                 return ops.rmsnorm_quant_kunpeng(
-                    flat_x, self.gemma_weight, self.variance_epsilon
+                    flat_x, self.gemma_weight, self.variance_epsilon,
+                    profile_name=(
+                        f"rmsnorm_quant_kunpeng@M{flat_x.shape[0]}xN{flat_x.shape[1]}"
+                    ),
                 )
             if post_residual_addition is not None:
                 residual = ops.tensor_binary(residual, post_residual_addition, 0)
@@ -124,23 +127,33 @@ class QwenGemmaRMSNorm(GemmaRMSNorm):
                 residual.reshape(-1, residual.shape[-1]),
                 self.gemma_weight,
                 self.variance_epsilon,
+                profile_name=(
+                    f"fused_add_rmsnorm_quant_kunpeng@M{flat_x.shape[0]}"
+                    f"xN{flat_x.shape[1]}"
+                ),
             )
             if quantize:
                 # Match the common RMSNorm explicit quantize=True protocol.
                 return q, scale, residual
             return (q, scale), residual
+        flat_x = x.reshape(-1, x.shape[-1])
+        rows, hidden = flat_x.shape
         if residual is not None:
             if post_residual_addition is not None:
                 residual = ops.tensor_binary(residual, post_residual_addition, 0)
             out = ops.fused_add_rmsnorm_kunpeng(
-                x.reshape(-1, x.shape[-1]),
+                flat_x,
                 residual.reshape(-1, residual.shape[-1]),
                 self.gemma_weight,
                 self.variance_epsilon,
+                profile_name=(
+                    f"fused_add_rmsnorm_kunpeng@M{rows}xN{hidden}"
+                ),
             )
             return out.reshape_as(x), residual
         return ops.rmsnorm_kunpeng(
-            x.reshape(-1, x.shape[-1]), self.gemma_weight, self.variance_epsilon
+            flat_x, self.gemma_weight, self.variance_epsilon,
+            profile_name=f"rmsnorm_kunpeng@M{rows}xN{hidden}",
         ).reshape_as(x)
 
 
@@ -184,6 +197,11 @@ class QwenGDNKernel(LinearAttnKernelBase):
                     return ops.qwen_p20_gdn_postconv(
                         A_log, dt_bias, post_conv_base, contiguous(a), contiguous(b),
                         ssm_states, cache_indices, workspace, q_view.shape[1],
+                        profile_name=(
+                            f"qwen_p20_gdn_postconv@B{post_conv_base.shape[0]}"
+                            f"xHQ{q_view.shape[1]}xHV{v_view.shape[1]}"
+                            f"xDK{q_view.shape[2]}xDV{v_view.shape[2]}"
+                        ),
                     ).unsqueeze(1)
         q0, k0, v0 = contiguous(q[0]), contiguous(k[0]), contiguous(v[0])
         workspace = ops.alloc_buffer(
@@ -205,6 +223,10 @@ class QwenGDNKernel(LinearAttnKernelBase):
             ssm_states,
             cache_indices,
             workspace,
+            profile_name=(
+                f"{operation.name}@B{q0.shape[0]}xHQ{q0.shape[1]}xHV{v0.shape[1]}"
+                f"xDK{q0.shape[2]}xDV{v0.shape[2]}"
+            ),
         ).unsqueeze(1)
 
     def extend(
@@ -242,7 +264,13 @@ class QwenGDNKernel(LinearAttnKernelBase):
             )
             workspace = ops.alloc_buffer(size, dtype=torch.float32)
             output = ops.qwen_gdn_prefill(
-                q, k, v, g, beta, state, query_start_loc, workspace, grain
+                q, k, v, g, beta, state, query_start_loc, workspace, grain,
+                profile_name=(
+                    f"qwen_gdn_prefill@M{q.shape[1]}"
+                    f"xS{query_start_loc.numel() - 1}"
+                    f"xHQ{q.shape[2]}xHV{v.shape[2]}"
+                    f"xDK{q.shape[3]}xDV{v.shape[3]}"
+                ),
             )
             return output, state, None
         if is_capturing():
@@ -429,8 +457,16 @@ def conv_decode(x, state, weight, bias, activation, conv_state_indices, **kwargs
         )
     get_capabilities().require_decode(x.shape[0], x.shape[0])
     if os.environ.get("SGLANG_KUNPENG_QWEN_GDN_CONV_REQUEST_PARALLEL", "0") == "1" and 8 <= x.shape[0] <= 32:
-        return ops.qwen_p2_decode_conv_requests(contiguous(x), state, weight, conv_state_indices)
-    return ops.qwen_causal_conv(contiguous(x), state, weight, conv_state_indices)
+        return ops.qwen_p2_decode_conv_requests(
+            contiguous(x), state, weight, conv_state_indices,
+            profile_name=(
+                f"qwen_p2_decode_conv_requests@B{x.shape[0]}xC{x.shape[1]}"
+            ),
+        )
+    return ops.qwen_causal_conv(
+        contiguous(x), state, weight, conv_state_indices,
+        profile_name=f"qwen_causal_conv@B{x.shape[0]}xC{x.shape[1]}",
+    )
 
 
 def draft_extend_ragged(fb):
@@ -490,7 +526,12 @@ def rowwise_gqa(query, kb, vb, table, requests, lengths, scale):
     rows = query.shape[0]
     if not is_capturing() or rows <= GQA_ROW_BLOCK:
         op = ops.qwen_gqa_rows if is_capturing() else ops.qwen_gqa_decode
-        output, _ = op(query, kb, vb, table, requests, lengths, scale)
+        output, _ = op(
+            query, kb, vb, table, requests, lengths, scale,
+            profile_name=(
+                f"{op.name}@R{query.shape[0]}xHQ{query.shape[1]}xD{query.shape[2]}"
+            ),
+        )
         return output
     output = ops.alloc_buffer(
         rows * query.shape[1] * query.shape[2], dtype=query.dtype
@@ -505,6 +546,10 @@ def rowwise_gqa(query, kb, vb, table, requests, lengths, scale):
             requests[begin:stop],
             lengths[begin:stop],
             scale,
+            profile_name=(
+                f"qwen_gqa_rows@R{stop - begin}"
+                f"xHQ{query.shape[1]}xD{query.shape[2]}"
+            ),
         )
         ops.copy_kunpeng(output[begin:stop], piece)
     return output
@@ -715,7 +760,10 @@ def compact_weight_loaders(module):
 
 
 def qkv_layout(qkv):
-    q, gate, k, v = ops.qwen_qkv_layout(qkv)
+    q, gate, k, v = ops.qwen_qkv_layout(
+        qkv,
+        profile_name=f"qwen_qkv_layout@M{qkv.shape[0]}xC{qkv.shape[1]}",
+    )
     return q, k, v, gate
 
 
@@ -748,6 +796,9 @@ def qknorm_rope(module, positions, q, k):
         float(module.q_norm.variance_epsilon),
         0, *map(int, sections),
         bool(getattr(module.rotary_emb, "mrope_interleaved", False)),
+        profile_name=(
+            f"qwen_qknorm_rope@M{q.shape[0]}xQ{q.shape[1]}xK{k.shape[1]}"
+        ),
     )
 
 
@@ -805,7 +856,12 @@ class QwenGatedRMSNorm(RMSNorm):
             prefill_graph.register()
             activated = ops.tensor_unary(cast(z, torch.float32), 5)
             width = int(os.environ["SGLANG_KUNPENG_QWEN_GDN_NORM_VECTOR_WIDTH"])
-            return ops.qwen_p2_norm_reduce_keep_silu(x, self.weight, activated, float(self.eps), width)
+            return ops.qwen_p2_norm_reduce_keep_silu(
+                x, self.weight, activated, float(self.eps), width,
+                profile_name=(
+                    f"qwen_p2_norm_reduce_keep_silu@M{x.shape[0]}xN{x.shape[1]}"
+                ),
+            )
         original = x.dtype
         x, z, weight = cast(x, torch.float32), cast(z, torch.float32), cast(self.weight, torch.float32)
         variance = ops.tensor_mean_last(ops.tensor_unary(x, 0))

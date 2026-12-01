@@ -108,6 +108,8 @@ _SHAPE_SPLIT_GROUPS = {
     "moe": ("moe_",),
     "norm": ("rmsnorm", "layernorm"),
     "attn": ("flash_mla", "paged_mqa", "dsa_topk"),
+    # Qwen3.8 Qwen backend graph operators (gdn/gqa/conv/qkv/rope/norm/...).
+    "qwen": ("qwen_",),
 }
 
 

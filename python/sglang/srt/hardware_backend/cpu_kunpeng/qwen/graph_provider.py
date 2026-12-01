@@ -436,7 +436,13 @@ class QwenHybridGraphProvider:
                 assert x.dtype == weight.dtype == torch.bfloat16 and bias is None
                 tile_m, _, tile_k = tilings[tuple(weight.shape)]
                 packed = ops.bf16_gemm_pack_kunpeng(x, tile_m, tile_k)
-                return ops.bf16_packed_gemm_kunpeng(packed, weight, workspace, 32)
+                return ops.bf16_packed_gemm_kunpeng(
+                    packed, weight, workspace, 32,
+                    profile_name=(
+                        f"bf16_packed_gemm_kunpeng@M{x.shape[0]}"
+                        f"xN{weight.shape[0]}xK{weight.shape[1]}"
+                    ),
+                )
 
             decompositions[("sgl_kernel::bf16_linear_kunpeng", "")] = dense
 

@@ -88,7 +88,10 @@ def fc_linear(x, fc):
         alignment=envs.SGLANG_KUNPENG_MEMORY_ALIGNMENT.get(),
     )
     packed = kunpeng.bf16_gemm_pack_kunpeng(x, tile_m, tile_k)
-    return kunpeng.bf16_packed_gemm_kunpeng(packed, weight, workspace, 32)
+    return kunpeng.bf16_packed_gemm_kunpeng(
+        packed, weight, workspace, 32,
+        profile_name=f"bf16_packed_gemm_kunpeng@M{rows}xN{n}xK{k}",
+    )
 
 
 def pre_fc(input_embeds, hidden_states, norm_embedding, norm_hidden, fc):

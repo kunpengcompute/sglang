@@ -135,7 +135,13 @@ def try_linear(x, head, bias=None):
     activation = ops.bf16_gemm_pack_kunpeng(x, m, plan["tile_k"])
     # One full-K task has no partials and never reads tmpc.
     workspace = ops.alloc_buffer(1, dtype=torch.bfloat16)
-    return ops.bf16_packed_gemm_kunpeng(activation, packed, workspace, plan["workers"])
+    return ops.bf16_packed_gemm_kunpeng(
+        activation, packed, workspace, plan["workers"],
+        profile_name=(
+            f"bf16_packed_gemm_kunpeng@M{m}"
+            f"xN{prepared['n']}xK{prepared['k']}"
+        ),
+    )
 
 
 def placement_snapshot(model, pool):
@@ -198,4 +204,10 @@ def linear(x, head, bias=None):
     k = head._kunpeng_lm_head_plan["tile_k"]
     packed = ops.bf16_gemm_pack_kunpeng(x, x.shape[0], k)
     workspace = ops.alloc_buffer(1, dtype=x.dtype)
-    return ops.bf16_packed_gemm_kunpeng(packed, getattr(head, _BUFFER), workspace, 32)
+    return ops.bf16_packed_gemm_kunpeng(
+        packed, getattr(head, _BUFFER), workspace, 32,
+        profile_name=(
+            f"bf16_packed_gemm_kunpeng@M{x.shape[0]}"
+            f"xN{head._kunpeng_lm_head_plan['n']}xK{head._kunpeng_lm_head_plan['k']}"
+        ),
+    )
