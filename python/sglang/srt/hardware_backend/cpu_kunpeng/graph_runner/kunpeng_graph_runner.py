@@ -2069,6 +2069,16 @@ class KunpengGraphRunner:
             checkpoint_plan is not None,
             checkpoint_plan.tokens.numel() if checkpoint_plan is not None else 0,
         )
+        # Index-K block-wise swap registers extra per-step graph inputs
+        # (DDR/HBW block ids, remapped write loc). It can flip within a run
+        # when a step exceeds the SDMA event budget and falls back to a
+        # whole-layer swap. The explicit Kunpeng backend has no
+        # get_graph_inputs/cache_signature to distinguish the two, so without
+        # this key the whole-layer step would replay a graph captured with the
+        # block-wise input set and mismatch the input count. Main-KV
+        # block-wise is a process-level static switch and never changes per
+        # step, so it needs no entry here.
+        index_k_blockwise_key = self.swap_mgr.index_k_blockwise_active()
         graph_cache_key = (
             forward_batch.forward_mode,
             total_tokens,
@@ -2083,6 +2093,7 @@ class KunpengGraphRunner:
             all_padding_key,
             mtp_carry_key,
             checkpoint_graph_key,
+            index_k_blockwise_key,
         )
 
         # index_share_for_mtp_iteration: the incoming carry (the

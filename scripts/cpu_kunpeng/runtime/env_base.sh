@@ -234,7 +234,18 @@ export SGLANG_KUNPENG_INDEXER_K_FP8=0
 
 
 # Kunpeng SDMA parameters
-export SGLANG_KUNPENG_SDMA_MAX_EVENTS=10
+# The SDMA driver caps in-flight events at 1024 per process; asking for more
+# makes kupl_event_create fail (the pool degrades with a warning) and
+# submitting past the available events makes kupl_memcpy_async return -1.
+# Size the pool to that hard limit.
+# Whole-layer index-K swap copies a 256 MiB mirror in 14 MiB chunks -> 19
+# events per layer, 38 with the two ping-pong mirrors. Block-wise swap uses
+# one event per 64-token page, so with two mirrors in flight it is capped at
+# 512 pages per layer by the swap manager
+# (SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS, default 512); a step needing
+# more pages falls back to the whole-layer chunked copy instead of overflowing
+# this pool.
+export SGLANG_KUNPENG_SDMA_MAX_EVENTS=1024
 export SGLANG_KUNPENG_SDMA_THRESHOLD=5
 # Kunpeng graph capture
 export SGLANG_ENABLE_GRAPH_CAPTURE=1

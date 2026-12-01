@@ -1749,6 +1749,31 @@ class KunpengCpuBackend(AttentionBackend):
         unique_blocks = torch.unique(torch.cat([table_blocks, new_blocks]))
 
         num_unique = int(unique_blocks.shape[0])
+        # SDMA event budget: block-wise swap consumes one event per page and
+        # two ping-pong mirrors stay in flight. Past the per-layer page cap the
+        # driver cannot serve that many events (kupl_memcpy_async -> -1), so
+        # this step skips the block-wise map and falls back to a whole-layer
+        # swap of the same full-pool-sized mirrors. The map was reset at forward
+        # entry, so leaving it unset routes every consumer to the whole-layer
+        # path; the original DDR indexer table (no _hbm remap) stays in use.
+        max_blocks = swap_mgr.index_k_blockwise_max_blocks()
+        if not swap_mgr.index_k_blockwise_supported(num_unique):
+            if not getattr(self, "_index_k_whole_layer_fallback", False):
+                logger.warning(
+                    "index-K block-wise swap needs %d pages (> limit %d); "
+                    "falling back to whole-layer index-K swap for this step.",
+                    num_unique,
+                    max_blocks,
+                )
+            self._index_k_whole_layer_fallback = True
+            return
+        if getattr(self, "_index_k_whole_layer_fallback", False):
+            logger.info(
+                "index-K block-wise swap resumed (pages=%d <= limit %d).",
+                num_unique,
+                max_blocks,
+            )
+            self._index_k_whole_layer_fallback = False
         # Mirrors are full-pool sized, so this is an upper bound on the page
         # set. Raises clearly if init_index_k_buffer was never called.
         capacity = swap_mgr.index_k_hbm_capacity_pages(page_size)

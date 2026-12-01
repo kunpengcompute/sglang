@@ -21,29 +21,98 @@
 #include <torch/library.h>
 #include <torch/extension.h>
 
+#include <cstdlib>
+#include <vector>
+
 namespace utils {
-const inline int EVENT_NUM = 512;
 const inline int QUEUE_NUM = 3;
-inline kupl_event_h event[EVENT_NUM];
+
+// Pool sizing (SGLANG_KUNPENG_SDMA_MAX_EVENTS). The SDMA driver caps
+// in-flight events at 1024 per process; the launcher therefore sets this to
+// 1024, not the block-wise worst case. With the two ping-pong index-K HBM
+// mirrors:
+//   whole-layer swap : the mirror is (1048640, 128) bf16 = 256 MiB, copied in
+//                      14 MiB chunks -> ceil(256/14) = 19 events per layer,
+//                      38 events in flight with two mirrors.
+//   block-wise swap  : one event per 64-token page. Two mirrors keep two
+//                      layers in flight, so the swap manager caps block-wise
+//                      swap at 512 pages per layer
+//                      (SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS); a step
+//                      past that falls back to the whole-layer chunked copy.
+// If a deployment cannot set the variable, keep 512 as the fallback default;
+// driver-created events below the requested count shrink the pool with a
+// warning instead of silently truncating it.
+const inline int DEFAULT_EVENT_NUM = 512;
+const inline int MIN_EVENT_NUM = 512;
+
+inline int& sdma_event_num_requested()
+{
+    static int n = []() {
+        const char* env = std::getenv("SGLANG_KUNPENG_SDMA_MAX_EVENTS");
+        int v = (env != nullptr && *env != '\0') ? std::atoi(env) : DEFAULT_EVENT_NUM;
+        return v < MIN_EVENT_NUM ? MIN_EVENT_NUM : v;
+    }();
+    return n;
+}
+
+inline std::vector<kupl_event_h>& sdma_events()
+{
+    static std::vector<kupl_event_h> v;
+    return v;
+}
+
+inline std::vector<int>& sdma_wait_flags()
+{
+    static std::vector<int> v;
+    return v;
+}
+
+// Effective pool size.  It shrinks to the number of events the driver really
+// created, so get_sdma_event_num() and the Python event tables always agree.
+inline int sdma_event_num()
+{
+    return static_cast<int>(sdma_events().size());
+}
+
 inline kupl_queue_h que[QUEUE_NUM];
-inline int wait_flag[EVENT_NUM];
 
 inline void kupl_sdma_init()
 {
-    for (int i = 0; i < EVENT_NUM; i++) {
-        wait_flag[i] = 0;
+    const int requested = sdma_event_num_requested();
+    auto& event = sdma_events();
+    auto& wait_flag = sdma_wait_flags();
+    event.assign(requested, nullptr);
+    wait_flag.assign(requested, 0);
+
+    int created = 0;
+    for (int i = 0; i < requested; i++) {
         event[i] = kupl_event_create();
-        TORCH_CHECK(event[i] != nullptr, "SDMA init failed: event[", i, "] creation returned null");
+        if (event[i] == nullptr) {
+            break;
+        }
         if (i < QUEUE_NUM) {
             que[i] = kupl_queue_create();
             TORCH_CHECK(que[i] != nullptr, "SDMA init failed: queue[", i, "] creation returned null");
         }
+        ++created;
     }
+    if (created < requested) {
+        event.resize(created);
+        wait_flag.resize(created);
+        TORCH_WARN("SDMA event pool: requested ", requested,
+                   " events via SGLANG_KUNPENG_SDMA_MAX_EVENTS, driver created only ",
+                   created, "; event tables are sized to ", created);
+    }
+    TORCH_CHECK(created > 0, "SDMA init failed: no kupl_event could be created");
 }
 
 inline void kupl_sdma_async(int event_id, void* dest, const void* src, int byte_counts, int que_id = 0)
 {
+    auto& event = sdma_events();
+    auto& wait_flag = sdma_wait_flags();
     TORCH_CHECK(que_id < QUEUE_NUM, "SDMA async failed: que_id ", que_id, " >= QUEUE_NUM ", QUEUE_NUM);
+    TORCH_CHECK(event_id >= 0 && event_id < static_cast<int>(event.size()),
+                "SDMA async failed: event_id ", event_id, " out of range [0,", event.size(), ")");
     TORCH_CHECK(wait_flag[event_id] == 0, "SDMA async failed: event_id ", event_id, " is already in use");
     wait_flag[event_id] = 1;
     int ret = kupl_memcpy_async(dest, src, byte_counts, nullptr, event[event_id]);
@@ -52,6 +121,10 @@ inline void kupl_sdma_async(int event_id, void* dest, const void* src, int byte_
 
 inline void kupl_sdma_wait(int event_id)
 {
+    auto& event = sdma_events();
+    auto& wait_flag = sdma_wait_flags();
+    TORCH_CHECK(event_id >= 0 && event_id < static_cast<int>(event.size()),
+                "SDMA wait failed: event_id ", event_id, " out of range");
     TORCH_CHECK(wait_flag[event_id] == 1, "SDMA wait failed: event_id ", event_id, " is not pending");
     kupl_event_wait(event[event_id]);
     wait_flag[event_id] = 0;
@@ -59,18 +132,26 @@ inline void kupl_sdma_wait(int event_id)
 
 inline int kupl_get_free_event_id()
 {
-    for (int e_id = 0; e_id < EVENT_NUM; e_id++) {
+    auto& wait_flag = sdma_wait_flags();
+    const int n = static_cast<int>(wait_flag.size());
+    for (int e_id = 0; e_id < n; e_id++) {
         if (wait_flag[e_id] == 0) {
             return e_id;
         }
     }
-    TORCH_CHECK(false, "SDMA: no free event ID available (all ", EVENT_NUM, " events in use)");
+    TORCH_CHECK(false, "SDMA: no free event ID available (all ", n,
+                " events in use). The pool is capped at the driver's 1024-event "
+                "limit (SGLANG_KUNPENG_SDMA_MAX_EVENTS); block-wise index-K swap "
+                "is limited to 512 pages per layer and falls back to whole-layer "
+                "swap past that, so check that every swap-in is drained by "
+                "kupl_sdma_wait_all before assuming this is only a capacity problem.");
     return -1;
 }
 
 inline void kupl_sdma_close(int event_id)
 {
-    if (event[event_id] != nullptr) {
+    auto& event = sdma_events();
+    if (event_id >= 0 && event_id < static_cast<int>(event.size()) && event[event_id] != nullptr) {
         kupl_event_destroy(event[event_id]);
         event[event_id] = nullptr;
     }
@@ -78,7 +159,8 @@ inline void kupl_sdma_close(int event_id)
 
 inline void kupl_sdma_clear()
 {
-    for (int i = 0; i < EVENT_NUM; i++) {
+    auto& wait_flag = sdma_wait_flags();
+    for (int i = 0; i < static_cast<int>(wait_flag.size()); i++) {
         if (wait_flag[i] == 1) {
             kupl_sdma_wait(i);
         }

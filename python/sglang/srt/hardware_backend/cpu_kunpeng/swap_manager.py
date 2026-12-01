@@ -41,6 +41,11 @@ Behavior (controlled by environment variables):
     pages the indexer block table touches (plus the new-token pages) are
     DMA'd into one compacted HBM buffer, and the indexer page table / write
     locs are remapped to it. Prefill keeps the whole-layer ping-pong mirror.
+    Block-wise swap uses one SDMA event per page with two mirrors in flight,
+    so when a layer's unique page count exceeds the event budget (default 512,
+    overridable via SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS) the step
+    automatically falls back to the whole-layer swap instead of overflowing
+    the SDMA driver.
 
 Usage:
     mgr = KunpengSwapManager.get_instance()
@@ -86,6 +91,32 @@ logger = logging.getLogger(__name__)
 __all__ = ["KunpengSwapManager"]
 
 _is_kunpeng_hbw_pool = is_kunpeng_hbw_pool()
+
+# Block-wise index-K swap issues one SDMA event per 64-token page, and the two
+# ping-pong HBM mirrors keep two layers in flight, so the per-layer page count
+# must stay within half the SDMA driver's in-flight event limit (1024). Past
+# this many blocks the block-wise path would exhaust the driver events and
+# kupl_memcpy_async returns -1; the step then falls back to a whole-layer swap,
+# which copies the pool in 14 MiB chunks (~19 events per layer) instead.
+DEFAULT_INDEX_K_BLOCKWISE_MAX_BLOCKS = 512
+
+
+def _index_k_blockwise_max_blocks() -> int:
+    """Max unique DDR pages one layer may block-wise swap before falling back."""
+    raw = os.environ.get("SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS")
+    if raw is None or raw == "":
+        return DEFAULT_INDEX_K_BLOCKWISE_MAX_BLOCKS
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS=%r; "
+            "falling back to %d",
+            raw,
+            DEFAULT_INDEX_K_BLOCKWISE_MAX_BLOCKS,
+        )
+        return DEFAULT_INDEX_K_BLOCKWISE_MAX_BLOCKS
+    return max(1, value)
 
 
 class KunpengSwapManager:
@@ -236,8 +267,9 @@ class KunpengSwapManager:
         self._index_k_swap_in_event_num_tensor = self._index_k_swap_in_event_num_tensors[0]
 
         logger.info(
-            "KunpengSwapManager initialized: swap_expert=%s swap_kv_in=%s "
+            "KunpengSwapManager initialized: sdma_events=%s swap_expert=%s swap_kv_in=%s "
             "swap_kv_out=%s kv_blockwise=%s swap_index_k_in=%s",
+            sdma_event_num,
             self.enable_swap_expert,
             self.enable_swap_kv_in,
             self.enable_swap_kv_out,
@@ -913,13 +945,38 @@ class KunpengSwapManager:
         self._index_k_blockwise_ddr_to_hbw = ddr_to_hbw
         self._index_k_blockwise_page_size = int(page_size)
 
+    def index_k_blockwise_max_blocks(self) -> int:
+        """Max unique DDR pages one layer may block-wise swap this run.
+
+        One SDMA event is consumed per page and the two ping-pong mirrors keep
+        two layers in flight, so this is capped at half the driver's in-flight
+        event limit (default 512). Overridden via
+        ``SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS``.
+        """
+        return _index_k_blockwise_max_blocks()
+
+    def index_k_blockwise_supported(self, num_blocks: int) -> bool:
+        """Whether *num_blocks* unique pages fit the block-wise SDMA budget.
+
+        When this returns False the step must skip the per-page block-wise
+        swap (which would exhaust the driver events) and fall back to a
+        whole-layer swap of the same two HBM mirrors.
+        """
+        return int(num_blocks) <= self.index_k_blockwise_max_blocks()
+
     def index_k_blockwise_active(self) -> bool:
         """Whether the current forward step swaps index-K block-wise."""
         self._ensure_index_k_state()
-        return (
+        if not (
             self.enable_swap_index_k_blockwise
             and self._index_k_blockwise_ddr_block_ids is not None
-        )
+        ):
+            return False
+        # Defensive: a map published past the event budget would make the
+        # in-graph block swap-in overflow the SDMA driver. Treat it as
+        # inactive so the whole-layer path takes over this step.
+        num_blocks = int(self._index_k_blockwise_ddr_block_ids.shape[0])
+        return self.index_k_blockwise_supported(num_blocks)
 
     def remap_index_k_slots(self, loc: torch.Tensor) -> torch.Tensor:
         """Remap flat DDR index-K slots to compacted HBM slot positions.

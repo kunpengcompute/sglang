@@ -1059,6 +1059,121 @@ def test_index_k_blockwise_swap():
     assert mgr.get_index_k_hbm_write_loc(loc).data_ptr() == loc.data_ptr()
 
 
+def test_index_k_blockwise_event_budget_fallback():
+    """Over-limit page sets must fall back to whole-layer swap, not block-wise.
+
+    The SDMA driver caps in-flight events at 1024 and two ping-pong mirrors
+    stay in flight, so one layer may block-wise swap at most 512 pages. Past
+    that the manager reports block-wise inactive and swap_index_k_layer must
+    issue the whole-layer chunked copy instead of the per-page block op.
+    """
+    try:
+        from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import (
+            KunpengSwapManager,
+        )
+    except Exception:
+        print("  [skip] swap_manager not importable")
+        return
+
+    saved_limit = os.environ.get("SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS")
+    os.environ.pop("SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS", None)
+    try:
+        page_size = 64
+        head_dim = 4
+        ddr_slots = (512 + 8) * page_size  # enough room for an over-limit set
+        dtype = torch.bfloat16
+
+        mgr = object.__new__(KunpengSwapManager)
+        mgr.enable_swap_index_k_in = True
+        mgr.enable_swap_index_k_blockwise = True
+        mgr._idle_forward = False
+        mgr._kv_end_layer = 24
+        mgr._ensure_index_k_state()
+
+        hbm = [torch.zeros((ddr_slots, head_dim), dtype=dtype) for _ in range(2)]
+        mgr._index_k_hbm_buffers = hbm
+        mgr._index_k_swap_in_event_tensors = [
+            torch.zeros(8, dtype=torch.int32) for _ in range(2)
+        ]
+        mgr._index_k_swap_in_event_num_tensors = [
+            torch.tensor([0], dtype=torch.int32) for _ in range(2)
+        ]
+
+        # Default budget is 512 blocks.
+        assert mgr.index_k_blockwise_max_blocks() == 512
+        assert mgr.index_k_blockwise_supported(512)
+        assert not mgr.index_k_blockwise_supported(513)
+
+        # An over-limit map is treated as inactive even though it is set,
+        # which is the per-step flag the graph cache key uses to keep a
+        # whole-layer fallback step from replaying a block-wise graph.
+        over = torch.arange(513, dtype=torch.int32)
+        mgr.set_index_k_blockwise_map(
+            over,
+            torch.arange(513, dtype=torch.int32),
+            torch.arange(513, dtype=torch.int32),
+            page_size,
+        )
+        assert not mgr.index_k_blockwise_active()
+
+        # swap_index_k_layer therefore takes the whole-layer chunked path.
+        ddr = torch.zeros((ddr_slots, head_dim), dtype=dtype)
+        block_calls = []
+        whole_calls = []
+
+        orig_block = kunpeng.kupl_sdma_kv_block_swapin
+        orig_whole = kunpeng.kupl_sdma_kv_swapin
+        orig_wait = kunpeng.kupl_sdma_wait_all
+
+        def fake_block_swapin(*args, **kwargs):
+            block_calls.append(args)
+
+        def fake_whole_swapin(*args, **kwargs):
+            whole_calls.append(args)
+
+        def fake_wait(events, num, profile_name=""):
+            num[0] = 0
+
+        kunpeng.kupl_sdma_kv_block_swapin = fake_block_swapin
+        kunpeng.kupl_sdma_kv_swapin = fake_whole_swapin
+        kunpeng.kupl_sdma_wait_all = fake_wait
+        try:
+            mgr.swap_index_k_layer(6, ddr)
+            assert block_calls == [], "over-limit step must not block-swap"
+            assert len(whole_calls) == 1, "over-limit step must whole-layer swap"
+        finally:
+            kunpeng.kupl_sdma_kv_block_swapin = orig_block
+            kunpeng.kupl_sdma_kv_swapin = orig_whole
+            kunpeng.kupl_sdma_wait_all = orig_wait
+
+        # Back under the budget (or via env override) block-wise is active again.
+        mgr.reset_index_k_blockwise_map()
+        under = torch.arange(512, dtype=torch.int32)
+        mgr.set_index_k_blockwise_map(
+            under,
+            torch.arange(512, dtype=torch.int32),
+            torch.arange(512, dtype=torch.int32),
+            page_size,
+        )
+        assert mgr.index_k_blockwise_active()
+
+        # Env override raises the budget so the same set becomes supported.
+        os.environ["SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS"] = "1024"
+        mgr.set_index_k_blockwise_map(
+            over,
+            torch.arange(513, dtype=torch.int32),
+            torch.arange(513, dtype=torch.int32),
+            page_size,
+        )
+        assert mgr.index_k_blockwise_max_blocks() == 1024
+        assert mgr.index_k_blockwise_active()
+    finally:
+        if saved_limit is None:
+            os.environ.pop("SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS", None)
+        else:
+            os.environ["SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS"] = saved_limit
+
+
 def test_skip_topk_chain():
     """Mirror the layer-to-layer skip_topk propagation."""
     assert _HAVE_MODEL_CONFIG
@@ -2585,6 +2700,7 @@ def main():
         ("M. test_leading_full_indexer_layers", test_leading_full_indexer_layers),
         ("M. test_index_k_swap_skips_direct_layers", test_index_k_swap_skips_direct_layers),
         ("M. test_index_k_blockwise_swap", test_index_k_blockwise_swap),
+        ("M. test_index_k_blockwise_event_budget_fallback", test_index_k_blockwise_event_budget_fallback),
         ("D. test_skip_topk_chain", test_skip_topk_chain),
         ("E. test_index_topk_share", test_index_topk_share),
         ("E. test_index_topk_share_seed_capture", test_index_topk_share_seed_capture),
