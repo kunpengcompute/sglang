@@ -49,7 +49,10 @@ def verify_conv(x, state, weight, cache_indices, checkpoints, checkpoint_indices
         # straight into the checkpoint block: no per-step gather/slice/stack/
         # fancy-index node is captured, and no repack is required.
         return ops.qwen_conv_verify(
-            x, state, weight, cache_indices, checkpoints, checkpoint_indices
+            x, state, weight, cache_indices, checkpoints, checkpoint_indices,
+            profile_name=(
+                f"qwen_conv_verify@T{x.shape[0]}xS{steps}xC{dim}"
+            ),
         )
 
     x = x.contiguous().view(batch, steps, dim).transpose(1, 2)
@@ -59,7 +62,8 @@ def verify_conv(x, state, weight, cache_indices, checkpoints, checkpoint_indices
     for step in range(steps):
         outputs.append(
             ops.qwen_causal_conv(
-                x[:, :, step].contiguous(), local_state, weight, local_indices
+                x[:, :, step].contiguous(), local_state, weight, local_indices,
+                profile_name=f"qwen_causal_conv@B{batch}xC{dim}",
             )
         )
         checkpoints[checkpoint_indices, step] = local_state
@@ -142,6 +146,10 @@ def verify_gdn(
                 cache_indices,
                 checkpoints,
                 checkpoint_indices,
+                profile_name=(
+                    f"qwen_gdn_verify_tilelang@B{batch}xS{steps}"
+                    f"xHQ{q_heads}xHV{v_heads}xDK{key_dim}xDV{value_dim}"
+                ),
             )
             return output.reshape(1, batch * steps, v_heads, value_dim)
 
@@ -174,6 +182,11 @@ def verify_gdn(
             checkpoints,
             checkpoint_indices,
             workspace,
+            profile_name=(
+                f"qwen_gdn_verify@B{batch}xS{steps}"
+                f"xHQ{q.shape[1]}xHV{v.shape[1]}"
+                f"xDK{q.shape[2]}xDV{v.shape[2]}"
+            ),
         )
         return output.reshape(1, batch * steps, *v.shape[-2:])
 
@@ -198,6 +211,10 @@ def verify_gdn(
                 local_state,
                 local_indices,
                 workspace,
+                profile_name=(
+                    f"qwen_gdn_decode@B{batch}xHQ{q.shape[2]}xHV{v.shape[2]}"
+                    f"xDK{q.shape[3]}xDV{v.shape[3]}"
+                ),
             )
         )
         checkpoints[checkpoint_indices, step] = local_state

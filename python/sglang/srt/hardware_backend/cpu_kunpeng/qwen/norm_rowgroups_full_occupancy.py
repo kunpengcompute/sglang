@@ -83,5 +83,11 @@ def decode_norm(x, weight, gate, eps):
         and selected(x, weight, gate)
     ):
         register()
-        return ops.qwen_gdn_norm_rowgroups(x, weight, gate, float(eps))
-    return ops.qwen_gated_norm(x, weight, gate, float(eps))
+        return ops.qwen_gdn_norm_rowgroups(
+            x, weight, gate, float(eps),
+            profile_name=f"qwen_gdn_norm_rowgroups@M{x.shape[0]}xN{x.shape[1]}",
+        )
+    return ops.qwen_gated_norm(
+        x, weight, gate, float(eps),
+        profile_name=f"qwen_gated_norm@M{x.shape[0]}xN{x.shape[1]}",
+    )

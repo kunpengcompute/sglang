@@ -472,7 +472,13 @@ def conv_c1(x, weight, bias, activation, state, has_initial_state, indices):
         native_weight = cast(weight, torch.float32).view(1, channels, 1, width)
         if width != 4:
             raise ValueError("Explicit conv window reduction requires width=4")
-        value = ops.qwen_conv_window_reduce(windows, native_weight)
+        value = ops.qwen_conv_window_reduce(
+            windows, native_weight,
+            profile_name=(
+                f"qwen_conv_window_reduce@C{windows.shape[1]}"
+                f"xR{windows.shape[2]}xW{windows.shape[3]}"
+            ),
+        )
     else:
         raise ValueError("Conv prefill geometry has no explicit graph operation")
     value = ops.tensor_unary(cast(value, x.dtype), 5)
@@ -499,6 +505,7 @@ def conv_segmented(x, weight, bias, activation, state, has_initial_state, indice
     value = ops.qwen_conv_prefill(
         x, contiguous(cast(weight, torch.float32)), state, has_initial_state, indices, qsl,
         joined, product, reduced, bool(metadata_validated and is_capturing()),
+        profile_name=f"qwen_conv_prefill@C{channels}xT{tokens}",
     )
     output = ops.alloc_buffer(x.numel(), dtype=x.dtype).view(x.shape)
     ops.copy_kunpeng(output, value)
@@ -556,6 +563,7 @@ def forward_attention(q, k, v, layer, fb, save_kv_cache):
         scratch,
         float(layer.scaling),
         True,  # Same live metadata was validated before the two KV stores above.
+        profile_name=f"qwen_prefill_shared@R{query.shape[0]}xH{heads}xD{dim}",
     )
     # The padding tail of `output` is zeroed by the shared kernel itself: it
     # recomputes the live coverage from the replayed metadata, while a slice
