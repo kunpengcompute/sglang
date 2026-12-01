@@ -213,6 +213,17 @@ export SGLANG_KUNPENG_SWAP_KV_OUT=0
 export SGLANG_KUNPENG_SWAP_KV_BLOCKWISE=0
 export SGLANG_KUNPENG_SWAP_MAX_KV_BLOCKS=512
 export SGLANG_KUNPENG_SWAP_INDEX_K_IN=0
+# Block-wise granularity for the DSA index-K swap (decode/verify only; in the
+# PD-separated deployment only the decode rank enables index-K swap). When
+# SGLANG_KUNPENG_SWAP_INDEX_K_IN=1 and this is 1, only the DDR pages the
+# indexer block table touches (plus the new-token pages) are DMA'd instead of
+# the whole index-K pool; the indexer page table and write locs are remapped
+# to compacted page ids 0..N-1. Both modes use the SAME two full-size
+# ping-pong HBM mirrors -- the swap footprint is always 2 layers, with no
+# extra buffer allocated. Not yet supported together with
+# SGLANG_KUNPENG_INDEXER_K_FP8=1.
+export SGLANG_KUNPENG_SWAP_INDEX_K_BLOCKWISE=0
+# Mirrors are full-pool sized, so block-wise swap needs no capacity setting.
 # FP8 (e4m3 codes + 1 B/token ue8m0 scale) index-K storage: ~50% pool and
 # scoring-read bandwidth saving. Must be identical across every rank of a
 # shared index-K group and between PD prefill/decode sides (raw-byte
@@ -223,7 +234,18 @@ export SGLANG_KUNPENG_INDEXER_K_FP8=0
 
 
 # Kunpeng SDMA parameters
-export SGLANG_KUNPENG_SDMA_MAX_EVENTS=10
+# The SDMA driver caps in-flight events at 1024 per process; asking for more
+# makes kupl_event_create fail (the pool degrades with a warning) and
+# submitting past the available events makes kupl_memcpy_async return -1.
+# Size the pool to that hard limit.
+# Whole-layer index-K swap copies a 256 MiB mirror in 14 MiB chunks -> 19
+# events per layer, 38 with the two ping-pong mirrors. Block-wise swap uses
+# one event per 64-token page, so with two mirrors in flight it is capped at
+# 512 pages per layer by the swap manager
+# (SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS, default 512); a step needing
+# more pages falls back to the whole-layer chunked copy instead of overflowing
+# this pool.
+export SGLANG_KUNPENG_SDMA_MAX_EVENTS=1024
 export SGLANG_KUNPENG_SDMA_THRESHOLD=5
 # Kunpeng graph capture
 export SGLANG_ENABLE_GRAPH_CAPTURE=1

@@ -1335,6 +1335,28 @@ class Indexer(MultiPlatformOp):
         if seq_lens is None or cur_lens is None or block_tables is None:
             return None
 
+        # Block-wise index-K swap: the scorer reads one of the two full-size
+        # HBM mirrors (pool.get_index_k_buffer), whose pages 0..N-1 hold this
+        # step's scored DDR pages, so use the DDR->HBM remapped page table
+        # built once per step by the attention backend. It is the SAME tensor
+        # object registered as a graph input, so capture/replay stay consistent.
+        # Steps without a map keep the DDR table because they mirror the whole
+        # pool 1:1 (same flat slot space as DDR).
+        #
+        # Layers in ``pool.index_k_direct_layers`` (the leading full indexers)
+        # are NEVER mirrored into HBM: get_index_k_buffer() hands them the
+        # full DDR pool. They must keep the ORIGINAL DDR page table. Giving
+        # them the compacted 0..N-1 ids makes them score the first few DDR
+        # pages on every step regardless of sequence length, which shows up
+        # as repeated generation once the input crosses the long-context /
+        # chunked-prefill threshold. Both tables are registered as graph
+        # inputs in kunpeng_graph_runner._build_graph_inputs.
+        if (
+            getattr(meta, "indexer_block_table_hbm", None) is not None
+            and layer_id not in getattr(pool, "index_k_direct_layers", ())
+        ):
+            block_tables = meta.indexer_block_table_hbm
+
         is_draft_extend = forward_batch.forward_mode.is_draft_extend()
         if is_draft_extend:
             # R3 pre-pad scoring: left-pad q/weights to the (bs, nv) block

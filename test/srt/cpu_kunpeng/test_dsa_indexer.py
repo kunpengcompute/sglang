@@ -915,6 +915,265 @@ def test_index_k_double_buffer_prefetch():
         kunpeng.kupl_sdma_wait_all = orig_wait
 
 
+def test_index_k_blockwise_swap():
+    """M: block-wise index-K swap reuses the two ping-pong mirrors + remapping.
+
+    Covers the per-step DDR->HBM page map, slot / page-table remapping, block
+    swap-in issuance into the SAME two full-size HBM mirrors (including the
+    two-layer prefetch and per-mirror refill), the per-mirror event wait,
+    per-layer get(), capacity derivation and the per-forward reset. No third
+    buffer is allocated.
+    """
+    try:
+        from sglang.srt.graph import ops as kunpeng
+        from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import (
+            KunpengSwapManager,
+        )
+    except Exception:
+        print("  [skip] swap_manager not importable")
+        return
+
+    from types import SimpleNamespace
+
+    page_size = 64
+    head_dim = 4
+    ddr_slots = 1024
+    dtype = torch.bfloat16
+
+    mgr = object.__new__(KunpengSwapManager)
+    mgr.enable_swap_index_k_in = True
+    mgr.enable_swap_index_k_blockwise = True
+    mgr._idle_forward = False
+    mgr._kv_end_layer = 24
+    mgr._ensure_index_k_state()
+
+    # Exactly TWO full-pool-sized mirrors; block-wise reuses them as-is.
+    hbm = [torch.zeros((ddr_slots, head_dim), dtype=dtype) for _ in range(2)]
+    mgr._index_k_hbm_buffers = hbm
+    mgr._index_k_swap_in_event_tensors = [
+        torch.zeros(8, dtype=torch.int32) for _ in range(2)
+    ]
+    mgr._index_k_swap_in_event_num_tensors = [
+        torch.tensor([0], dtype=torch.int32) for _ in range(2)
+    ]
+
+    # DDR pages {0, 2, 5} -> compacted HBM pages {0, 1, 2}.
+    ddr_block_ids = torch.tensor([0, 2, 5], dtype=torch.int32)
+    hbw_block_ids = torch.tensor([0, 1, 2], dtype=torch.int32)
+    ddr_to_hbw = torch.full((6,), -1, dtype=torch.int32)
+    ddr_to_hbw[ddr_block_ids] = hbw_block_ids
+    mgr.set_index_k_blockwise_map(
+        ddr_block_ids, hbw_block_ids, ddr_to_hbw, page_size
+    )
+    assert mgr.index_k_blockwise_active()
+    # Capacity comes from one full-size mirror, not a separate switch.
+    assert mgr.index_k_hbm_capacity_pages(page_size) == ddr_slots // page_size
+
+    # --- slot remapping (flat DDR slot -> compacted HBM slot) ---
+    loc = torch.tensor([0, 128, 321, -1, 192], dtype=torch.int64)  # block 3 absent
+    hbm_loc = mgr.remap_index_k_slots(loc)
+    # 0->b0/off0=0; 128->b2/off0=64; 321->b5/off1=2*64+1=129; -1 kept;
+    # 192 -> block 3 (not in map) -> -1.
+    assert hbm_loc.tolist() == [0, 64, 129, -1, -1], hbm_loc.tolist()
+    mgr.set_index_k_blockwise_cache_loc(hbm_loc)
+    assert mgr.get_index_k_hbm_write_loc(loc).data_ptr() == hbm_loc.data_ptr()
+
+    # --- page table remapping ---
+    block_table = torch.tensor([[0, 2, 5], [5, 0, 2]], dtype=torch.int32)
+    remapped = mgr.remap_index_k_block_table(block_table)
+    assert remapped.tolist() == [[0, 1, 2], [2, 0, 1]], remapped.tolist()
+
+    # --- block swap-in issuance across full layers (two mirrors) ---
+    full_by_layer = {
+        i: torch.zeros((ddr_slots, head_dim), dtype=dtype)
+        for i in (0, 1, 2, 6, 10, 14, 18, 22)
+    }
+    pool = SimpleNamespace(
+        start_layer=0,
+        index_k_buffer=[full_by_layer.get(i) for i in range(24)],
+        index_k_direct_layers=frozenset({0, 1, 2}),
+    )
+    fb = SimpleNamespace(token_to_kv_pool=pool)
+    ptr_to_layer = {t.data_ptr(): i for i, t in full_by_layer.items()}
+
+    orig_block_swapin = kunpeng.kupl_sdma_kv_block_swapin
+    orig_wait = kunpeng.kupl_sdma_wait_all
+    issued = []
+    waited = []
+    expected_block_bytes = page_size * head_dim * dtype.itemsize  # 512
+    event_ptrs = [t.data_ptr() for t in mgr._index_k_swap_in_event_tensors]
+
+    def fake_block_swapin(dst, src, ddr_ids, hbw_ids, block_bytes, events, num):
+        issued.append(
+            (
+                ptr_to_layer[src.data_ptr()],
+                dst.data_ptr(),
+                events.data_ptr(),
+                block_bytes,
+            )
+        )
+        num[0] = ddr_ids.shape[0]
+
+    def fake_wait(events, num, profile_name=""):
+        waited.append(events.data_ptr())
+        num[0] = 0
+
+    kunpeng.kupl_sdma_kv_block_swapin = fake_block_swapin
+    kunpeng.kupl_sdma_wait_all = fake_wait
+    try:
+        # Block-wise entry prefetches TWO layers into the two mirrors: the
+        # ping-pong pipeline is identical to whole-layer mode.
+        mgr.swap_first_index_k_layers(fb, count=2)
+        assert [i[0] for i in issued] == [6, 10], issued
+        assert issued[0][1] == hbm[0].data_ptr()
+        assert issued[1][1] == hbm[1].data_ptr()
+        assert [i[2] for i in issued] == event_ptrs, issued
+        assert all(i[3] == expected_block_bytes for i in issued)
+
+        # Re-issuing a resident layer is a no-op; both mirrors busy -> no refill.
+        mgr.swap_index_k_layer(6, full_by_layer[6])
+        mgr.swap_next_index_k_layer(7, fb)
+        assert len(issued) == 2, issued
+
+        # L6 consumes mirror 0: only mirror 0's event table is drained and
+        # get() returns THAT mirror, never a dedicated compacted buffer.
+        mgr.wait_index_k_swap_in(6)
+        assert waited == [event_ptrs[0]], waited
+        assert mgr.get_index_k_cache(6) is hbm[0]
+        assert mgr.get_index_k_cache(10) is hbm[1]
+
+        # Freed mirror 0 is refilled with the next-but-one full layer (14).
+        mgr.swap_next_index_k_layer(6, fb)
+        assert len(issued) == 3, issued
+        assert issued[2][0] == 14
+        assert issued[2][1] == hbm[0].data_ptr()
+        assert issued[2][2] == event_ptrs[0]
+        assert mgr.get_index_k_cache(14) is hbm[0]
+    finally:
+        kunpeng.kupl_sdma_kv_block_swapin = orig_block_swapin
+        kunpeng.kupl_sdma_wait_all = orig_wait
+
+    # --- per-forward reset drops the map and disables the block-wise path ---
+    mgr.reset_index_k_blockwise_map()
+    assert not mgr.index_k_blockwise_active()
+    assert mgr.get_index_k_hbm_write_loc(loc).data_ptr() == loc.data_ptr()
+
+
+def test_index_k_blockwise_event_budget_fallback():
+    """Over-limit page sets must fall back to whole-layer swap, not block-wise.
+
+    The SDMA driver caps in-flight events at 1024 and two ping-pong mirrors
+    stay in flight, so one layer may block-wise swap at most 512 pages. Past
+    that the manager reports block-wise inactive and swap_index_k_layer must
+    issue the whole-layer chunked copy instead of the per-page block op.
+    """
+    try:
+        from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import (
+            KunpengSwapManager,
+        )
+    except Exception:
+        print("  [skip] swap_manager not importable")
+        return
+
+    saved_limit = os.environ.get("SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS")
+    os.environ.pop("SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS", None)
+    try:
+        page_size = 64
+        head_dim = 4
+        ddr_slots = (512 + 8) * page_size  # enough room for an over-limit set
+        dtype = torch.bfloat16
+
+        mgr = object.__new__(KunpengSwapManager)
+        mgr.enable_swap_index_k_in = True
+        mgr.enable_swap_index_k_blockwise = True
+        mgr._idle_forward = False
+        mgr._kv_end_layer = 24
+        mgr._ensure_index_k_state()
+
+        hbm = [torch.zeros((ddr_slots, head_dim), dtype=dtype) for _ in range(2)]
+        mgr._index_k_hbm_buffers = hbm
+        mgr._index_k_swap_in_event_tensors = [
+            torch.zeros(8, dtype=torch.int32) for _ in range(2)
+        ]
+        mgr._index_k_swap_in_event_num_tensors = [
+            torch.tensor([0], dtype=torch.int32) for _ in range(2)
+        ]
+
+        # Default budget is 512 blocks.
+        assert mgr.index_k_blockwise_max_blocks() == 512
+        assert mgr.index_k_blockwise_supported(512)
+        assert not mgr.index_k_blockwise_supported(513)
+
+        # An over-limit map is treated as inactive even though it is set,
+        # which is the per-step flag the graph cache key uses to keep a
+        # whole-layer fallback step from replaying a block-wise graph.
+        over = torch.arange(513, dtype=torch.int32)
+        mgr.set_index_k_blockwise_map(
+            over,
+            torch.arange(513, dtype=torch.int32),
+            torch.arange(513, dtype=torch.int32),
+            page_size,
+        )
+        assert not mgr.index_k_blockwise_active()
+
+        # swap_index_k_layer therefore takes the whole-layer chunked path.
+        ddr = torch.zeros((ddr_slots, head_dim), dtype=dtype)
+        block_calls = []
+        whole_calls = []
+
+        orig_block = kunpeng.kupl_sdma_kv_block_swapin
+        orig_whole = kunpeng.kupl_sdma_kv_swapin
+        orig_wait = kunpeng.kupl_sdma_wait_all
+
+        def fake_block_swapin(*args, **kwargs):
+            block_calls.append(args)
+
+        def fake_whole_swapin(*args, **kwargs):
+            whole_calls.append(args)
+
+        def fake_wait(events, num, profile_name=""):
+            num[0] = 0
+
+        kunpeng.kupl_sdma_kv_block_swapin = fake_block_swapin
+        kunpeng.kupl_sdma_kv_swapin = fake_whole_swapin
+        kunpeng.kupl_sdma_wait_all = fake_wait
+        try:
+            mgr.swap_index_k_layer(6, ddr)
+            assert block_calls == [], "over-limit step must not block-swap"
+            assert len(whole_calls) == 1, "over-limit step must whole-layer swap"
+        finally:
+            kunpeng.kupl_sdma_kv_block_swapin = orig_block
+            kunpeng.kupl_sdma_kv_swapin = orig_whole
+            kunpeng.kupl_sdma_wait_all = orig_wait
+
+        # Back under the budget (or via env override) block-wise is active again.
+        mgr.reset_index_k_blockwise_map()
+        under = torch.arange(512, dtype=torch.int32)
+        mgr.set_index_k_blockwise_map(
+            under,
+            torch.arange(512, dtype=torch.int32),
+            torch.arange(512, dtype=torch.int32),
+            page_size,
+        )
+        assert mgr.index_k_blockwise_active()
+
+        # Env override raises the budget so the same set becomes supported.
+        os.environ["SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS"] = "1024"
+        mgr.set_index_k_blockwise_map(
+            over,
+            torch.arange(513, dtype=torch.int32),
+            torch.arange(513, dtype=torch.int32),
+            page_size,
+        )
+        assert mgr.index_k_blockwise_max_blocks() == 1024
+        assert mgr.index_k_blockwise_active()
+    finally:
+        if saved_limit is None:
+            os.environ.pop("SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS", None)
+        else:
+            os.environ["SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS"] = saved_limit
+
+
 def test_skip_topk_chain():
     """Mirror the layer-to-layer skip_topk propagation."""
     assert _HAVE_MODEL_CONFIG
@@ -2440,6 +2699,8 @@ def main():
         ("D. test_count_indexer_layers_ranges", test_count_indexer_layers_ranges),
         ("M. test_leading_full_indexer_layers", test_leading_full_indexer_layers),
         ("M. test_index_k_swap_skips_direct_layers", test_index_k_swap_skips_direct_layers),
+        ("M. test_index_k_blockwise_swap", test_index_k_blockwise_swap),
+        ("M. test_index_k_blockwise_event_budget_fallback", test_index_k_blockwise_event_budget_fallback),
         ("D. test_skip_topk_chain", test_skip_topk_chain),
         ("E. test_index_topk_share", test_index_topk_share),
         ("E. test_index_topk_share_seed_capture", test_index_topk_share_seed_capture),

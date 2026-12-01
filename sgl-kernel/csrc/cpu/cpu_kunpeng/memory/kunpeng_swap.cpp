@@ -27,11 +27,29 @@
 #include "cpu_kunpeng/utils/sdma_thres_util.h"
 
 constexpr int64_t kSwapChunkBytes = 14 * 1024 * 1024;  // 14 MB
-constexpr int64_t kSwapMaxPendingEvents = 512;
+
+// Follow the runtime SDMA event pool (SGLANG_KUNPENG_SDMA_MAX_EVENTS, capped
+// at the driver's 1024-event limit) instead of a hard-coded 512. Block-wise
+// index-K swap issues one event per 64-token page but is limited to 512 pages
+// per layer by the swap manager (the two ping-pong mirrors then need at most
+// 1024 events); larger page sets fall back to the whole-layer chunked copy.
+inline int64_t swap_max_pending_events()
+{
+    return static_cast<int64_t>(utils::sdma_event_num());
+}
+
+static inline void check_event_table(const at::Tensor& event_tensor, int64_t prior,
+                                    int64_t added, const char* op)
+{
+    TORCH_CHECK(prior >= 0 && prior + added <= event_tensor.numel(),
+                op, ": SDMA event table overflow (pending=", prior, ", new=", added,
+                ", capacity=", event_tensor.numel(), "). Increase "
+                "SGLANG_KUNPENG_SDMA_MAX_EVENTS or drain events before submitting.");
+}
 
 int64_t get_sdma_event_num()
 {
-    return static_cast<int64_t>(utils::EVENT_NUM);
+    return static_cast<int64_t>(utils::sdma_event_num());
 }
 
 void kupl_sdma_init_torch(int64_t sdmathreshold)
@@ -118,6 +136,7 @@ void kupl_sdma_memcpy_chunked(at::Tensor dst, at::Tensor src,
     int event_count = event_num_tensor.item<int>();
     int next_slot = event_count;
     int n_chunks = static_cast<int>((total_bytes + chunk_bytes - 1) / chunk_bytes);
+    check_event_table(event_tensor, event_count, n_chunks, "kupl_sdma_memcpy_chunked");
     int *event_ptr = event_tensor.data_ptr<int>();
 
     for (int i = 0; i < n_chunks; i++) {
@@ -171,6 +190,7 @@ void kupl_sdma_set_kv_buffer(at::Tensor kv_buffer, at::Tensor loc, at::Tensor ca
     int64_t kdim = kv_buffer.size(1);
     int64_t tokens = loc.size(0);
     if (tokens == 0) return;
+    check_event_table(event_tensor, event_num_tensor.item<int>(), tokens, "kupl_sdma_set_kv_buffer");
 
     int64_t elem_sz = kv_buffer.element_size();
     int64_t dst_stride = kv_buffer.stride(0) * elem_sz;
@@ -224,6 +244,8 @@ void kupl_sdma_set_kv_buffer_2(at::Tensor kv_buffer, at::Tensor loc, at::Tensor 
     int64_t kdim_p = k_pe.size(1);
     int64_t tokens = loc.size(0);
     if (tokens == 0) return;
+    check_event_table(event_tensor, event_num_tensor.item<int>(), 2 * tokens,
+                      "kupl_sdma_set_kv_buffer_2");
 
     int64_t elem_sz = kv_buffer.element_size();
     int64_t dst_stride = kv_buffer.stride(0) * elem_sz;
@@ -285,7 +307,7 @@ void kupl_sdma_kv_swapin(at::Tensor dst, at::Tensor src, at::Tensor event_tensor
     kupl_sdma_memcpy_chunked(dst, src, event_tensor, event_num_tensor,
                              0,  // dst_byte_offset
                              0,  // src_byte_offset
-                             total_bytes, kSwapChunkBytes, kSwapMaxPendingEvents);
+                             total_bytes, kSwapChunkBytes, swap_max_pending_events());
 }
 
 // Qwen keeps physical slot indices unchanged. The mask is refreshed by a
@@ -391,7 +413,7 @@ void kupl_sdma_gqa_copy_pages(at::Tensor dst_key, at::Tensor dst_value,
     }
     const auto prior_events = event_count.data_ptr<int32_t>()[0];
     TORCH_CHECK(prior_events >= 0 && prior_events + required_events <= events.numel() &&
-                    prior_events + required_events <= kSwapMaxPendingEvents,
+                    prior_events + required_events <= swap_max_pending_events(),
                 "GQA SDMA event capacity exceeded before submission");
     for (int64_t page = 0; page < pages.numel();) {
         if (!mask[page]) { ++page; continue; }
@@ -400,9 +422,9 @@ void kupl_sdma_gqa_copy_pages(at::Tensor dst_key, at::Tensor dst_value,
         const auto offset = begin * page_rows * row_bytes;
         const auto bytes = (std::min(page * page_rows, capacity_rows) - begin * page_rows) * row_bytes;
         kupl_sdma_memcpy_chunked(dst_key, src_key, events, event_count,
-                                offset, offset, bytes, kSwapChunkBytes, kSwapMaxPendingEvents);
+                                offset, offset, bytes, kSwapChunkBytes, swap_max_pending_events());
         kupl_sdma_memcpy_chunked(dst_value, src_value, events, event_count,
-                                offset, offset, bytes, kSwapChunkBytes, kSwapMaxPendingEvents);
+                                offset, offset, bytes, kSwapChunkBytes, swap_max_pending_events());
     }
     auto *values = stats.data_ptr<int64_t>();
     values[3] = pair_bytes;
@@ -437,6 +459,8 @@ void kupl_sdma_kv_block_swapin(at::Tensor dst_hbm, at::Tensor src_ddr, at::Tenso
 
     int64_t n_blocks = ddr_block_ids.size(0);
     if (n_blocks == 0) return;
+    check_event_table(event_tensor, event_num_tensor.item<int>(), n_blocks,
+                      "kupl_sdma_kv_block_swapin");
 
     uint8_t *dst_base = static_cast<uint8_t *>(dst_hbm.data_ptr());
     const uint8_t *src_base = static_cast<const uint8_t *>(src_ddr.data_ptr());

@@ -348,6 +348,12 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
             # landing at the new-token slots after the write would clobber
             # the freshly written rows.
             swap_mgr.wait_index_k_swap_in(layer_id)
+            # Block-wise swap compacts the HBM PAGE IDS (DDR page -> 0..N-1),
+            # so new-token rows must be stored at the per-step precomputed HBM
+            # slot (a graph input); whole-layer mirrors keep the same flat
+            # slot space as DDR. The mirror itself is full-pool sized either
+            # way -- only the DMA granularity and page numbering change.
+            hbm_loc = swap_mgr.get_index_k_hbm_write_loc(loc)
             if getattr(self, "index_k_is_fp8", False):
                 # fp8: quantize-on-write into the code mirror. The scale
                 # bytes go to the authoritative DDR scale row again --
@@ -356,14 +362,14 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
                 kunpeng.set_index_k_fp8_buffer_kunpeng(
                     swap_mgr.get_index_k_cache(layer_id),
                     self._index_k_scale_buf(layer_id),
-                    loc,
+                    hbm_loc,
                     index_k,
                     profile_name="set_index_k_fp8_buffer_kunpeng@index_k_hbm",
                 )
             else:
                 kunpeng.set_kv_buffer_kunpeng(
                     swap_mgr.get_index_k_cache(layer_id),
-                    loc,
+                    hbm_loc,
                     index_k,
                     profile_name="set_kv_buffer_kunpeng@index_k_hbm",
                 )
