@@ -187,6 +187,34 @@ def kunpeng_vision_flash_max_rows() -> int:
     return int(os.environ.get("SGLANG_KUNPENG_VISION_SHM_MAX_ROWS", "4096"))
 
 
+def _kunpeng_flash_tower_ctx_enabled() -> bool:
+    """Gate for the per-tower-pass flash context cache: default ON on the
+    920F CPU backend; opt out with SGLANG_KUNPENG_VIT_FLASH_TOWER_CTX=0
+    (every block then re-derives seq_lens and re-allocates its padding
+    buffers, the pre-cache behavior)."""
+    return _is_cpu_920f and os.environ.get(
+        "SGLANG_KUNPENG_VIT_FLASH_TOWER_CTX", "1"
+    ) not in ("", "0")
+
+
+# Per-tower-pass context for _forward_kunpeng_flash. The tower hands the
+# same cu_seqlens / flash_seq_lens tensor object to every block, so the
+# derived invariants (seq_lens, chunked_prefill_size, head-dim padding,
+# workspace, tile geometry) are identical across the tower's blocks: the
+# first block computes them once, the rest match by tensor identity.
+# Holding strong refs (to the key tensors and the buffers) keeps the
+# identity check immune to id() reuse after gc - the same defense as
+# _VIT_ROPE above. Eager-only: inside a graph capture every block keeps
+# allocating its own buffers (the recorded op stream stays identical to
+# the uncached behavior), because a capture-session-wide context could
+# alias one graph's placeholder storages into a later same-shape capture.
+# Buffers are reused across same-shape tower passes: only the live
+# [s, heads, dim] prefix is rewritten per block, and the padded tail
+# rows / head-dim tail columns stay zero from the one-time zero_, which
+# is exactly the state a fresh per-block buffer would provide.
+_KUNPENG_FLASH_TOWER: dict = {}
+
+
 # ---------------------------------------------------------------------------
 # Kunpeng 920F vision rope: bf16 split-half fast path
 # ---------------------------------------------------------------------------
@@ -536,7 +564,16 @@ class VisionSdpaAttention(nn.Module):
         operand is padded past S and zeroed to keep tile over-reads inside
         allocated memory. Head dims are zero-padded to a 64-column grid for
         the same reason (the kernel's pack stages over-run otherwise), which
-        is exact for attention and only widens the gemms."""
+        is exact for attention and only widens the gemms.
+
+        Per-tower-pass caching (eager only): the derived invariants and
+        the padded buffers are computed by the tower's first block and
+        reused by the rest (keyed by the identity of the seq-lens source
+        tensor, the token count and the head geometry); each block only
+        rewrites the live prefix of the buffers before calling the
+        kernel. Graph captures keep the per-block allocation, so the
+        recorded op stream is unchanged. Opt out with
+        SGLANG_KUNPENG_VIT_FLASH_TOWER_CTX=0."""
         s = q.shape[0]
         if s == 0 or s > kunpeng_vision_flash_max_rows():
             # Empty or beyond the shared workspace's capacity; the SDPA
@@ -552,70 +589,134 @@ class VisionSdpaAttention(nn.Module):
         # check is exact; the eager branch re-checks every image below.
         if s % 16 != 0:
             return None
-        if flash_seq_lens is not None:
-            if flash_seq_lens.dtype != torch.int32:
-                return None
-            seq_lens = flash_seq_lens
-            # Captured single-image path: the constant counts are [S], so
-            # the true max sequence length is S itself - no data-dependent
-            # host read may run inside the capture.
-            chunked_prefill_size = s
-        else:
-            if cu_seqlens is None:
-                return None
-            seq_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.int32)
-            if seq_lens.numel() == 0:
-                return None
-            if bool((seq_lens % 16 != 0).any()):
-                # Multi-image eager: a 16-aligned total token count does
-                # not imply aligned images (100 + 124 = 224); each image
-                # must align on its own or its K padding rows bias the
-                # softmax denominator.
-                return None
-            chunked_prefill_size = int(seq_lens.max())
+        from sglang.srt.graph import ops as kunpeng
+        from sglang.srt.graph._capture import is_capturing
 
         num_heads = q.shape[1]
         qk_head_dim = q.shape[2]
         vo_head_dim = v.shape[2]
-        # The kernel's pack stages require head dims on a 64-column grid
-        # (1VL trans pack for Q/K; the 2VL V pack needs 32) - full-width
-        # SVE loads and an n-based store layout both over-run otherwise
-        # (D=72 reads the next row's data into the packed tail and writes
-        # past the pack block extent). Zero-padding the head dimension is
-        # mathematically exact for attention - q/k zeros add nothing to
-        # the dot products, v zeros produce zero output columns that get
-        # sliced off - and only widens the gemms (72 -> 128 also lands on
-        # the production text-path geometry). The scale stays 1/sqrt(real
-        # head_dim).
-        pad_qk = (qk_head_dim + 63) // 64 * 64
-        pad_vo = (vo_head_dim + 63) // 64 * 64
-        if pad_qk > 256 or pad_vo > 256:
-            # Beyond the shared workspace's intended footprint; SDPA
-            # handles any head dim.
-            return None
-        workspace = kunpeng_vision_flash_workspace(qk_head_dim, vo_head_dim)
-        if workspace is None:
-            return None
 
-        from sglang.srt.graph import ops as kunpeng
+        # Tower-pass context (eager only): see _KUNPENG_FLASH_TOWER. The
+        # key is the seq-lens source tensor itself, handed unchanged to
+        # every block of the tower; strong refs inside the context keep
+        # the identity check safe against id() reuse after gc.
+        ctx = (
+            _KUNPENG_FLASH_TOWER
+            if _kunpeng_flash_tower_ctx_enabled() and not is_capturing()
+            else None
+        )
+        key = flash_seq_lens if flash_seq_lens is not None else cu_seqlens
+        if (
+            ctx is not None
+            and key is not None
+            and ctx.get("key") is key
+            and ctx.get("s") == s
+            and ctx.get("heads") == num_heads
+            and ctx.get("qk") == qk_head_dim
+            and ctx.get("vo") == vo_head_dim
+        ):
+            seq_lens = ctx["seq_lens"]
+            chunked_prefill_size = ctx["chunked"]
+            pad_qk = ctx["pad_qk"]
+            pad_vo = ctx["pad_vo"]
+            workspace = ctx["workspace"]
+            br = ctx["br"]
+            bc = ctx["bc"]
+            padded_q = ctx["padded_q"]
+            padded_k = ctx["padded_k"]
+            padded_v = ctx["padded_v"]
+        else:
+            if flash_seq_lens is not None:
+                if flash_seq_lens.dtype != torch.int32:
+                    return None
+                seq_lens = flash_seq_lens
+                # Captured single-image path: the constant counts are [S],
+                # so the true max sequence length is S itself - no
+                # data-dependent host read may run inside the capture.
+                chunked_prefill_size = s
+            else:
+                if cu_seqlens is None:
+                    return None
+                seq_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.int32)
+                if seq_lens.numel() == 0:
+                    return None
+                if bool((seq_lens % 16 != 0).any()):
+                    # Multi-image eager: a 16-aligned total token count
+                    # does not imply aligned images (100 + 124 = 224);
+                    # each image must align on its own or its K padding
+                    # rows bias the softmax denominator.
+                    return None
+                chunked_prefill_size = int(seq_lens.max())
 
-        br, bc, _threads = _kunpeng_flash_geometry()
+            # The kernel's pack stages require head dims on a 64-column
+            # grid (1VL trans pack for Q/K; the 2VL V pack needs 32) -
+            # full-width SVE loads and an n-based store layout both
+            # over-run otherwise (D=72 reads the next row's data into the
+            # packed tail and writes past the pack block extent).
+            # Zero-padding the head dimension is mathematically exact for
+            # attention - q/k zeros add nothing to the dot products, v
+            # zeros produce zero output columns that get sliced off - and
+            # only widens the gemms (72 -> 128 also lands on the
+            # production text-path geometry). The scale stays 1/sqrt(real
+            # head_dim).
+            pad_qk = (qk_head_dim + 63) // 64 * 64
+            pad_vo = (vo_head_dim + 63) // 64 * 64
+            if pad_qk > 256 or pad_vo > 256:
+                # Beyond the shared workspace's intended footprint; SDPA
+                # handles any head dim.
+                return None
+            workspace = kunpeng_vision_flash_workspace(qk_head_dim, vo_head_dim)
+            if workspace is None:
+                return None
 
-        def padded_rows(t: torch.Tensor, rows: int, pad_dim: int) -> torch.Tensor:
-            buf = kunpeng.alloc_buffer(
-                rows * num_heads * pad_dim, dtype=t.dtype
-            )
-            buf = buf.view(rows, num_heads, pad_dim)
-            kunpeng.zero_(buf)
-            # Strided destination: copy_kunpeng is aten copy_, which
-            # handles the [:, :, :d] head-dim slice fine (and records
-            # identically under graph capture).
-            kunpeng.copy_kunpeng(buf[: t.shape[0], :, : t.shape[2]], t)
-            return buf
+            br, bc, _threads = _kunpeng_flash_geometry()
 
-        padded_q = padded_rows(q, s + br, pad_qk)
-        padded_k = padded_rows(k, s + bc, pad_qk)
-        padded_v = padded_rows(v, s + bc, pad_vo)
+            def padded_rows(rows: int, pad_dim: int) -> torch.Tensor:
+                buf = kunpeng.alloc_buffer(
+                    rows * num_heads * pad_dim, dtype=q.dtype
+                )
+                buf = buf.view(rows, num_heads, pad_dim)
+                kunpeng.zero_(buf)
+                return buf
+
+            # One allocation + one zero per tower pass: the per-block
+            # copies below only rewrite the live [s, heads, dim] prefix,
+            # so the padded tail rows and head-dim tail columns stay zero
+            # for every later block and every later same-shape pass.
+            padded_q = padded_rows(s + br, pad_qk)
+            padded_k = padded_rows(s + bc, pad_qk)
+            padded_v = padded_rows(s + bc, pad_vo)
+            if ctx is not None:
+                if not _KUNPENG_FLASH_TOWER.get("_logged"):
+                    _KUNPENG_FLASH_TOWER["_logged"] = True
+                    logger.info(
+                        "[vit-flash-tower] per-tower flash context active "
+                        "(SGLANG_KUNPENG_VIT_FLASH_TOWER_CTX=0 to disable)"
+                    )
+                ctx.update(
+                    key=key,
+                    s=s,
+                    heads=num_heads,
+                    qk=qk_head_dim,
+                    vo=vo_head_dim,
+                    seq_lens=seq_lens,
+                    chunked=chunked_prefill_size,
+                    pad_qk=pad_qk,
+                    pad_vo=pad_vo,
+                    workspace=workspace,
+                    br=br,
+                    bc=bc,
+                    padded_q=padded_q,
+                    padded_k=padded_k,
+                    padded_v=padded_v,
+                )
+
+        # Strided destination: copy_kunpeng is aten copy_, which handles
+        # the [:, :, :d] head-dim slice fine (and records identically
+        # under graph capture).
+        kunpeng.copy_kunpeng(padded_q[:s, :, :qk_head_dim], q)
+        kunpeng.copy_kunpeng(padded_k[:s, :, :qk_head_dim], k)
+        kunpeng.copy_kunpeng(padded_v[:s, :, :vo_head_dim], v)
         out = kunpeng.flash_attention_with_workspace_kunpeng(
             padded_q,
             padded_k,
