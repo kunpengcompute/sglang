@@ -300,6 +300,23 @@ def is_kunpeng_swap_index_k_in() -> bool:
     return is_kunpeng_hbw_pool() and os.environ.get("SGLANG_KUNPENG_SWAP_INDEX_K_IN") == "1"
 
 
+def is_kunpeng_swap_index_k_blockwise() -> bool:
+    """Whether the DSA/NSA index-K swap uses block-wise (decode-only) granularity.
+
+    Layer-wise swap (``SGLANG_KUNPENG_SWAP_INDEX_K_IN=1``) DMAs the WHOLE
+    index-K pool of every full layer into HBM. Block-wise swap instead copies
+    only the DDR pages the current decode step's indexer scores (the unique
+    blocks of the indexer block table plus this step's new-token blocks) into a
+    compacted HBM buffer, and remaps the indexer page table / write locs to it.
+    Prefill keeps the whole-layer mirror, exactly like the main-KV block-wise
+    switch (``SGLANG_KUNPENG_SWAP_KV_BLOCKWISE``).
+    """
+    return (
+        is_kunpeng_swap_index_k_in()
+        and os.environ.get("SGLANG_KUNPENG_SWAP_INDEX_K_BLOCKWISE") == "1"
+    )
+
+
 def is_kunpeng_graph_capture() -> bool:
     return is_cpu_920f() and os.environ.get("SGLANG_ENABLE_GRAPH_CAPTURE") == "1"
 

@@ -36,6 +36,11 @@ Behavior (controlled by environment variables):
     pool's index_k_dtype (uint8 e4m3 codes with SGLANG_KUNPENG_INDEXER_K_FP8):
     it covers ONLY the code rows -- the per-token ue8m0 scale bytes stay
     DDR-resident and are read straight from DDR at scoring time.
+    SGLANG_KUNPENG_SWAP_INDEX_K_BLOCKWISE=1 narrows this to block-wise
+    granularity in decode/verify: instead of the whole pool, only the DDR
+    pages the indexer block table touches (plus the new-token pages) are
+    DMA'd into one compacted HBM buffer, and the indexer page table / write
+    locs are remapped to it. Prefill keeps the whole-layer ping-pong mirror.
 
 Usage:
     mgr = KunpengSwapManager.get_instance()
@@ -69,6 +74,7 @@ from sglang.srt.hardware_backend.cpu_kunpeng.allocator.kunpeng_hbw_allocator imp
 from sglang.srt.utils.common import (
     is_kunpeng_hbw_pool,
     is_kunpeng_swap_expert,
+    is_kunpeng_swap_index_k_blockwise,
     is_kunpeng_swap_index_k_in,
     is_kunpeng_swap_kv_blockwise,
     is_kunpeng_swap_kv_in,
@@ -113,10 +119,16 @@ class KunpengSwapManager:
         self.enable_swap_kv_in = is_kunpeng_swap_kv_in()
         self.enable_swap_kv_out = is_kunpeng_swap_kv_out()
         self.enable_swap_kv_blockwise = is_kunpeng_swap_kv_blockwise()
-        # DSA/NSA index-K whole-layer swap (DDR -> HBM), independent of the
-        # main KV swap. DDR stays the authoritative index-K copy; the HBM
-        # buffer only mirrors the current full (non-skip-topk) layer.
+        # DSA/NSA index-K swap (DDR -> HBM), independent of the main KV swap.
+        # DDR stays the authoritative index-K copy; the HBM buffers only
+        # mirror the current full (non-skip-topk) layer. In the PD-separated
+        # deployment only the decode rank enables this.
         self.enable_swap_index_k_in = is_kunpeng_swap_index_k_in()
+        # Block-wise index-K swap (decode/verify only): DMA just the DDR pages
+        # the indexer scores this step instead of the whole pool. It REUSES the
+        # same two HBM mirrors -- no third buffer is allocated, so the swap
+        # footprint is exactly 2 layers whether or not this is enabled.
+        self.enable_swap_index_k_blockwise = is_kunpeng_swap_index_k_blockwise()
 
         # Expert: HBM buffer for expert weights.
         self._expert_buffer_w13: Optional[torch.Tensor] = None
@@ -129,12 +141,13 @@ class KunpengSwapManager:
         self._kv_end_layer: int = 0
         self._idle_forward: bool = False
 
-        # Index-K whole-layer swap: TWO HBM mirrors recycled in a ping-pong
-        # pipeline. With one buffer the prefetch distance is a single full
-        # indexer (only 3 shared layers of compute), too short for a whole-pool
-        # DDR->HBM DMA when the index-K pool is shared across NUMA nodes. Two
-        # buffers let the next-but-one full layer be copied while the current
-        # layer is scored, roughly doubling the overlap window.
+        # Index-K swap: EXACTLY TWO HBM mirrors, recycled in a ping-pong
+        # pipeline and used by both whole-layer and block-wise mode. With one
+        # buffer the prefetch distance is a single full indexer (only 3 shared
+        # layers of compute), too short for a DDR->HBM DMA when the index-K
+        # pool is shared across NUMA nodes. Two buffers let the next-but-one
+        # full layer be copied while the current layer is scored, roughly
+        # doubling the overlap window.
         self._cur_index_k_ddr: Optional[torch.Tensor] = None
         self._index_k_hbm_buffers = [None, None]
         self._index_k_buffer_layers = [None, None]
@@ -143,6 +156,25 @@ class KunpengSwapManager:
         self._index_k_layer: Optional[int] = None
         # Legacy alias (buffer 0) for introspection / external callers.
         self._cur_index_k_hbm: Optional[torch.Tensor] = None
+
+        # Block-wise index-K swap (decode/verify): per-step DDR->HBM page map,
+        # shared by all full layers (the index-K pool is one flat slot space).
+        # The two mirrors above ARE the DMA destinations -- in a block-wise
+        # step only their pages 0..N-1 are populated, so the scorer and the
+        # new-token store use the remapped page table / write loc below.
+        # Built once per forward step by the attention backend from the
+        # indexer block table + new-token blocks.
+        self._index_k_blockwise_ddr_block_ids: Optional[torch.Tensor] = None
+        self._index_k_blockwise_hbw_block_ids: Optional[torch.Tensor] = None
+        # Flat DDR block id -> compacted HBM block id (-1 = not swapped in).
+        self._index_k_blockwise_ddr_to_hbw: Optional[torch.Tensor] = None
+        self._index_k_blockwise_page_size: int = 0
+        # Remapped HBM flat write positions for this step's new-token rows
+        # (1:1 with forward_batch.out_cache_loc, -1 rows skipped). Built once
+        # per step OUTSIDE graph capture and registered as a graph input, so
+        # the in-graph index-K store consumes a fixed tensor instead of doing
+        # the remap inside the captured region.
+        self._index_k_blockwise_hbm_cache_loc: Optional[torch.Tensor] = None
 
         # Block-wise KV swap: DDR->HBM block mapping for the current decode
         # step (computed by the attention backend, cached here for all layers).
@@ -190,8 +222,9 @@ class KunpengSwapManager:
         self._kv_ddr_event_tensor = torch.zeros(sdma_event_num, dtype=torch.int32)
         self._kv_ddr_event_num_tensor = torch.tensor([0], dtype=torch.int32)
         # One dedicated event table per index-K HBM mirror (same global SDMA
-        # event pool). Each table is drained when its own buffer is consumed,
-        # so a wait never blocks on the copy filling the other buffer.
+        # event pool), shared by whole-layer and block-wise copies alike.
+        # Each table is drained when its own buffer is consumed, so a wait
+        # never blocks on the copy filling the other buffer.
         self._index_k_swap_in_event_tensors = [
             torch.zeros(sdma_event_num, dtype=torch.int32) for _ in range(2)
         ]
@@ -527,6 +560,12 @@ class KunpengSwapManager:
         per forward by the attention backend / graph runner entry points.
         """
         self._idle_forward = bool(is_idle)
+        if self._idle_forward:
+            # Idle carries no tokens: drop the previous decode step's per-step
+            # index-K page map. The graph input builder registers those tensors
+            # whenever the map is present, which would break replay of the
+            # idle graph captured without them.
+            self.reset_index_k_blockwise_map()
 
     def swap_kv_layer(self, layer_id: int, kv_buffer: torch.Tensor) -> None:
         """Populate KV HBM buffer for *layer_id* via SDMA async copy.
@@ -762,6 +801,20 @@ class KunpengSwapManager:
             self._index_k_swap_in_event_tensors = [None, None]
         if not hasattr(self, "_index_k_swap_in_event_num_tensors"):
             self._index_k_swap_in_event_num_tensors = [None, None]
+        # Block-wise state: object.__new__ test instances never ran __init__,
+        # so default to "block-wise off" and lazily materialise the fields.
+        if not hasattr(self, "enable_swap_index_k_blockwise"):
+            self.enable_swap_index_k_blockwise = False
+        if not hasattr(self, "_index_k_blockwise_ddr_block_ids"):
+            self._index_k_blockwise_ddr_block_ids = None
+        if not hasattr(self, "_index_k_blockwise_hbw_block_ids"):
+            self._index_k_blockwise_hbw_block_ids = None
+        if not hasattr(self, "_index_k_blockwise_ddr_to_hbw"):
+            self._index_k_blockwise_ddr_to_hbw = None
+        if not hasattr(self, "_index_k_blockwise_page_size"):
+            self._index_k_blockwise_page_size = 0
+        if not hasattr(self, "_index_k_blockwise_hbm_cache_loc"):
+            self._index_k_blockwise_hbm_cache_loc = None
 
     def _index_k_buffer_for(self, layer_id: Optional[int]) -> Optional[int]:
         """Index (0/1) of the HBM mirror currently holding ``layer_id``."""
@@ -779,7 +832,7 @@ class KunpengSwapManager:
         index_head_dim: int,
         dtype: torch.dtype = torch.bfloat16,
     ) -> None:
-        """Allocate both HBM index-K mirrors. Idempotent.
+        """Allocate the ONLY two HBM index-K mirrors. Idempotent.
 
         Shape: ``(num_slots, index_head_dim)`` each, ``dtype`` from the pool
         (bf16 rows, or uint8 e4m3 codes with SGLANG_KUNPENG_INDEXER_K_FP8 --
@@ -788,6 +841,10 @@ class KunpengSwapManager:
         in ping-pong order across full layers: while one is being scored by
         the current full indexer, the other can already hold the next
         layer's copy.
+
+        Both whole-layer and block-wise swap share these mirrors: block-wise
+        only changes the DMA granularity (pages actually scored, written at
+        compacted ids 0..N-1) and never allocates a third buffer.
         Must be called before :meth:`swap_index_k_layer`.
         """
         self._ensure_index_k_state()
@@ -807,6 +864,117 @@ class KunpengSwapManager:
             dtype,
         )
 
+    def index_k_hbm_capacity_pages(self, page_size: int) -> int:
+        """Whole index-K pages one HBM mirror can hold.
+
+        The two mirrors are sized for the full DDR index-K pool, so this is an
+        upper bound on any block-wise step's unique page set. No separate
+        capacity switch or third buffer is needed.
+        """
+        self._ensure_index_k_state()
+        buf = self._index_k_hbm_buffers[0]
+        if buf is None:
+            raise RuntimeError(
+                "index-K block-wise swap: the 2 HBM mirrors were not allocated "
+                "(init_index_k_buffer was never called)."
+            )
+        return int(buf.shape[0] // page_size)
+
+    def reset_index_k_blockwise_map(self) -> None:
+        """Drop the per-step block-wise index-K mapping.
+
+        Called at every forward entry so a prefill / idle step (which never
+        builds the map) cannot reuse the previous decode step's compacted
+        buffer through the block-wise path.
+        """
+        self._ensure_index_k_state()
+        self._index_k_blockwise_ddr_block_ids = None
+        self._index_k_blockwise_hbw_block_ids = None
+        self._index_k_blockwise_ddr_to_hbw = None
+        self._index_k_blockwise_hbm_cache_loc = None
+
+    def set_index_k_blockwise_map(
+        self,
+        ddr_block_ids: torch.Tensor,
+        hbw_block_ids: torch.Tensor,
+        ddr_to_hbw: torch.Tensor,
+        page_size: int,
+    ) -> None:
+        """Store the DDR->HBM index-K page map for the current decode step.
+
+        The index-K pool is one flat slot space shared by every full layer, so
+        the same map drives the block-wise swap-in of every layer this step.
+        Built by the attention backend from the indexer block table plus the
+        new-token blocks.
+        """
+        self._ensure_index_k_state()
+        self._index_k_blockwise_ddr_block_ids = ddr_block_ids
+        self._index_k_blockwise_hbw_block_ids = hbw_block_ids
+        self._index_k_blockwise_ddr_to_hbw = ddr_to_hbw
+        self._index_k_blockwise_page_size = int(page_size)
+
+    def index_k_blockwise_active(self) -> bool:
+        """Whether the current forward step swaps index-K block-wise."""
+        self._ensure_index_k_state()
+        return (
+            self.enable_swap_index_k_blockwise
+            and self._index_k_blockwise_ddr_block_ids is not None
+        )
+
+    def remap_index_k_slots(self, loc: torch.Tensor) -> torch.Tensor:
+        """Remap flat DDR index-K slots to compacted HBM slot positions.
+
+        Entries that do not point at a swapped-in page (``-1`` padding /
+        foreign slots, or any block outside this step's set) stay negative so
+        the store kernel skips them exactly as it skips the original ``-1``
+        rows. Only real new-token slots -- whose blocks are always in the map --
+        remap to a valid HBM position.
+        """
+        self._ensure_index_k_state()
+        ddr_to_hbw = self._index_k_blockwise_ddr_to_hbw
+        page_size = self._index_k_blockwise_page_size
+        safe = loc >= 0
+        # Clamp for the table lookup; negative rows are restored afterwards.
+        clamped = loc.clamp(min=0)
+        block = clamped // page_size
+        offset = clamped % page_size
+        hbw_block = ddr_to_hbw[block]
+        hbm_slot = hbw_block * page_size + offset
+        hbm_slot[~safe | (hbw_block < 0)] = -1
+        return hbm_slot
+
+    def remap_index_k_block_table(self, block_table: torch.Tensor) -> torch.Tensor:
+        """Remap an indexer DDR page table to compacted HBM page ids."""
+        self._ensure_index_k_state()
+        return self._index_k_blockwise_ddr_to_hbw[block_table]
+
+    def set_index_k_blockwise_cache_loc(self, hbm_cache_loc: torch.Tensor) -> None:
+        """Store this step's remapped HBM write positions for the index-K store.
+
+        Built once per step OUTSIDE graph capture (1:1 with
+        ``forward_batch.out_cache_loc``, ``-1`` rows skipped by the store
+        kernel) and consumed inside the captured region by the HBM double-write.
+        """
+        self._ensure_index_k_state()
+        self._index_k_blockwise_hbm_cache_loc = hbm_cache_loc
+
+    def get_index_k_hbm_write_loc(self, loc: torch.Tensor) -> torch.Tensor:
+        """Return the HBM write loc for the index-K double-write.
+
+        Block-wise mode reuses the precomputed per-step tensor (graph input);
+        other modes keep the original DDR loc (whole-layer mirrors share the
+        DDR slot space).
+        """
+        self._ensure_index_k_state()
+        if self.index_k_blockwise_active():
+            cached = self._index_k_blockwise_hbm_cache_loc
+            if cached is None:
+                # Defensive fallback (eager / unit tests that build the map but
+                # never precomputed the write loc): remap on the fly.
+                return self.remap_index_k_slots(loc)
+            return cached
+        return loc
+
     def _is_direct_index_k_layer(self, layer_id: int, pool) -> bool:
         """Whether ``layer_id`` keeps its index-K in DDR (no HBM swap).
 
@@ -820,14 +988,19 @@ class KunpengSwapManager:
     def swap_index_k_layer(
         self, layer_id: int, index_k_ddr: torch.Tensor
     ) -> None:
-        """Mirror one FULL layer's index-K DDR cache into HBM via SDMA.
+        """Copy one FULL layer's index-K DDR cache into an HBM mirror via SDMA.
 
-        Picks a free mirror, issues ``kupl_sdma_kv_swapin`` into it with that
-        mirror's own event table, and records the layer->mirror mapping used
-        by :meth:`wait_index_k_swap_in` / :meth:`get_index_k_cache`. If both
+        Picks a free mirror, DMAs into it with that mirror's own event table,
+        and records the layer->mirror mapping used by
+        :meth:`wait_index_k_swap_in` / :meth:`get_index_k_cache`. If both
         mirrors are in use the copy is skipped and the caller retries later
         in the forward, so no DMA overwrites a buffer whose layer is still
         being scored.
+
+        Whole-layer mode copies the entire DDR pool 1:1. Block-wise mode DMAs
+        only this step's scored pages into pages 0..N-1 of the SAME mirror;
+        the ping-pong pipeline and the two-buffer HBM footprint are identical
+        in both modes.
 
         Callers must skip layers in ``pool.index_k_direct_layers`` (the
         leading full indexers that stay in DDR); recording one of those here
@@ -838,6 +1011,7 @@ class KunpengSwapManager:
 
         if self._idle_forward or not self.enable_swap_index_k_in:
             return
+
         if layer_id in self._index_k_buffer_layers:
             return  # already mirrored / in flight
         free = [i for i, is_free in enumerate(self._index_k_buffer_free) if is_free]
@@ -870,19 +1044,62 @@ class KunpengSwapManager:
         if event_tensor is None or event_num_tensor is None:
             raise RuntimeError("index-K SDMA event tables not initialised.")
 
-        total_bytes = index_k_ddr.numel() * index_k_ddr.element_size()
-        kunpeng.kupl_sdma_kv_swapin(
-            hbm,
-            index_k_ddr,
-            event_tensor,
-            event_num_tensor,
-            total_bytes,
-            profile_name="kupl_sdma_kv_swapin@index_k",
-        )
+        if self.index_k_blockwise_active():
+            self._issue_index_k_block_swapin(
+                hbm, index_k_ddr, event_tensor, event_num_tensor
+            )
+        else:
+            total_bytes = index_k_ddr.numel() * index_k_ddr.element_size()
+            kunpeng.kupl_sdma_kv_swapin(
+                hbm,
+                index_k_ddr,
+                event_tensor,
+                event_num_tensor,
+                total_bytes,
+                profile_name="kupl_sdma_kv_swapin@index_k",
+            )
         self._index_k_buffer_layers[buf_idx] = layer_id
         self._index_k_buffer_free[buf_idx] = False
         self._index_k_next_buffer = 1 - buf_idx
         self._index_k_layer = layer_id
+
+    def _issue_index_k_block_swapin(
+        self,
+        hbm: torch.Tensor,
+        index_k_ddr: torch.Tensor,
+        event_tensor: torch.Tensor,
+        event_num_tensor: torch.Tensor,
+    ) -> None:
+        """DMA this step's scored DDR pages into one of the two HBM mirrors.
+
+        The DDR->HBM page map is identical for every full layer (the index-K
+        pool is one flat slot space), so each layer DMAs the same page set into
+        its OWN mirror over that mirror's dedicated event table, which
+        :meth:`wait_index_k_swap_in` drains before the new-token HBM write.
+        Pages land at compacted ids 0..N-1, matching the remapped scorer page
+        table and write loc.
+        """
+        page_size = self._index_k_blockwise_page_size
+        num_pages = self._index_k_blockwise_hbw_block_ids.shape[0]
+        capacity = hbm.shape[0] // page_size
+        if num_pages > capacity:
+            raise RuntimeError(
+                f"index-K block-wise swap: page set ({num_pages}) exceeds one "
+                f"HBM mirror's capacity ({capacity} pages, sized from the full "
+                "DDR index-K pool); the page set must be a subset of that pool."
+            )
+        # Flat [slots, D] layout: block b starts at slot b*page_size, i.e.
+        # byte offset b * (page_size * D * elemsize) -- exactly block_bytes.
+        block_bytes = page_size * hbm.shape[1] * hbm.element_size()
+        kunpeng.kupl_sdma_kv_block_swapin(
+            hbm,
+            index_k_ddr,
+            self._index_k_blockwise_ddr_block_ids,
+            self._index_k_blockwise_hbw_block_ids,
+            block_bytes,
+            event_tensor,
+            event_num_tensor,
+        )
 
     def _first_full_index_k_layers(
         self, forward_batch, count: int = 2
@@ -916,9 +1133,11 @@ class KunpengSwapManager:
     ) -> None:
         """Prefetch the first ``count`` swapped full layers at forward entry.
 
-        Both mirrors are free here, so issuing two copies gives the pipeline
-        a two-full-layer head start; per-layer calls then refill whichever
-        mirror has been consumed.
+        Both mirrors are free here, so issuing two copies gives the pipeline a
+        two-full-layer head start; per-layer calls then refill whichever mirror
+        has been consumed. This is identical for whole-layer and block-wise
+        mode -- the latter still has two independent mirrors, it just DMAs
+        fewer pages into each.
         """
         self._ensure_index_k_state()
         if not self.enable_swap_index_k_in or self._idle_forward:
@@ -948,7 +1167,8 @@ class KunpengSwapManager:
         Called after every decoder layer's attention. Shared layers and
         direct-DDR leaders are skipped; layers already in either mirror are
         skipped so no copy is duplicated within one forward. When both mirrors
-        are busy the call is a no-op -- a later layer's call retries.
+        are busy the call is a no-op -- a later layer's call retries. Both
+        whole-layer and block-wise mode use this same ping-pong refill.
         """
         self._ensure_index_k_state()
         if not self.enable_swap_index_k_in or self._idle_forward:
@@ -976,11 +1196,15 @@ class KunpengSwapManager:
         waited mirror is marked free so the decoder can refill it with a
         later full layer's copy once this layer finishes scoring.
 
-        ``layer_id=None`` drains every mirror (legacy callers / tests).
+        ``layer_id=None`` drains every mirror (legacy callers / tests). In
+        block-wise mode the same per-mirror event table carries the page DMAs,
+        so the wait likewise only drains the mirror of ``layer_id`` and leaves
+        the other mirror's in-flight copy alone.
         """
         if not self.enable_swap_index_k_in:
             return
         self._ensure_index_k_state()
+
         buf_idx = self._index_k_buffer_for(layer_id)
         indices = (
             [buf_idx]

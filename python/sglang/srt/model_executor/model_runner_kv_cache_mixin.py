@@ -579,6 +579,10 @@ class ModelRunnerKVCacheMixin:
                 # after a shared gap). Derived from the model config, so no
                 # extra switch is needed: models without a shared gap (or with
                 # a single leading full indexer) keep legacy behaviour.
+                # With block-wise index-K swap these layers must keep the
+                # ORIGINAL DDR indexer block table; only the swapped layers
+                # use the compacted remapped one (see nsa_indexer.py and
+                # kunpeng_graph_runner._build_graph_inputs).
                 if is_kunpeng_swap_index_k_in():
                     direct_ids = leading_indexer_layer_ids(
                         self.model_config.hf_config,

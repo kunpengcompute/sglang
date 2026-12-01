@@ -274,11 +274,26 @@ class KunpengGraphRunner:
             # dtype = index_k_dtype: uint8 e4m3 code rows with fp8 index-K (the
             # ue8m0 scale bytes stay DDR-resident, no scale mirror).
             full_index_k = next(b for b in nsa_pool.index_k_buffer if b is not None)
+            # These are the ONLY two index-K HBM swap buffers. Block-wise mode
+            # reuses them (page DMA into compacted ids 0..N-1) instead of
+            # allocating a third buffer, so the swap footprint is always
+            # exactly 2 layers on this decode rank regardless of the switch.
             self.swap_mgr.init_index_k_buffer(
                 num_slots=full_index_k.shape[0],
                 index_head_dim=full_index_k.shape[1],
                 dtype=nsa_pool.index_k_dtype,
             )
+            if self.swap_mgr.enable_swap_index_k_blockwise:
+                # Slot-compacted writes cannot update the DDR-only fp8 scale
+                # row alongside the code mirror with a single write loc.
+                if getattr(nsa_pool, "index_k_is_fp8", False):
+                    raise RuntimeError(
+                        "SGLANG_KUNPENG_SWAP_INDEX_K_BLOCKWISE=1 does not yet "
+                        "support fp8 index-K (SGLANG_KUNPENG_INDEXER_K_FP8=1): "
+                        "the ue8m0 scale row stays DDR-resident while the code "
+                        "mirror is slot-compacted, so the single-loc quantize "
+                        "store cannot update both. Disable one of the switches."
+                    )
 
     def _move_parameter_to_hbw(self, name, param, label=None):
         """Move a parameter while preserving CPU920F scale backing views."""
@@ -1400,6 +1415,14 @@ class KunpengGraphRunner:
         forward_mode = forward_batch.forward_mode
         attn_backend = self._resolve_attn_backend(self.model_runner, forward_batch)
         meta = attn_backend.forward_metadata
+        # Block-wise index-K swap: the scoring kernel reads the compacted HBM
+        # buffer, so register the remapped page table -- the SAME tensor object
+        # the indexer consumes -- instead of the DDR table.
+        indexer_bt = (
+            meta.indexer_block_table_hbm
+            if getattr(meta, "indexer_block_table_hbm", None) is not None
+            else meta.indexer_block_table
+        )
 
         if forward_mode.is_idle():
             forward_batch.input_ids = torch.tensor([], dtype=torch.int64)
@@ -1451,7 +1474,7 @@ class KunpengGraphRunner:
                         [
                             meta.indexer_seq_lens,
                             meta.indexer_cur_lens,
-                            meta.indexer_block_table,
+                            indexer_bt,
                         ]
                     )
             if getattr(attn_backend, "_lc_enabled", False):
@@ -1564,7 +1587,7 @@ class KunpengGraphRunner:
                         [
                             meta.indexer_seq_lens,
                             meta.indexer_cur_lens,
-                            meta.indexer_block_table,
+                            indexer_bt,
                         ]
                     )
                 # DRAFT_EXTEND (R3 pre-pad scoring): the per-sequence ext
@@ -1640,6 +1663,49 @@ class KunpengGraphRunner:
                     else None
                 )
                 inputs.append(carry_slots if carry_slots is not None else pp_topk)
+
+        if not forward_mode.is_idle() and self.swap_mgr.index_k_blockwise_active():
+            # Block-wise index-K swap: the per-step DDR/HBW page ids feed the
+            # in-graph block swap-in (one SDMA event per page) and the remapped
+            # write loc feeds the index-K HBM double-write. The remapped page
+            # table is registered above as part of the indexer scoring view.
+            # Idle forwards swap nothing, so a stale per-step map must not add
+            # these inputs: the cached idle graph was captured without them.
+            inputs.append(self.swap_mgr._index_k_blockwise_ddr_block_ids)
+            inputs.append(self.swap_mgr._index_k_blockwise_hbw_block_ids)
+            inputs.append(self.swap_mgr._index_k_blockwise_hbm_cache_loc)
+
+        # Direct-DDR leading full indexers (pool.index_k_direct_layers) score
+        # against the full DDR pool and therefore consume the ORIGINAL indexer
+        # page table, while every other full layer consumes the compacted
+        # remapped table registered above as ``indexer_bt``. Register the
+        # original one as a graph input too: an unregistered tensor fails
+        # capture, and its capture-time value would otherwise be frozen on
+        # replay. Only do this when a scoring op actually consumed the
+        # remapped table (MTP reuse steps skip scoring), and de-duplicate by
+        # identity because the absorbed-prefill branch may already have
+        # appended it (tensor ``in`` would do an element-wise compare).
+        # The direct set holds ABSOLUTE layer ids: with PP only the rank that
+        # actually owns those layers consumes the DDR table, so check the
+        # rank's own layer range to avoid registering an unconsumed input.
+        kv_pool = getattr(forward_batch, "token_to_kv_pool", None)
+        direct_layers = getattr(kv_pool, "index_k_direct_layers", None)
+        index_k_bufs = getattr(kv_pool, "index_k_buffer", None) or ()
+        start = getattr(kv_pool, "start_layer", 0)
+        layer_end = start + len(index_k_bufs)
+        has_direct_on_rank = bool(direct_layers) and any(
+            start <= lid < layer_end for lid in direct_layers
+        )
+        hbm_bt = getattr(meta, "indexer_block_table_hbm", None)
+        ddr_bt = getattr(meta, "indexer_block_table", None)
+        if (
+            has_direct_on_rank
+            and hbm_bt is not None
+            and any(t is hbm_bt for t in inputs)
+            and ddr_bt is not None
+            and not any(t is ddr_bt for t in inputs)
+        ):
+            inputs.append(ddr_bt)
 
         return [item for item in inputs if item is not None]
 
@@ -1778,6 +1844,10 @@ class KunpengGraphRunner:
             ):
                 if buf is not None:
                     fixed.append(buf)
+        # No extra fixed storage for block-wise index-K swap: both mirrors and
+        # their SDMA event tables are already registered by the
+        # enable_swap_index_k_in block above, and the block swap-in op writes
+        # into those same mirrors.
         if self.swap_mgr.enable_swap_kv_out:
             for buf in (
                 self.swap_mgr._kv_ddr_event_tensor,

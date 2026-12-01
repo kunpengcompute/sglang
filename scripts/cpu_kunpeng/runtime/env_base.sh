@@ -213,6 +213,17 @@ export SGLANG_KUNPENG_SWAP_KV_OUT=0
 export SGLANG_KUNPENG_SWAP_KV_BLOCKWISE=0
 export SGLANG_KUNPENG_SWAP_MAX_KV_BLOCKS=512
 export SGLANG_KUNPENG_SWAP_INDEX_K_IN=0
+# Block-wise granularity for the DSA index-K swap (decode/verify only; in the
+# PD-separated deployment only the decode rank enables index-K swap). When
+# SGLANG_KUNPENG_SWAP_INDEX_K_IN=1 and this is 1, only the DDR pages the
+# indexer block table touches (plus the new-token pages) are DMA'd instead of
+# the whole index-K pool; the indexer page table and write locs are remapped
+# to compacted page ids 0..N-1. Both modes use the SAME two full-size
+# ping-pong HBM mirrors -- the swap footprint is always 2 layers, with no
+# extra buffer allocated. Not yet supported together with
+# SGLANG_KUNPENG_INDEXER_K_FP8=1.
+export SGLANG_KUNPENG_SWAP_INDEX_K_BLOCKWISE=0
+# Mirrors are full-pool sized, so block-wise swap needs no capacity setting.
 # FP8 (e4m3 codes + 1 B/token ue8m0 scale) index-K storage: ~50% pool and
 # scoring-read bandwidth saving. Must be identical across every rank of a
 # shared index-K group and between PD prefill/decode sides (raw-byte

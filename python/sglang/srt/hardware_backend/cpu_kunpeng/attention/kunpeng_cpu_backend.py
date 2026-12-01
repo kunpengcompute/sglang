@@ -294,6 +294,11 @@ class KunpengCpuMetadata:
         self.indexer_seq_lens: Optional[torch.Tensor] = None
         self.indexer_cur_lens: Optional[torch.Tensor] = None
         self.indexer_block_table: Optional[torch.Tensor] = None
+        # Block-wise index-K swap only: the indexer page table remapped to
+        # compacted HBM page ids (same tensor object registered as a graph
+        # input and consumed by the scoring kernel). None when block-wise
+        # index-K swap is off / on a prefill or idle step.
+        self.indexer_block_table_hbm: Optional[torch.Tensor] = None
 
         # Real-indexer TP-sharded SCORING window (kutacc
         # attention_schedule.row_start / row_rows) into the effective row
@@ -440,6 +445,9 @@ class KunpengCpuBackend(AttentionBackend):
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         # Idle forwards carry no tokens: KV swap must be skipped entirely.
         self.swap_mgr.set_idle_forward(forward_batch.forward_mode.is_idle())
+        # Drop any per-step block-wise index-K page map: only decode/verify
+        # build one below, so prefill / idle must not reuse the last step's.
+        self.swap_mgr.reset_index_k_blockwise_map()
 
         # Reset metadata view fields so extend mode (which doesn't call
         # _init_decode_metadata) doesn't carry stale data from prior forwards.
@@ -460,6 +468,7 @@ class KunpengCpuBackend(AttentionBackend):
         self.forward_metadata.indexer_seq_lens = None
         self.forward_metadata.indexer_cur_lens = None
         self.forward_metadata.indexer_block_table = None
+        self.forward_metadata.indexer_block_table_hbm = None
         self.forward_metadata.indexer_score_row_start = None
         self.forward_metadata.indexer_score_row_rows = None
         self.forward_metadata.long_context_topk_length = None
@@ -960,6 +969,12 @@ class KunpengCpuBackend(AttentionBackend):
                         metadata.page_size,
                     )
                 )
+                # Block-wise index-K swap: derive the DDR page set the
+                # indexer scores (block table + this step's new-token pages)
+                # and publish its DDR->HBM map to the swap manager. Runs on
+                # the UNSLICED batch so every rank's new-token page is covered
+                # (all ranks store byte-identical index-K for the same slots).
+                self._init_index_k_blockwise_map(metadata, forward_batch)
 
         tp_size = get_attention_tp_size()
         if tp_size > 1 and not _DISABLE_MLA_ALL2ALL:
@@ -1703,6 +1718,66 @@ class KunpengCpuBackend(AttentionBackend):
         if real_total is not None:
             end = min(end, int(real_total.item()))
         return start, end
+
+    def _init_index_k_blockwise_map(
+        self,
+        metadata: KunpengCpuMetadata,
+        forward_batch: ForwardBatch,
+    ) -> None:
+        """Build the per-step DDR->HBM index-K page map for block-wise swap.
+
+        The index-K pool is one flat slot space shared by every full layer, so
+        the indexer block table already holds every DDR page the scorer reads
+        (its padding columns resolve to page 0). Union the new-token pages
+        (``out_cache_loc`` over the UNSLICED batch, ``-1`` filtered) so this
+        step's HBM double-write always lands on a swapped-in page, then publish
+        the compacted map to the swap manager.
+        """
+        swap_mgr = self.swap_mgr
+        if not swap_mgr.enable_swap_index_k_blockwise:
+            return
+        page_size = metadata.page_size
+        device = metadata.indexer_block_table.device
+
+        table_blocks = torch.unique(metadata.indexer_block_table)
+        new_loc = forward_batch.out_cache_loc
+        new_loc = new_loc[new_loc >= 0]
+        if new_loc.numel():
+            new_blocks = torch.unique((new_loc // page_size).to(torch.int32))
+        else:
+            new_blocks = torch.empty(0, dtype=torch.int32, device=device)
+        unique_blocks = torch.unique(torch.cat([table_blocks, new_blocks]))
+
+        num_unique = int(unique_blocks.shape[0])
+        # Mirrors are full-pool sized, so this is an upper bound on the page
+        # set. Raises clearly if init_index_k_buffer was never called.
+        capacity = swap_mgr.index_k_hbm_capacity_pages(page_size)
+        if num_unique > capacity:
+            raise RuntimeError(
+                f"index-K block-wise swap: needed {num_unique} pages but one "
+                f"HBM mirror only holds {capacity} pages (sized from the full "
+                "DDR index-K pool); the page set must be a subset of that pool."
+            )
+
+        ddr_block_ids = unique_blocks.to(torch.int32)
+        hbw_block_ids = torch.arange(
+            num_unique, dtype=torch.int32, device=device
+        )
+        max_ddr_block = int(unique_blocks.max().item())
+        ddr_to_hbw = torch.full(
+            (max_ddr_block + 1,), -1, dtype=torch.int32, device=device
+        )
+        ddr_to_hbw[ddr_block_ids] = hbw_block_ids
+        swap_mgr.set_index_k_blockwise_map(
+            ddr_block_ids, hbw_block_ids, ddr_to_hbw, page_size
+        )
+        # Remap the new-token write positions once per step (outside graph
+        # capture) so the in-graph index-K store consumes a fixed tensor.
+        hbm_cache_loc = swap_mgr.remap_index_k_slots(forward_batch.out_cache_loc)
+        swap_mgr.set_index_k_blockwise_cache_loc(hbm_cache_loc)
+        # Persistent remapped table: the SAME object is consumed by the
+        # scoring kernel and registered as a graph input.
+        metadata.indexer_block_table_hbm = ddr_to_hbw[metadata.indexer_block_table]
 
     def _init_block_table(
         self,
