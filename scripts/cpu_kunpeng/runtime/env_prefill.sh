@@ -40,8 +40,23 @@ PREFILL_MASTER_ADDR="${PREFILL_MASTER_ADDR:-xxx.xxx.xxx.1}"
 # for the global --chunked-prefill-size.
 export CHUNKED_PREFILL_SIZE_PER_DP=4096
 
-export LONG_PROMPT_PREFILL_INSTANCE=0
+export LONG_PROMPT_PREFILL_INSTANCE="${LONG_PROMPT_PREFILL_INSTANCE:-1}"
 if [[ $LONG_PROMPT_PREFILL_INSTANCE == "1" ]]; then
+    # pp1 (default): single PP stage, uses the global default topology (TP=256/DP=16/EP=256/PP=1).
+    export PREFILL_TP_SIZE=256
+    export PREFILL_DP_SIZE=16
+    export PREFILL_EP_SIZE=256
+    export PREFILL_PP_SIZE=1
+    export CHUNKED_PREFILL_SIZE_PER_DP=2048
+elif [[ $LONG_PROMPT_PREFILL_INSTANCE == "4" ]]; then
+    # pp4: 4 PP stages, layers are split evenly at runtime.
+    export PREFILL_TP_SIZE=64
+    export PREFILL_DP_SIZE=4
+    export PREFILL_EP_SIZE=64
+    export PREFILL_PP_SIZE=4
+    export CHUNKED_PREFILL_SIZE_PER_DP=2048
+elif [[ $LONG_PROMPT_PREFILL_INSTANCE == "16" ]]; then
+    # pp16: explicit 16-stage layer partition + force DDR.
     export PREFILL_TP_SIZE=16
     export PREFILL_DP_SIZE=1
     export PREFILL_EP_SIZE="${PREFILL_TP_SIZE}"

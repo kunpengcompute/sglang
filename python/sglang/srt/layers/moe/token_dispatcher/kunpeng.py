@@ -35,6 +35,9 @@ from sglang.srt.distributed import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.graph import ops as kunpeng
+from sglang.srt.hardware_backend.cpu_kunpeng.distributed.rank_layout import (
+    KUNPENG_RANKS_PER_NODE,
+)
 from sglang.srt.hardware_backend.cpu_kunpeng.profiler import KunpengProfiler
 from sglang.srt.layers.moe.token_dispatcher.base import BaseDispatcher
 from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKOutput, TopKOutputChecker
@@ -240,6 +243,12 @@ def _ensure_rdma_initialized(
             state.is_prefill
             and state.ep_size == get_tensor_model_parallel_world_size()
             and get_tensor_model_parallel_world_size() == state.attn_tp_size
+            # Single-node only: local SHM dispatch/combine runs over intra-node
+            # shared memory, so all dispatcher (TP) ranks must sit on one node.
+            # ``ep == tp == attn_tp`` alone does NOT imply single-node (e.g.
+            # prefill PP=4/TP=64 has ep==tp==attn_tp==64 but spans 4 nodes), so
+            # gate it by the per-node process count to force the RDMA path.
+            and get_tensor_model_parallel_world_size() <= KUNPENG_RANKS_PER_NODE
         )
 
         state.parallel_policy = torch.empty(3, dtype=torch.int16)
