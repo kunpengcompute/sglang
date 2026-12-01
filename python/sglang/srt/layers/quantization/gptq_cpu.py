@@ -149,7 +149,8 @@ def _apply_kutacc_int8(layer, x, bias=None):
 
     Same call sequence as the 920F branch of W8A8Int8LinearMethod.apply:
     dynamic activation quantization, then the GEMM that packs the
-    activations on the fly.
+    activations on the fly.  ``x`` may also be the ``(int8, f32 scale)`` pair
+    the fused SiLU-mul activation produces, which skips the quantization.
     """
     # Only bias-free layers are converted (see _try_prepare_native_int8): an
     # in-place add on the GEMM output would not replay from a captured graph,
@@ -157,15 +158,31 @@ def _apply_kutacc_int8(layer, x, bias=None):
     assert bias is None, "the native int8 GPTQ path does not support bias"
     from sglang.srt.graph import ops as kunpeng
 
-    shape = x.shape
-    flat = x.reshape(-1, shape[-1])
     n, k = layer.weight_int8.shape
-    m = flat.shape[0]
-    if m == 0:
-        return x.new_empty((*shape[:-1], n))
-    if flat.dtype != torch.bfloat16:
-        flat = flat.to(torch.bfloat16)
-    act_int8, act_scale = kunpeng.quant_kunpeng(flat.contiguous())
+    if isinstance(x, tuple):
+        act_int8, act_scale = x
+        if (
+            act_int8.dtype != torch.int8
+            or act_int8.dim() != 2
+            or act_int8.shape[1] != k
+        ):
+            raise ValueError(
+                f"the fused int8 activation must be INT8 [M, {k}], got "
+                f"{act_int8.dtype} {tuple(act_int8.shape)}"
+            )
+        m = act_int8.shape[0]
+        out_shape = (m, n)
+        if m == 0:
+            return act_int8.new_empty(out_shape, dtype=torch.bfloat16)
+    else:
+        out_shape = (*x.shape[:-1], n)
+        flat = x.reshape(-1, x.shape[-1])
+        m = flat.shape[0]
+        if m == 0:
+            return x.new_empty(out_shape)
+        if flat.dtype != torch.bfloat16:
+            flat = flat.to(torch.bfloat16)
+        act_int8, act_scale = kunpeng.quant_kunpeng(flat.contiguous())
     tile_n, tile_k = layer.gptq_int8_tile
     blocks_in_k = k // tile_k
     # Without a K split the kernel does not read the workspace; 1 is the
@@ -190,9 +207,18 @@ def _apply_kutacc_int8(layer, x, bias=None):
     )
     # The int8 path is only selected for bias-free layers (see
     # _try_prepare_native_int8), so `bias` is always None here.
-    if output.dtype != x.dtype:
-        output = output.to(x.dtype)
-    return output.view(*shape[:-1], n)
+    expected_dtype = torch.bfloat16 if isinstance(x, tuple) else x.dtype
+    if output.dtype != expected_dtype:
+        output = output.to(expected_dtype)
+    return output.view(*out_shape)
+
+
+def _bf16_silu_mul(gateup):
+    """``SiluAndMul`` for the fused-activation fallback (same CPU choices)."""
+    if is_cpu_920f() or cpu_has_amx_support():
+        return torch.ops.sgl_kernel.silu_and_mul_cpu(gateup)
+    half = gateup.shape[-1] // 2
+    return torch.nn.functional.silu(gateup[..., :half]) * gateup[..., half:]
 
 
 class CPUGPTQConfig(GPTQConfig):
@@ -374,6 +400,38 @@ class GPTQLinearCPUMethod(GPTQLinearMethod):
     checkpoints stay int8 instead (see ``_try_prepare_native_int8``).
     """
 
+    # Set once the layer's weights are ready; the fused MLP activation reads
+    # it to decide whether the int8 pair ABI applies (see apply()).
+    _native_int8 = False
+
+    def get_fused_mlp_activation(self, consumer_method):
+        """Fused SiLU-mul + per-token int8 quant for the MLP gate/up output.
+
+        Only the native int8 pair ABI fuses: the activation hands the W8A8
+        down projection its ``(int8, f32 scale)`` operands directly, so no
+        bf16 intermediate and no separate quantization kernel.  Any other
+        pairing, or a layer that fell back to bf16, keeps the plain bf16
+        activation that the down projection quantizes itself.
+        """
+        if not isinstance(consumer_method, GPTQLinearCPUMethod):
+            return None
+
+        def fused_activation(gateup):
+            # The kernel is row-major [M, 2K] only; a fused activation that
+            # does not fit that contract (e.g. a 3-D MLP input) stays bf16.
+            if (
+                self._native_int8
+                and consumer_method._native_int8
+                and gateup.dim() == 2
+                and gateup.is_contiguous()
+            ):
+                from sglang.srt.graph import ops
+
+                return ops.silu_mul_quant_kunpeng(gateup)
+            return _bf16_silu_mul(gateup)
+
+        return fused_activation
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -536,7 +594,8 @@ class GPTQLinearCPUMethod(GPTQLinearMethod):
         return True
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        if self._try_prepare_native_int8(layer):
+        self._native_int8 = self._try_prepare_native_int8(layer)
+        if self._native_int8:
             return
         weight = self._dequantize_weight(layer)
         layer.weight = torch.nn.Parameter(weight, requires_grad=False)

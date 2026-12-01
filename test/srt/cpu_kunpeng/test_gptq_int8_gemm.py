@@ -227,6 +227,13 @@ def _check_kutacc(m: int, n: int, k: int, kunpeng) -> None:
     act = act_int8.numpy().astype(np.float32) * act_scale.numpy()[:, None]
     ref = act @ (weight_ref.astype(np.float32) * channel_ref[:, None]).T
 
+    # The fused MLP activation hands the GEMM its own (int8, scale) pair;
+    # that must be the same computation as quantizing x inside the GEMM.
+    pair_out = _apply_kutacc_int8(layer, (act_int8, act_scale))
+    np.testing.assert_array_equal(
+        _bf16_tensor_to_f32(pair_out), _bf16_tensor_to_f32(out)
+    )
+
     # The kernel rounds its K-block partials to bf16.
     diff = np.abs(_bf16_tensor_to_f32(out) - ref)
     tol = 0.02 * np.abs(ref).max()
@@ -288,6 +295,28 @@ def _check_method() -> None:
             # A 3-D input keeps its leading shape.
             assert tuple(method.apply(layer, x.view(1, 5, k)).shape) == (1, 5, n)
             print(f"  SGLANG_GPTQ_NATIVE_INT8={mode}: layer on kutacc, max_rel={rel:.4g}")
+
+        # The fused MLP activation fuses only when both projections are on
+        # the native int8 kernel; anything else keeps the bf16 SiLU-mul.
+        producer, consumer = make_method(), make_method()
+        assert producer.get_fused_mlp_activation(object()) is None
+        assert producer._try_prepare_native_int8(make_layer())
+        producer._native_int8 = consumer._native_int8 = True
+        fused = producer.get_fused_mlp_activation(consumer)
+        gateup = _f32_to_bf16_tensor(
+            (rng.standard_normal((5, 2 * k)) * 0.5).astype(np.float32)
+        )
+        q, scale = fused(gateup.clone())
+        gate = _bf16_tensor_to_f32(gateup)[:, :k]
+        up = _bf16_tensor_to_f32(gateup)[:, k:]
+        expect = gate / (1.0 + np.exp(-gate)) * up
+        got = q.numpy().astype(np.float32) * scale.numpy().ravel()[:, None]
+        rel = np.abs(got - expect).max() / np.abs(expect).max()
+        assert rel < 2e-2, f"fused activation mismatch, rel={rel:.4g}"
+        producer._native_int8 = False
+        bf16 = fused(gateup.clone())
+        assert bf16.dtype == torch.bfloat16 and tuple(bf16.shape) == (5, k)
+        print(f"  fused MLP activation: int8 pair, max_rel={rel:.4g}")
 
         os.environ["SGLANG_GPTQ_NATIVE_INT8"] = "0"
         layer = make_layer()
