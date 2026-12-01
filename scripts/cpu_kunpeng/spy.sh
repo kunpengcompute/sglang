@@ -96,7 +96,7 @@ PYSPY="$CONDA_ENV_PATH/bin/py-spy"
 if [[ "$ROLE" == "all" ]]; then
     DUMP_ROOT="$LOG_RUN_DIR/pyspy"
 else
-    DUMP_ROOT="$LOG_RUNTIME_DIR/pyspy"
+    DUMP_ROOT="$LOG_DIR/pyspy"
 fi
 mkdir -p "$DUMP_ROOT"
 DUMP_DIR="$DUMP_ROOT"
