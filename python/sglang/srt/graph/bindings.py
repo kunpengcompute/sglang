@@ -6,15 +6,18 @@ The normal model forward still supplies the registered operation sequence.
 
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Mapping, Protocol
+from typing import Any, Mapping, Optional, Protocol
 
 
 def tensor_signature(tensor):
+    # dtype/device objects are hashable and compare by value; keeping them
+    # avoids the str() allocation of the previous format, which dominated the
+    # per-forward signature cost for fixed storages.
     return (
         tuple(tensor.shape),
         tuple(tensor.stride()),
-        str(tensor.dtype),
-        str(tensor.device),
+        tensor.dtype,
+        tensor.device,
         tensor.storage_offset(),
     )
 
@@ -56,6 +59,13 @@ class GraphBindings:
     fixed: Mapping[str, Any]
     contract: tuple
     static: tuple[StaticTensorBindings, ...] = ()
+    # Provider-precomputed metadata. Fixed storages are immutable by contract
+    # (KV buffers, request table, weights, SHM pools), so a provider that caches
+    # them per graph variant passes the signature built when the entry was
+    # created instead of re-inspecting every tensor on every forward. When
+    # absent, both signatures are derived from the tensors.
+    input_signature: Optional[tuple] = None
+    fixed_signature: Optional[tuple] = None
 
     def all_fixed_tensors(self):
         for group in self.static:
@@ -87,25 +97,45 @@ class GraphBindings:
                 raise ValueError("Static bindings overlap another binding")
             fixed_storages.update(group.storage_bases)
             fixed_names.update(group.tensors)
-        for name, tensor in self.fixed.items():
-            if tensor is None or tensor.device.type != "cpu":
-                raise ValueError(f"Graph fixed storage {name} must be a CPU tensor")
-            base = tensor.untyped_storage().data_ptr()
-            if not base or base in input_storages or base in fixed_storages:
-                raise ValueError(f"Graph fixed storage {name} overlaps another binding")
-            fixed_storages.add(base)
+        if self.fixed_signature is None:
+            for name, tensor in self.fixed.items():
+                if tensor is None or tensor.device.type != "cpu":
+                    raise ValueError(f"Graph fixed storage {name} must be a CPU tensor")
+                base = tensor.untyped_storage().data_ptr()
+                if not base or base in input_storages or base in fixed_storages:
+                    raise ValueError(
+                        f"Graph fixed storage {name} overlaps another binding"
+                    )
+                fixed_storages.add(base)
+        else:
+            # Device and storage were checked when the provider built the cache
+            # entry; only the per-forward cross-group disjointness remains.
+            for name, _signature, base in self.fixed_signature:
+                if not base or base in input_storages or base in fixed_storages:
+                    raise ValueError(
+                        f"Graph fixed storage {name} overlaps another binding"
+                    )
+                fixed_storages.add(base)
         return self
 
     def cache_signature(self):
         # Dynamic addresses can change; shapes, strides and view offsets cannot.
         # Persistent storage replacement invalidates graphs retaining old state.
-        return (
-            self.contract,
-            tuple((name, tensor_signature(t)) for name, t in self.inputs.items()),
-            tuple(
+        input_signature = self.input_signature
+        if input_signature is None:
+            input_signature = tuple(
+                (name, tensor_signature(t)) for name, t in self.inputs.items()
+            )
+        fixed_signature = self.fixed_signature
+        if fixed_signature is None:
+            fixed_signature = tuple(
                 (name, tensor_signature(t), t.untyped_storage().data_ptr())
                 for name, t in self.fixed.items()
-            ),
+            )
+        return (
+            self.contract,
+            input_signature,
+            fixed_signature,
             tuple(group.signature for group in self.static),
         )
 

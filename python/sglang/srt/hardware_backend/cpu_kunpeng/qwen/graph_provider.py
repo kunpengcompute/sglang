@@ -7,6 +7,7 @@ automatic ATen capture and explicit adapters for existing native primitives.
 import contextlib
 import os
 import torch
+from sglang.srt.environ import envs
 from sglang.srt.graph import ops
 from . import image_decode_graph_enabled, image_prefill_graph_enabled, prefill_graph
 from .capabilities import get_capabilities
@@ -89,6 +90,9 @@ class QwenHybridGraphProvider:
         self.decompose_clone = True
         self.dense_plans = {}
         self.dense_context = None
+        # Per-graph-variant cache of (fixed storages, their signatures,
+        # dense capture context, container keepalive), see _fixed_bindings().
+        self._fixed_cache = {}
 
     def unsupported_reason(self, fb, kwargs):
         if fb.forward_mode.name == "EXTEND":
@@ -239,6 +243,7 @@ class QwenHybridGraphProvider:
                     flush=True,
                 )
         inputs = {}
+        input_signature = []
         seen = set()
         aliases = []
 
@@ -246,10 +251,12 @@ class QwenHybridGraphProvider:
             if tensor is None:
                 return
             base = tensor.untyped_storage().data_ptr()
-            aliases.append((name, tensor_signature(tensor)))
+            signature = tensor_signature(tensor)
+            aliases.append((name, signature))
             # Metadata aliases are resolved by the common input-view registry.
             if base not in seen:
                 inputs[name] = tensor
+                input_signature.append((name, signature))
                 seen.add(base)
 
         for name in (
@@ -306,7 +313,73 @@ class QwenHybridGraphProvider:
                     "attn.verify_lengths",
                     getattr(fb.spec_info, "_kunpeng_verify_lengths", None),
                 )
+        fixed, fixed_signature = self._fixed_bindings(runner, fb, linear, seen)
+        return GraphBindings(
+            inputs,
+            fixed,
+            (
+                "qwen-hybrid",
+                fb.capture_hidden_mode,
+                getattr(fb.spec_info, "draft_token_num", None),
+                1,
+                16,
+                32,
+                "bf16-native-canonical-ar",
+                self.decompose_dense,
+                self.use_static_weights,
+                self.decompose_clone,
+                "1",
+                tuple(aliases),
+            ),
+            static=(self.static_weights,) if self.static_weights else (),
+            input_signature=tuple(input_signature),
+            fixed_signature=fixed_signature,
+        )
+
+    def _fixed_bindings(self, runner, fb, linear, dynamic_storages):
+        """Return this graph variant's fixed storages and their signatures.
+
+        Fixed storages are immutable by contract (KV buffers, request table,
+        weights, SHM pools), so their signatures are computed once per variant
+        and reused. Re-walking the pools and re-signing ~100 tensors on every
+        forward was the dominant cost of the prefill bind.
+        """
+        from sglang.srt.distributed import get_tp_group
+
+        pool = getattr(runner.token_to_kv_pool, "full_kv_pool", runner.token_to_kv_pool)
+        request_table = runner.req_to_token_pool.req_to_token
+        mamba_cache = (
+            runner.req_to_token_pool.mamba_pool.mamba_cache
+            if linear is not None
+            else None
+        )
+        communicator = get_tp_group().kunpeng_communicator
+        # Everything that decides which storages are fixed: the mode selects
+        # the pool subset (prefill resources / checkpoint buffers), and the
+        # container identities keep a re-created pool or SHM cache from reusing
+        # a stale entry. The containers are pinned in the entry below so their
+        # ids stay valid as keys for the entry's lifetime.
+        variant = (
+            fb.forward_mode.name,
+            fb.forward_mode.is_target_verify(),
+            id(linear),
+            id(mamba_cache),
+            self.decompose_dense,
+            int(fb.input_ids.numel()) if self.decompose_dense else 0,
+            id(pool),
+            id(request_table),
+            id(communicator),
+            len(communicator.shm_tensors) if communicator is not None else 0,
+            id(fb.next_token_logits_buffer),
+        )
+        use_cache = envs.SGLANG_KUNPENG_FASTPATH_CACHE_GRAPH_BINDINGS.get()
+        if use_cache:
+            cached = self._fixed_cache.get(variant)
+            if cached is not None:
+                fixed, fixed_signature, self.dense_context, _keepalive = cached
+                return fixed, fixed_signature
         fixed = {}
+        entries = []
         fixed_seen = (
             set(self.static_weights.storage_bases) if self.static_weights else set()
         )
@@ -314,10 +387,14 @@ class QwenHybridGraphProvider:
         def persistent(name, tensor):
             if tensor is None:
                 return
+            # validate() skips this check when the signature is precomputed.
+            if tensor.device.type != "cpu":
+                raise ValueError(f"Graph fixed storage {name} must be a CPU tensor")
             base = tensor.untyped_storage().data_ptr()
-            if base and base not in fixed_seen and base not in seen:
+            if base and base not in fixed_seen and base not in dynamic_storages:
                 fixed[name] = tensor
                 fixed_seen.add(base)
+                entries.append((name, tensor_signature(tensor), base))
 
         if self.static_weights is None:
             for i, tensor in enumerate(self.weights):
@@ -370,18 +447,16 @@ class QwenHybridGraphProvider:
             tilings, workspace = self.dense_plans[batch]
             self.dense_context = (batch, tilings, workspace)
             persistent("dense.workspace", workspace)
-        pool = getattr(runner.token_to_kv_pool, "full_kv_pool", runner.token_to_kv_pool)
         for name in ("k_buffer", "v_buffer"):
             for i, tensor in enumerate(getattr(pool, name)):
                 persistent(f"{name}.{i}", tensor)
-        if linear is not None:
-            cache = runner.req_to_token_pool.mamba_pool.mamba_cache
-            for i, tensor in enumerate(cache.conv):
+        if mamba_cache is not None:
+            for i, tensor in enumerate(mamba_cache.conv):
                 persistent(f"conv.{i}", tensor)
-            persistent("ssm", cache.temporal)
+            persistent("ssm", mamba_cache.temporal)
             if fb.forward_mode.is_target_verify():
-                persistent("checkpoint.ssm", cache.intermediate_ssm)
-                for i, tensor in enumerate(cache.intermediate_conv_window):
+                persistent("checkpoint.ssm", mamba_cache.intermediate_ssm)
+                for i, tensor in enumerate(mamba_cache.intermediate_conv_window):
                     persistent(f"checkpoint.conv.{i}", tensor)
         if fb.forward_mode.name == "EXTEND":
             prefill_graph.register()
@@ -390,7 +465,7 @@ class QwenHybridGraphProvider:
                 self.prefill_resources(),
             ):
                 persistent("prefill.shared." + name, tensor)
-        persistent("request_table", runner.req_to_token_pool.req_to_token)
+        persistent("request_table", request_table)
         persistent("logits_buffer", fb.next_token_logits_buffer)
         # The explicit Qwen collectives read graph-owned SHM, so the legacy
         # communicator buckets are optional here: bind the ones that exist, but
@@ -404,25 +479,24 @@ class QwenHybridGraphProvider:
             for shm_width, tensor in sorted(communicator.shm_tensors.items()):
                 persistent(f"collective.shm.{shm_width}", tensor)
             persistent("collective.dummy", communicator.dummy_tensor)
-        return GraphBindings(
-            inputs,
-            fixed,
-            (
-                "qwen-hybrid",
-                fb.capture_hidden_mode,
-                getattr(fb.spec_info, "draft_token_num", None),
-                1,
-                16,
-                32,
-                "bf16-native-canonical-ar",
-                self.decompose_dense,
-                self.use_static_weights,
-                self.decompose_clone,
-                "1",
-                tuple(aliases),
-            ),
-            static=(self.static_weights,) if self.static_weights else (),
-        )
+        fixed_signature = tuple(entries)
+        if use_cache:
+            if len(self._fixed_cache) >= 16:
+                self._fixed_cache.clear()
+            self._fixed_cache[variant] = (
+                fixed,
+                fixed_signature,
+                self.dense_context,
+                (
+                    pool,
+                    request_table,
+                    linear,
+                    mamba_cache,
+                    communicator,
+                    fb.next_token_logits_buffer,
+                ),
+            )
+        return fixed, fixed_signature
 
     @contextlib.contextmanager
     def capture_context(self):
