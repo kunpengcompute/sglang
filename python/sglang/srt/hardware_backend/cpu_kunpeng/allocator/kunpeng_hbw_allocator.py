@@ -141,13 +141,6 @@ class KunpengHBWPool:
         self.pool_size = pool_size_bytes
         self.alignment = alignment
 
-        # Bind the HBM node before the pool mmap so MAP_POPULATE reserves the
-        # hugepages on the node the pool will actually use. The allocator reads
-        # this env at call time, so defaulting it here takes effect without a
-        # kernel rebuild; export =0 to opt out (pages then fault lazily on the
-        # HBM node after mbind, which is what leaves a late-SIGBUS window).
-        os.environ.setdefault("SGLANG_KUNPENG_HBW_BIND_BEFORE_MMAP", "1")
-
         # Allocate the entire pool (returns a uint8 tensor wrapping the HBM memory)
         self._borrowed_shared = (
             os.environ.get("SGLANG_KUNPENG_SHARED_HBW_BACKING") == "1"
