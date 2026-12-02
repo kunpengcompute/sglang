@@ -281,8 +281,8 @@ class QwenGDNKernel(LinearAttnKernelBase):
         output = torch.empty_like(v)
         library = initialize()
         # The kernel contract (enforced by the graph-side gdn() checks) is
-        # m == qsl[-1]: with power-of-2 bucket padding, q.shape[1] also counts
-        # padding rows that belong to no segment.
+        # m == qsl[-1]: with bucket padding, q.shape[1] also counts padding
+        # rows that belong to no segment.
         m = int(query_start_loc[-1])
         parallel = m > 32
         sequences = query_start_loc.numel() - 1

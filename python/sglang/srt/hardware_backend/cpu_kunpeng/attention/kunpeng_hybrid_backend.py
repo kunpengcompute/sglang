@@ -13,7 +13,10 @@ from sglang.srt.hardware_backend.cpu_kunpeng.qwen.backend import (
 )
 from sglang.srt.hardware_backend.cpu_kunpeng.qwen import prefill_graph
 from sglang.srt.hardware_backend.cpu_kunpeng.qwen.capabilities import get_capabilities
-from sglang.srt.utils.common import is_kunpeng_extend_pad
+from sglang.srt.utils.common import (
+    is_kunpeng_extend_pad,
+    kunpeng_extend_pad_step,
+)
 
 
 def padding_enabled() -> bool:
@@ -21,10 +24,21 @@ def padding_enabled() -> bool:
 
 
 def padded_tokens(tokens: int, cap: int = None) -> int:
-    """Next power-of-2 bucket for ``tokens``, unchanged if it exceeds ``cap``."""
+    """Round ``tokens`` up to the EXTEND padding bucket.
+
+    Step mode (``SGLANG_KUNPENG_EXTEND_PAD_REF_TOKENS`` /
+    ``SGLANG_KUNPENG_EXTEND_PAD_STEPS``) rounds to a multiple of
+    ``ceil(ref / steps)`` (750 / 10 -> 75, 750 / 11 -> 69); otherwise the
+    historical power-of-two bucket is used. Counts whose bucket exceeds
+    ``cap`` are left unchanged.
+    """
     if not padding_enabled() or tokens <= 0:
         return tokens
-    padded = 1 << (tokens - 1).bit_length()
+    step = kunpeng_extend_pad_step()
+    if step > 0:
+        padded = (tokens + step - 1) // step * step
+    else:
+        padded = 1 << (tokens - 1).bit_length()
     if cap is not None and padded > cap:
         return tokens
     return padded
@@ -40,12 +54,12 @@ def extend_pad_cap() -> int:
 
 
 def pad_extend_tokens(fb, cap: int = None) -> None:
-    """Grow an EXTEND batch's token rows to their power-of-2 bucket.
+    """Grow an EXTEND batch's token rows to their padding bucket.
 
     The prefill graph is keyed by the exact token-row count, so without this
-    every distinct prefill length captures its own graph. This is the shared
-    mechanism for CPU 920F EXTEND batches; the bucket cap is model specific and
-    supplied by the caller.
+    every distinct prefill length captures its own graph. The bucket policy is
+    either the step mode (``SGLANG_KUNPENG_EXTEND_PAD_REF_TOKENS`` /
+    ``_STEPS``) or the legacy power-of-two mode; see :func:`padded_tokens`.
 
     Only the token-shaped inputs are extended; request metadata
     (req_pool_indices/seq_lens/extend_*, mamba query_start_loc) keeps the real
@@ -56,7 +70,7 @@ def pad_extend_tokens(fb, cap: int = None) -> None:
     and an already-padded batch reports a row count above the live count.
 
     ForwardBatch.prepare_mlp_sync_batch also grows EXTEND token lists
-    (power-of-2/tp-aligned), but the CPU prefill graph is gated off whenever
+    (bucketed/tp-aligned), but the CPU prefill graph is gated off whenever
     that method runs. Should the two ever coexist, the live-count check below
     keeps this pass a no-op on an upstream-padded batch instead of padding
     twice and overwriting num_token_non_padded with the larger upstream count.
@@ -123,6 +137,21 @@ def pad_extend_tokens(fb, cap: int = None) -> None:
 
 
 logger = logging.getLogger(__name__)
+
+if (
+    os.environ.get("SGLANG_KUNPENG_EXTEND_POWER_2_PADDING", "0") == "1"
+    and kunpeng_extend_pad_step() > 0
+):
+    logger.warning(
+        "[Kunpeng ExtendPad] both power-of-two padding and step padding are "
+        "enabled (SGLANG_KUNPENG_EXTEND_PAD_REF_TOKENS=%s, "
+        "SGLANG_KUNPENG_EXTEND_PAD_STEPS=%s -> step=%d); step mode takes "
+        "precedence and the power-of-two bucket is ignored.",
+        os.environ.get("SGLANG_KUNPENG_EXTEND_PAD_REF_TOKENS"),
+        os.environ.get("SGLANG_KUNPENG_EXTEND_PAD_STEPS"),
+        kunpeng_extend_pad_step(),
+    )
+
 
 _GDN_PROBE_ENABLED = None
 

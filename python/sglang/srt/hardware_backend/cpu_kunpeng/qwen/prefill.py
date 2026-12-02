@@ -11,8 +11,8 @@ def conv_prefill(x, weight, bias, activation, state, initial, indices, qsl, seq_
     if (
         indices.numel() == 1
         and x.shape[1] > 128
-        # conv_c1 takes its conv-state tail from the buffer END; with power-of-2
-        # bucket padding those rows are padding rows, and a capture-time Python
+        # conv_c1 takes its conv-state tail from the buffer END; with bucket
+        # padding those rows are padding rows, and a capture-time Python
         # branch cannot follow the replayed live boundary. Route single
         # requests through the segmented kernel, which reads the live
         # boundaries from qsl at execution time.
