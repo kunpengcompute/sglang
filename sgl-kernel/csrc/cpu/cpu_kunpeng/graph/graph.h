@@ -18,14 +18,23 @@
 
 #include <torch/extension.h>
 
+#include <mutex>
 #include <string>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "tensor_meta.h"
 #include "op_record.h"
 #include "memory_pool.h"
+
+// Opaque kupl handles (full definitions live in kupl.h).
+struct kupl_queue;
+struct kupl_egroup;
+typedef struct kupl_queue *kupl_queue_h;
+typedef struct kupl_egroup *kupl_egroup_h;
+struct GraphTaskArgs;
 
 class Graph
 {
@@ -33,6 +42,7 @@ public:
     Graph(std::vector<StorageBuf> storages, std::vector<TensorView> views, std::vector<OpRecord> ops,
           std::vector<int> output_view_ids, int num_inputs, const std::unordered_map<int, torch::Tensor> &fixed,
           torch::Tensor external_pool = {}, torch::Tensor external_shm_pool = {}, int memory_alignment = 4096);
+    ~Graph();
 
     bool has_hidden_states = false;
     // Backward-compatible: hold fixed tensor references to keep memory alive.
@@ -42,6 +52,15 @@ public:
         hold_fixed(fixed);
     }
     std::vector<torch::Tensor> run(const std::vector<torch::Tensor> &inputs);
+
+    // Async run: submit run to a kupl queue; a kupl worker calls run without
+    // touching the Python GIL. wait() blocks until the task finishes. Only one
+    // in-flight submit is allowed per graph (submit -> wait -> submit).
+    void submit(const std::vector<torch::Tensor> &inputs);
+    std::vector<torch::Tensor> wait();
+    // Worker-thread start/end timestamps (steady_clock seconds) from the last
+    // completed async run, for overlap tracer integration.
+    std::pair<double, double> get_worker_timestamps() const;
 
     // Read-only planner snapshot; never called from replay's hot path.
     auto describe_plan() const
@@ -104,4 +123,12 @@ private:
 
     bool profile_enabled_ = false;
     std::vector<uint64_t> profile_row_;
+
+    // --- async run (kupl queue) state ---
+    kupl_queue_h async_queue_ = nullptr;
+    kupl_egroup_h async_egroup_ = nullptr;
+    GraphTaskArgs* pending_args_ = nullptr;
+    std::mutex async_mutex_;
+    double worker_start_ = 0.0;  // steady_clock seconds, set by wait()
+    double worker_end_ = 0.0;
 };

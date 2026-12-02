@@ -433,7 +433,21 @@ class KunpengCpuBackend(AttentionBackend):
             else 1
         )
 
-        self._decode_meta = torch.ops.sgl_kernel.flash_mla_meta_create_kunpeng()
+        # Double-buffer _decode_meta to avoid data races in Kunpeng overlap:
+        # the worker thread reads from one buffer during graph.run() while
+        # the main thread prepares the next buffer in init_forward_metadata().
+        # When overlap is disabled, fall back to a single buffer (original
+        # behavior) to avoid the extra allocation and property overhead.
+        if os.environ.get("SGLANG_KUNPENG_OVERLAP", "0") == "1":
+            self._decode_meta_buffers = [
+                torch.ops.sgl_kernel.flash_mla_meta_create_kunpeng(),
+                torch.ops.sgl_kernel.flash_mla_meta_create_kunpeng(),
+            ]
+            self._decode_meta_idx = 0
+            self._decode_meta = self._decode_meta_buffers[0]
+        else:
+            self._decode_meta = torch.ops.sgl_kernel.flash_mla_meta_create_kunpeng()
+            self._decode_meta_buffers = None
         self.swap_mgr = KunpengSwapManager.get_instance()
 
         # Long-context decode CP (decode context parallelism). When enabled,
@@ -499,8 +513,24 @@ class KunpengCpuBackend(AttentionBackend):
 
         self.forward_metadata = KunpengCpuMetadata()
 
+    def _switch_decode_meta(self):
+        """Switch to the other _decode_meta buffer.
+
+        Called before init_forward_metadata in the Kunpeng overlap prepare
+        phase so the worker (still reading the previous buffer for the
+        in-flight forward) is not affected by in-place modifications.
+        """
+        if self._decode_meta_buffers is None:
+            return
+        self._decode_meta_idx = 1 - self._decode_meta_idx
+        self._decode_meta = self._decode_meta_buffers[self._decode_meta_idx]
+
     def __del__(self):
-        if hasattr(self, "_decode_meta") and self._decode_meta is not None:
+        if getattr(self, "_decode_meta_buffers", None) is not None:
+            for buf in self._decode_meta_buffers:
+                if buf is not None:
+                    torch.ops.sgl_kernel.flash_mla_meta_destroy_kunpeng(buf)
+        elif hasattr(self, "_decode_meta") and self._decode_meta is not None:
             torch.ops.sgl_kernel.flash_mla_meta_destroy_kunpeng(self._decode_meta)
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):

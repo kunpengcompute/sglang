@@ -297,6 +297,38 @@ def _needs_prefetch_retry(scheduler) -> bool:
     # Retrying the queue-head prefetch is PP-independent; 920F only.
     return _is_cpu_920f and scheduler.enable_hicache_storage
 
+if _is_cpu_920f:
+    from sglang.srt.hardware_backend.cpu_kunpeng.overlap_tracer import (
+        get_overlap_tracer,
+    )
+    from sglang.srt.hardware_backend.cpu_kunpeng.scheduler_mixin import (
+        SchedulerKunpengOverlapMixin,
+    )
+else:
+
+    class SchedulerKunpengOverlapMixin:
+        pass
+
+    class _NullOverlapTracer:
+        enabled = False
+
+        def next_iter(self):
+            pass
+
+        def revert_iter(self):
+            pass
+
+        def record(self, *args, **kwargs):
+            pass
+
+        def stage(self, thread, stage):
+            return nullcontext()
+
+    _null_overlap_tracer = _NullOverlapTracer()
+
+    def get_overlap_tracer():
+        return _null_overlap_tracer
+
 
 @dataclass
 class EmbeddingBatchResult:
@@ -371,6 +403,7 @@ class Scheduler(
     SchedulerRuntimeCheckerMixin,
     SchedulerPPMixin,
     SchedulerDllmMixin,
+    SchedulerKunpengOverlapMixin,
     SchedulerMlxOverlapMixin,
 ):
     """A scheduler that manages a tensor parallel GPU worker."""
@@ -414,6 +447,17 @@ class Scheduler(
         self.stream_interval = server_args.stream_interval
         self.spec_algorithm = SpeculativeAlgorithm.from_string(
             server_args.speculative_algorithm
+        )
+        # Kunpeng async overlap: opt-in via SGLANG_KUNPENG_OVERLAP=1. Off by
+        # default so DeepSeek / GLM / MTP deployments are unaffected. Requires
+        # the standard overlap event loop to be eligible and no speculative
+        # decoding (FutureMap.resolve_future_tensor only supports spec_algo
+        # NONE).
+        self.enable_overlap_kunpeng = (
+            _is_cpu_920f
+            and self.enable_overlap
+            and os.environ.get("SGLANG_KUNPENG_OVERLAP", "0") == "1"
+            and self.spec_algorithm.is_none()
         )
         self.page_size = server_args.page_size
         self.enable_hierarchical_cache = server_args.enable_hierarchical_cache
@@ -1658,6 +1702,15 @@ class Scheduler(
             self.device,
             self.spec_algorithm,
         )
+        # Kunpeng async overlap state:
+        # - _pending_overlap_sample: (batch, batch_result) of the previous
+        #   iteration, whose delayed sample (wait + sample) runs in the next
+        #   loop iteration after the prepare phase.
+        # - _pending_overlap_prep: (forward_batch, future_indices,
+        #   sched_sampling_info) staged by _prepare_kunpeng_overlap and
+        #   consumed by run_batch's Kunpeng overlap submit phase.
+        self._pending_overlap_sample = None
+        self._pending_overlap_prep = None
         self.batch_record_buf = [None] * 2
         self.batch_record_ct = 0
 
@@ -3279,7 +3332,78 @@ class Scheduler(
 
         # Run forward
         if self.is_generation:
-            if self.enable_overlap:
+            if self.enable_overlap_kunpeng and self._pending_overlap_prep is not None:
+                # Kunpeng overlap submit phase: prepare (ForwardBatch.init_new
+                # + prepare_decode_forward) was done in
+                # event_loop_overlap_kunpeng before the delayed sample. Now
+                # resolve futures (filled by the sample) and submit the graph
+                # to the kupl worker; only sample (in the next iteration)
+                # waits on it.
+                (
+                    forward_batch,
+                    future_indices,
+                    sched_sampling_info,
+                ) = self._pending_overlap_prep
+                self._pending_overlap_prep = None
+
+                # Restore the scheduler's sampling_info (the forward batch
+                # holds its own forward-only copy).
+                if sched_sampling_info is not None:
+                    batch.sampling_info = sched_sampling_info
+
+                tp_worker = self.model_worker
+                tracer = get_overlap_tracer()
+                with tracer.stage("main", "resolve_future"):
+                    self.future_map.resolve_future_tensor(forward_batch.input_ids)
+                with tracer.stage("main", "submit_forward"):
+                    pending = tp_worker.model_runner.submit_decode_forward(
+                        forward_batch
+                    )
+                batch_result = GenerationBatchResult(
+                    logits_output=None,
+                    can_run_cuda_graph=False,
+                    expert_distribution_metrics=None,
+                    routed_experts_output=None,
+                )
+                # Keep the forward batch's tensors alive (async inputs) via
+                # the record ring, mirroring extra_keep_alive_refs handling.
+                batch_result.extra_keep_alive_refs = [forward_batch]
+                if batch_result.extra_keep_alive_refs:
+                    self.batch_record_buf[self.batch_record_ct].extend(
+                        batch_result.extra_keep_alive_refs
+                    )
+
+                is_idle = forward_batch.forward_mode.is_idle()
+
+                def sample_batch_func():
+                    mr = tp_worker.model_runner
+                    _tracer = get_overlap_tracer()
+                    with _tracer.stage("main", "wait_forward"):
+                        fwd_output = (
+                            pending.wait() if hasattr(pending, "wait") else pending
+                        )
+                    if is_idle:
+                        # Idle batches produce no logits to sample; just
+                        # drain the pending forward to satisfy the
+                        # single-in-flight guard before the next submit.
+                        batch_result.logits_output = fwd_output.logits_output
+                        batch_result.next_token_ids = torch.empty(
+                            0, dtype=torch.long
+                        )
+                        return batch_result
+                    with _tracer.stage("main", "sample"):
+                        next_token_ids = mr.sample(
+                            fwd_output.logits_output, forward_batch
+                        )
+                    batch_result.next_token_ids = next_token_ids
+                    batch_result.logits_output = fwd_output.logits_output
+                    return batch_result
+
+                batch_result.future_indices = future_indices
+                batch_result.copy_done = self.device_module.Event()
+                batch_result.delay_sample_func = sample_batch_func
+
+            elif self.enable_overlap:
                 with self._overlap_forward_isolation(batch):
                     bs = len(batch.seq_lens)
                     future_indices = self.future_map.alloc_future_indices(bs)
@@ -4230,6 +4354,8 @@ def dispatch_event_loop(scheduler: Scheduler):
             scheduler.event_loop_pp()
         elif scheduler.enable_overlap_mlx:
             scheduler.event_loop_overlap_mlx()
+        elif scheduler.enable_overlap_kunpeng:
+            scheduler.event_loop_overlap_kunpeng()
         elif scheduler.enable_overlap:
             scheduler.event_loop_overlap()
         else:

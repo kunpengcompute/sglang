@@ -84,6 +84,124 @@ _graph_profile_records: list = []
 _graph_profile_runners = weakref.WeakSet()
 
 
+class _PendingGraphForward:
+    """Pending handle for an async graph run (``graph.submit`` -> ``graph.wait``).
+
+    Returned by :meth:`KunpengGraphRunner._graph_forward` when
+    ``async_submit=True`` (Kunpeng overlap scheduling). The run is submitted
+    to a kupl worker via ``Graph::submit``; the scheduler calls :meth:`wait`
+    (before sample) to get the normalized output — same shape as the sync
+    return: ``PPProxyTensors`` or ``(logits, hidden_states)`` /
+    ``(logits, None)``.
+    """
+
+    def __init__(
+        self,
+        runner: "KunpengGraphRunner",
+        graph,
+        is_pp_output: bool,
+        has_pp_topk: bool,
+        has_mtp_topk: bool,
+        spec_info,
+        forward_mode: str,
+        total_tokens: int,
+        batch_size: int,
+        t0: float,
+        skip_idle_log: bool,
+    ):
+        self._runner = runner
+        self._graph = graph
+        self._is_pp_output = is_pp_output
+        self._has_pp_topk = has_pp_topk
+        self._has_mtp_topk = has_mtp_topk
+        self._spec_info = spec_info
+        self._forward_mode = forward_mode
+        self._total_tokens = total_tokens
+        self._batch_size = batch_size
+        self._t0 = t0
+        self._skip_idle_log = skip_idle_log
+        self._waited = False
+
+    def wait(self):
+        if self._waited:
+            raise RuntimeError("_PendingGraphForward.wait() called twice")
+        self._waited = True
+        outputs = self._graph.wait()  # blocks until the C++ run finishes
+
+        # Record worker-thread timeline for the overlap tracer.
+        # get_worker_timestamps uses steady_clock and the tracer uses
+        # perf_counter — both CLOCK_MONOTONIC on Linux, so comparable.
+        from sglang.srt.hardware_backend.cpu_kunpeng.overlap_tracer import (
+            get_overlap_tracer,
+        )
+
+        tracer = get_overlap_tracer()
+        ws, we = self._graph.get_worker_timestamps()
+        if tracer.enabled and we > ws:
+            tracer.record("worker", "forward_decode", ws, we)
+
+        if (
+            not self._skip_idle_log
+            and os.environ.get("SGLANG_KUNPENG_GRAPH_LOG_REPLAY", "1") != "0"
+            and os.environ.get("SGLANG_KUNPENG_PP_PROFILE", "0") == "0"
+        ):
+            run_ms = 1000.0 * (we - ws) if we > ws else 0.0
+            logger.info(
+                f"[graph] async run {run_ms:.3f} ms, submit_to_wait "
+                f"{1000 * (time.time() - self._t0):.3f} ms."
+            )
+
+        # Profile recording (mirrors the sync path in _graph_forward).
+        if _graph_profile_active and not self._skip_idle_log:
+            row = self._graph.get_profile_row()
+            op_names = self._graph.profile_op_names()
+            record = (
+                self._runner._graph_profile_path(),
+                row,
+                op_names,
+                {
+                    "forward_mode": self._forward_mode,
+                    "count": len(op_names),
+                    "total_tokens": self._total_tokens,
+                    "batch_size": self._batch_size,
+                },
+            )
+            with _graph_profile_lock:
+                # Re-check: the session may have been stopped meanwhile.
+                if _graph_profile_active:
+                    _graph_profile_records.append(record)
+
+        # Output normalization (mirrors the sync tail of _graph_forward).
+        if self._is_pp_output:
+            if self._has_pp_topk:
+                hidden_states, residual, topk_indices = outputs
+                return PPProxyTensors(
+                    {
+                        "hidden_states": hidden_states,
+                        "residual": residual,
+                        "topk_indices": topk_indices,
+                    }
+                )
+            hidden_states, residual = outputs
+            return PPProxyTensors(
+                {"hidden_states": hidden_states, "residual": residual}
+            )
+        if self._has_mtp_topk:
+            if self._graph.has_hidden_states:
+                logits, hidden_states, mtp_topk = outputs
+            else:
+                logits, mtp_topk = outputs
+                hidden_states = None
+            if self._spec_info is not None:
+                self._spec_info.dsa_topk_indices = mtp_topk.clone()
+            return logits, hidden_states
+        if self._graph.has_hidden_states:
+            logits, hidden_states = outputs
+            return logits, hidden_states
+        (logits,) = outputs
+        return logits, None
+
+
 class KunpengGraphRunner:
     """Manages Kunpeng CPU 920F specific functionality:
 
@@ -617,11 +735,15 @@ class KunpengGraphRunner:
         forward_batch: ForwardBatch,
         skip_attn_backend_init: bool = False,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
-    ) -> Union[LogitsProcessorOutput, PPProxyTensors]:
+        async_submit: bool = False,
+    ) -> Union[LogitsProcessorOutput, PPProxyTensors, "_PendingGraphForward"]:
         """Unified graph replay entry point (called from _forward_raw).
 
         Handles attn backend init and kwargs construction internally,
-        then dispatches to the correct mode-specific forward.
+        then dispatches to the correct mode-specific forward. With
+        ``async_submit`` (decode/idle only, Kunpeng overlap scheduling) the
+        run is submitted to the kupl queue, returning a
+        ``_PendingGraphForward``; the caller must wait() before sample.
         """
 
         self.swap_mgr.set_idle_forward(forward_batch.forward_mode.is_idle())
@@ -715,7 +837,7 @@ class KunpengGraphRunner:
                         1, dtype=residual.dtype
                     )[:0].view(residual.shape)
 
-                output = self._forward_idle(forward_batch, **kwargs)
+                output = self._forward_idle(forward_batch, async_submit=async_submit, **kwargs)
             else:
                 # ── Decode ──
                 if not skip_attn_backend_init:
@@ -738,8 +860,13 @@ class KunpengGraphRunner:
                                 self.model_runner, forward_batch
                             ).init_forward_metadata(forward_batch)
 
-                output = self._forward_decode(forward_batch, **kwargs)
+                output = self._forward_decode(
+                    forward_batch, async_submit=async_submit, **kwargs
+                )
 
+            if isinstance(output, _PendingGraphForward):
+                # Async submit: normalization happens in wait(); do not wrap.
+                return output
             return self._wrap_output(output, forward_batch)
 
         # Unsupported mode – should not reach here
@@ -1259,8 +1386,9 @@ class KunpengGraphRunner:
     def _forward_decode(
         self,
         forward_batch: ForwardBatch,
+        async_submit: bool = False,
         **kwargs,
-    ) -> Union[PPProxyTensors, tuple]:
+    ) -> Union[PPProxyTensors, tuple, "_PendingGraphForward"]:
         supported = self._graph_supports_forward(forward_batch, kwargs)
         provider = self._provider_for_forward()
         reason = "supported"
@@ -1289,7 +1417,8 @@ class KunpengGraphRunner:
         with pp_span("build_graph_inputs"):
             inputs = self._build_kunpeng_graph_inputs(forward_batch, kwargs)
         return self._graph_forward(
-            forward_batch, inputs, "decode", use_hbw=True, **kwargs,
+            forward_batch, inputs, "decode", use_hbw=True,
+            async_submit=async_submit, **kwargs,
         )
 
     def _forward_extend(
@@ -1352,8 +1481,9 @@ class KunpengGraphRunner:
     def _forward_idle(
         self,
         forward_batch: ForwardBatch,
+        async_submit: bool = False,
         **kwargs,
-    ) -> Union[PPProxyTensors, tuple]:
+    ) -> Union[PPProxyTensors, tuple, "_PendingGraphForward"]:
         if not self._graph_supports_forward(forward_batch, kwargs):
             with self._forward_hbw_scope():
                 return self.model_runner.model.forward(
@@ -1369,6 +1499,7 @@ class KunpengGraphRunner:
             inputs,
             "idle",
             use_hbw=not self.model_runner.is_draft_worker,
+            async_submit=async_submit,
             **kwargs,
         )
 
@@ -2003,8 +2134,9 @@ class KunpengGraphRunner:
         inputs: list,
         forward_mode: str,
         use_hbw: bool = False,
+        async_submit: bool = False,
         **kwargs,
-    ) -> Union[PPProxyTensors, tuple]:
+    ) -> Union[PPProxyTensors, tuple, "_PendingGraphForward"]:
         from sglang.srt.graph import capture, finalize
 
         assert (
@@ -2326,6 +2458,36 @@ class KunpengGraphRunner:
             ) = self._sglang_graph_cache[graph_cache_key]
 
         t0 = time.time()
+        # With SGLANG_SCHEDULER_SKIP_ALL_GATHER the scheduler issues an idle
+        # forward every iteration even when no requests arrive; skip logging
+        # those replays so an idle server does not flood the log file.
+        skip_idle_log = (
+            _is_scheduler_skip_all_gather and forward_batch.forward_mode.is_idle()
+        )
+        if async_submit:
+            # Submit the run to a kupl worker (no GIL); the caller waits
+            # before sample. Coverage/profile bookkeeping is finished at
+            # submit; result normalization happens in _PendingGraphForward.wait().
+            if self._graph_bindings is not None:
+                self._graph_replay_count += 1
+            if prefill_coverage is not None:
+                prefill_coverage["replays"] += 1
+            if decode_coverage is not None:
+                decode_coverage["replays"] += 1
+            graph.submit(inputs)
+            return _PendingGraphForward(
+                self,
+                graph,
+                is_pp_output,
+                has_pp_topk,
+                has_mtp_topk,
+                getattr(forward_batch, "spec_info", None),
+                forward_mode,
+                total_tokens,
+                forward_batch.batch_size,
+                t0,
+                skip_idle_log,
+            )
         with pp_span("graph_run"), self._forward_hbw_scope():
             outputs = graph.run(inputs)
         if self._graph_bindings is not None:
@@ -2335,12 +2497,6 @@ class KunpengGraphRunner:
         if decode_coverage is not None:
             decode_coverage["replays"] += 1
         t1 = time.time()
-        # With SGLANG_SCHEDULER_SKIP_ALL_GATHER the scheduler issues an idle
-        # forward every iteration even when no requests arrive; skip logging
-        # those replays so an idle server does not flood the log file.
-        skip_idle_log = (
-            _is_scheduler_skip_all_gather and forward_batch.forward_mode.is_idle()
-        )
         global last_call_timestamp
         if (
             not skip_idle_log
