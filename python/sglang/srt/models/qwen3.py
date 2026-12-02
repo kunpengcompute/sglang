@@ -447,13 +447,20 @@ class Qwen3DecoderLayer(nn.Module):
             forward_batch,
             post_residual_addition=post_residual_addition,
         )
-        if hidden_states.shape[0] != 0:
+        # The 920F int8-consumer path makes the norm emit (int8, scale) so the
+        # qkv GEMM can skip its own quant pass; the token count then lives on
+        # the first element of that tuple.
+        hidden_tokens = (
+            hidden_states[0].shape[0]
+            if isinstance(hidden_states, tuple)
+            else hidden_states.shape[0]
+        )
+        if hidden_tokens != 0:
             hidden_states = self.self_attn(
                 positions=positions,
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
             )
-
         # Fully Connected
         hidden_states, residual = self.layer_communicator.prepare_mlp(
             hidden_states,

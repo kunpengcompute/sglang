@@ -14,6 +14,18 @@ from sglang.srt.graph import is_capturing, ops, register_op
 from . import image_prefill_graph_enabled
 from .capabilities import get_capabilities
 
+# The live KV metadata is identical for every layer of one forward, so the
+# captured graph only has to validate it once instead of once per layer.
+# ``begin_forward`` bumps the epoch from the attention backend's
+# ``init_forward_metadata``, which runs before every forward, each capture
+# included, so a re-captured graph still records its own validation op.
+_prefill_epoch = 0
+
+
+def begin_forward():
+    global _prefill_epoch
+    _prefill_epoch += 1
+
 
 def tokens_supported(tokens):
     return 1 <= tokens <= get_capabilities().prefill_max_tokens
@@ -527,23 +539,27 @@ def forward_attention(q, k, v, layer, fb, save_kv_cache):
     keys = fb.token_to_kv_pool.get_key_buffer(layer.layer_id)
     values = fb.token_to_kv_pool.get_value_buffer(layer.layer_id)
     qbuf, packed_k, packed_v, outbuf, scratch = resources(heads, dim)
-    # Validate the entire batch before either KV store. The shared node below
-    # only reads KV and serially reuses the existing packed workspace.
-    ops.qwen_validate_prefill_kv(
-        fb.req_to_token_pool.req_to_token, fb.req_pool_indices, fb.seq_lens,
-        fb.extend_prefix_lens, fb.extend_seq_lens, fb.extend_start_loc,
-        fb.out_cache_loc, q.shape[0], keys.shape[0], packed_k.shape[0],
-        bool(save_kv_cache),
-    )
+    # Validate the entire batch before either KV store. The metadata is shared
+    # by every layer of this forward, so the first attention layer validates it
+    # and the rest reuse the result (a captured graph records it once).
+    global _prefill_epoch
+    if getattr(fb, "_kunpeng_prefill_kv_epoch", None) != _prefill_epoch:
+        ops.qwen_validate_prefill_kv(
+            fb.req_to_token_pool.req_to_token, fb.req_pool_indices, fb.seq_lens,
+            fb.extend_prefix_lens, fb.extend_seq_lens, fb.extend_start_loc,
+            fb.out_cache_loc, q.shape[0], keys.shape[0], packed_k.shape[0],
+            bool(save_kv_cache),
+        )
+        fb._kunpeng_prefill_kv_epoch = _prefill_epoch
     if save_kv_cache:
         kv_width = kv_heads * dim
         ops.set_kv_buffer_kunpeng(
-            keys.view(-1, kv_width), fb.out_cache_loc, contiguous(k.reshape(-1, kv_width)),
-            profile_name="set_kv_buffer_kunpeng@main_kv_ddr_k",
+            keys.view(-1, kv_width), fb.out_cache_loc, k.reshape(-1, kv_width),
+            profile_name=f"set_kv_buffer_kunpeng{k.reshape(-1, kv_width).shape[0]}xW{kv_width}",
         )
         ops.set_kv_buffer_kunpeng(
-            values.view(-1, kv_width), fb.out_cache_loc, contiguous(v.reshape(-1, kv_width)),
-            profile_name="set_kv_buffer_kunpeng@main_kv_ddr_v",
+            values.view(-1, kv_width), fb.out_cache_loc, v.reshape(-1, kv_width),
+            profile_name=f"set_kv_buffer_kunpeng{v.reshape(-1, kv_width).shape[0]}xW{kv_width}",
         )
     query = contiguous(q.reshape(-1, heads, dim))
     output = ops.alloc_buffer(query.numel(), dtype=query.dtype).view(query.shape)

@@ -16,6 +16,7 @@
 
 #include <ATen/Tensor.h>
 #include <cstring>
+#include <kutacc.h>
 
 #include "register_graph_kernels.h"
 
@@ -43,24 +44,30 @@ void set_kv_buffer_kunpeng(at::Tensor kv_buffer, at::Tensor loc,
     uint8_t* buf = static_cast<uint8_t*>(kv_buffer.data_ptr());
     uint8_t* src = static_cast<uint8_t*>(cache_k.data_ptr());
 
-    if (loc.scalar_type() == at::kInt) {
-        int32_t* idx = loc.data_ptr<int32_t>();
-        for (int64_t i = 0; i < tokens; i++) {
+    // The rows are independent (the caller's slot list has no duplicates), and
+    // a serial copy only reaches ~1/4 of the DDR bandwidth, so spread the 2 KB
+    // rows over the KuTACC pool; small writes stay serial to avoid the launch
+    // handshake.
+    const void* indices = loc.data_ptr();
+    const bool index_i32 = loc.scalar_type() == at::kInt;
+    auto copy_rows = [&](int64_t first, int64_t last) {
+        for (int64_t i = first; i < last; i++) {
+            const int64_t slot = index_i32 ? static_cast<const int32_t*>(indices)[i]
+                                           : static_cast<const int64_t*>(indices)[i];
             // Padding / foreign rows carry slot -1 and must be skipped
             // (same rule as set_kv_buffer_2_kunpeng; the DSA indexer
             // index-K writes rely on it -- an eager boolean-mask filter is
             // not graph-capture safe).
-            if (idx[i] < 0) continue;
-            std::memcpy(buf + idx[i] * buf_stride_bytes,
-                        src + i * src_stride_bytes, row_bytes);
+            if (slot < 0) continue;
+            std::memcpy(buf + slot * buf_stride_bytes, src + i * src_stride_bytes, row_bytes);
         }
+    };
+    const int64_t workers = static_cast<int64_t>(kutacc::get_thread_num());
+    if (workers > 1 && tokens >= 64) {
+        const int64_t grain = (tokens + workers - 1) / workers;
+        kutacc::parallel_for(0, tokens, grain, copy_rows);
     } else {
-        int64_t* idx = loc.data_ptr<int64_t>();
-        for (int64_t i = 0; i < tokens; i++) {
-            if (idx[i] < 0) continue;
-            std::memcpy(buf + idx[i] * buf_stride_bytes,
-                        src + i * src_stride_bytes, row_bytes);
-        }
+        copy_rows(0, tokens);
     }
 }
 

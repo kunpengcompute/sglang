@@ -30,9 +30,49 @@ class KunpengDenseGQABackend(KunpengGQABackend, AttentionBackend):
         self.device = model_runner.device
         self.forward_metadata = None
         self._prepare_lm_head(model_runner)
+        self._wire_int8_norm_consumers(model_runner)
         logger.info(
             "Using Kunpeng dense GQA attention backend (decode + prefill kernels)."
         )
+
+    def _wire_int8_norm_consumers(self, runner):
+        """Let the layer norms emit int8 directly for int8-only consumers.
+
+        The 920F communicator fuses residual-add + RMSNorm + per-token int8
+        quant when the norm carries ``_kunpeng_int8_consumer``; the following
+        GEMM then skips its own ``quant_kunpeng`` pass. The flag is wired here
+        (after weights load, before the first forward) because the dense Qwen3
+        path does not go through the Qwen3.5 ``configure_modules`` hook.
+        """
+        model = getattr(runner, "model", None)
+        if model is None:
+            return
+        from sglang.srt.layers.quantization.modelslim.schemes.cpu920f_w8a8_dynamic import (
+            CPU920FModelSlimW8A8Dynamic,
+        )
+
+        def is_int8_consumer(linear):
+            if linear is None:
+                return False
+            if isinstance(getattr(linear, "scheme", None), CPU920FModelSlimW8A8Dynamic):
+                return True
+            # GPTQ-CPU keeps its prepared int8 tiling on the quant method.
+            return (
+                getattr(getattr(linear, "quant_method", None), "gptq_int8_tile", None)
+                is not None
+            )
+
+        for module in model.modules():
+            norm = getattr(module, "input_layernorm", None)
+            if norm is not None and is_int8_consumer(
+                getattr(module, "qkv_proj", None)
+            ):
+                norm._kunpeng_int8_consumer = True
+            post = getattr(module, "post_attention_layernorm", None)
+            if post is not None and is_int8_consumer(
+                getattr(getattr(module, "mlp", None), "gate_up_proj", None)
+            ):
+                post._kunpeng_int8_consumer = True
 
     def _prepare_lm_head(self, runner):
         """Give the dense LM head a packed-B copy, once, after weights load.

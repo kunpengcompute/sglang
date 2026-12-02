@@ -1040,7 +1040,22 @@ class CommunicateWithAllReduceAndLayerNormFn:
     ):
         # TODO move these `if shape != 0` into LayerNorm itself
         if hidden_states.shape[0] != 0:
-            hidden_states, residual = layernorm(hidden_states, residual)
+            # The single-group (TP1) MLP-side norm takes the same fused
+            # add + rmsnorm + int8-quant path as the attention side when the
+            # consumer GEMM reads int8 activations directly. Without it the
+            # norm writes BF16 and the next linear re-quantizes it.
+            if (
+                _is_cpu_920f
+                and residual is not None
+                and not get_attn_tp_context().is_nsa
+                and getattr(layernorm, "_kunpeng_int8_consumer", False)
+            ):
+                outs, scales, residual = layernorm(
+                    hidden_states, residual, quantize=True
+                )
+                hidden_states = (outs, scales)
+            else:
+                hidden_states, residual = layernorm(hidden_states, residual)
         return hidden_states, residual
 
     @staticmethod

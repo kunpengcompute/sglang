@@ -149,6 +149,9 @@ def _logical_lm_head_mm(x, head, bias=None):
 class KunpengGQABackend(QwenAttention):
     def init_forward_metadata(self, fb):
         self.forward_metadata = None
+        # One KV-metadata validation per forward: the prefill layers share it,
+        # and a captured graph records exactly one validation node.
+        prefill_graph.begin_forward()
         # Runs before the GDN half builds its metadata (HybridLinearAttnBackend
         # inits full then linear) and is also the whole backend for Qwen models
         # without linear layers. The attached MTP draft's EXTEND batch runs on
