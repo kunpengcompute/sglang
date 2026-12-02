@@ -14,8 +14,10 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import math
+import os
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, Tuple
@@ -220,11 +222,70 @@ def kutacc_mha(
 # the graph capture can register it as a fixed input.
 _INDEXER_WORKSPACE: Optional[torch.Tensor] = None
 
+_PAGE_MASK = ~0xFFF
+# mbind(2) flags: MPOL_BIND + MPOL_MF_MOVE + MPOL_MF_STRICT
+_MPOL_BIND = 2
+_MPOL_MF_STRICT = 1
+_MPOL_MF_MOVE = 2
+
+
+def _bind_to_local_numa(tensor: torch.Tensor) -> None:
+    """Bind ``tensor`` to this rank's local DDR node and fault it there.
+
+    The indexer workspace is a plain ``torch.empty`` allocation whose pages are
+    first-touched by whichever thread runs the first paged scoring.  If that
+    happens on a remote node (e.g. a helper thread created before the rank
+    affinity was applied), every later paged call pays remote-DDR latency for
+    the whole workspace.  ``mbind`` the VMA and pre-fault it from the (pinned)
+    caller so placement is deterministic.
+    """
+    try:
+        from sglang.srt.utils.numa_utils import get_current_numa_node
+    except Exception:
+        return
+    node = get_current_numa_node()
+    if node is None or node < 0:
+        return
+    addr = tensor.data_ptr()
+    nbytes = tensor.numel() * tensor.element_size()
+    start = addr & _PAGE_MASK
+    end = (addr + nbytes + 0xFFF) & _PAGE_MASK
+    try:
+        mask = ctypes.c_ulong(1 << node)
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        rc = libc.mbind(
+            ctypes.c_void_p(start),
+            ctypes.c_size_t(end - start),
+            _MPOL_BIND,
+            ctypes.byref(mask),
+            64,
+            _MPOL_MF_MOVE | _MPOL_MF_STRICT,
+        )
+        err = ctypes.get_errno() if rc != 0 else 0
+    except Exception:
+        logger.debug("indexer workspace mbind failed", exc_info=True)
+        return
+    if rc != 0:
+        logger.warning(
+            "indexer workspace mbind to node %d failed: %s",
+            node,
+            os.strerror(err),
+        )
+
 
 def _get_shared_indexer_workspace(num_bytes: int) -> torch.Tensor:
     global _INDEXER_WORKSPACE
     if _INDEXER_WORKSPACE is None or _INDEXER_WORKSPACE.numel() < num_bytes:
-        _INDEXER_WORKSPACE = torch.empty(num_bytes, dtype=torch.uint8)
+        workspace = torch.empty(num_bytes, dtype=torch.uint8)
+        _bind_to_local_numa(workspace)
+        # First-touch every page from this (rank-pinned) thread so a later
+        # scoring thread cannot place the workspace on a remote node.
+        workspace.zero_()
+        _INDEXER_WORKSPACE = workspace
+        logger.info(
+            "indexer workspace: %.0f MB, NUMA-bound to the local DDR node",
+            num_bytes / (1 << 20),
+        )
     return _INDEXER_WORKSPACE
 
 
