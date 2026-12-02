@@ -911,6 +911,9 @@ class HiCacheController:
         indexer_layers, indexer_elems_per_token, indexer_dtype, self.indexer_key_suffix = (
             self._indexer_layout()
         )
+        self.indexer_scale_key_suffix = "@idks"
+        self.indexer_scale_layers = []
+        self.indexer_scale_page_elems = 0
         if indexer_layers:
             self.indexer_page_elems = (
                 len(indexer_layers) * self.page_size * indexer_elems_per_token
@@ -922,6 +925,22 @@ class HiCacheController:
             self.flat_read_idx = torch.empty_like(self.flat_write_idx)
             for buffer in (self.flat_write_idx, self.flat_read_idx):
                 self.storage_backend.register_io_buffer(buffer)
+            # fp8 index-K keeps its ue8m0 scale row in a separate tensor, so the
+            # scale bytes are persisted as a sidecar blob (one byte per token
+            # per layer). Written before the KV page's ``.done`` marker, hence
+            # guaranteed to exist whenever the page is a hit.
+            self.indexer_scale_layers = self._indexer_scale_layout()
+            if self.indexer_scale_layers:
+                self.indexer_scale_page_elems = (
+                    len(self.indexer_scale_layers) * self.page_size
+                )
+                self.flat_write_idx_scale = torch.empty(
+                    (self.flat_io_batch_pages, self.indexer_scale_page_elems),
+                    dtype=torch.uint8,
+                )
+                self.flat_read_idx_scale = torch.empty_like(self.flat_write_idx_scale)
+                for buffer in (self.flat_write_idx_scale, self.flat_read_idx_scale):
+                    self.storage_backend.register_io_buffer(buffer)
 
         for buffer in (self.flat_write, self.flat_read):
             self.storage_backend.register_io_buffer(buffer)
@@ -1107,13 +1126,65 @@ class HiCacheController:
                 idx_writers,
             )
 
+        scale_layout = None
+        if idx_layout is not None and self.indexer_scale_page_elems:
+            # One ue8m0 byte per token per full layer; same PP-shared offsets as
+            # the code blob so every stage writes its own segment.
+            scale_bytes = self.page_size
+            expected = len(self.indexer_scale_layers)
+            got = idx_local + (idx_draft if owns_draft else 0)
+            if expected != got:
+                logger.error(
+                    "[hicache] index-K scale layers %d != layout layers %d at "
+                    "pp=%d/%d; L3 index-K scales will not be persisted",
+                    expected,
+                    got,
+                    pp_rank,
+                    pp_size,
+                )
+            else:
+                scale_segments = []
+                if idx_local:
+                    scale_segments.append(
+                        (0, idx_before * scale_bytes, idx_local * scale_bytes)
+                    )
+                if idx_draft and owns_draft:
+                    scale_segments.append(
+                        (
+                            idx_local * scale_bytes,
+                            idx_total * scale_bytes,
+                            idx_draft * scale_bytes,
+                        )
+                    )
+                scale_layout = FlatPageLayout(
+                    tuple(scale_segments),
+                    (idx_total + idx_draft_total) * scale_bytes,
+                    idx_writer,
+                    idx_writers,
+                )
+        if (
+            scale_layout is None
+            and self.indexer_scale_page_elems
+            and idx_layout is not None
+        ):
+            # The per-stage offsets could not be derived consistently, so the
+            # sidecar cannot share the PP page geometry: drop it entirely
+            # rather than write scales at KV-layout offsets.
+            self.indexer_scale_page_elems = 0
+            self.flat_write_idx_scale = None
+            self.flat_read_idx_scale = None
+
         self.storage_backend.set_flat_layout(
-            kv_layout, idx_layout, self.indexer_key_suffix
+            kv_layout,
+            idx_layout,
+            self.indexer_key_suffix,
+            scale_layout,
+            self.indexer_scale_key_suffix,
         )
         logger.info(
             "[hicache] L3 page layout: pp=%d/%d start=%d target=%d draft=%d "
             "draft_owner=%s kv_total=%d kv_seg=%s writer=%d/%d "
-            "idx_total=%s idx_seg=%s",
+            "idx_total=%s idx_seg=%s scale_total=%s",
             pp_rank,
             pp_size,
             start_layer,
@@ -1126,6 +1197,7 @@ class HiCacheController:
             kv_layout.writers,
             None if idx_layout is None else idx_layout.total_bytes,
             None if idx_layout is None else idx_layout.segments,
+            None if scale_layout is None else scale_layout.total_bytes,
         )
 
     def finalize_l1l3_io(self) -> None:
@@ -1217,7 +1289,10 @@ class HiCacheController:
                 layers,
                 pool.index_head_dim,
                 pool.index_k_dtype,
-                "@idxk",
+                # fp8 v2: the ue8m0 scales ride in a @idks sidecar, so the code
+                # namespace is bumped to keep scale-less v1 blobs misses (bf16
+                # blobs keep their v1 namespace and stay readable).
+                "@idxk2" if pool.index_k_is_fp8 else "@idxk",
             )
         if isinstance(pool, NSATokenToKVPool):
             return (
@@ -1246,6 +1321,115 @@ class HiCacheController:
         layers = self._indexer_layout()[0]
         stride = self.indexer_page_elems // len(layers)
         return [t.view(-1, 1, stride) for t in layers]
+
+    def _indexer_scale_layout(self) -> list:
+        """Per-layer ue8m0 scale tensors, in :meth:`_indexer_layout` order.
+
+        fp8 index-K keeps one scale byte per token per layer in a separate
+        tensor, so it is persisted as its own page object. Only fp8 has scales;
+        a plain (bf16) index-K pool and every non-Kunpeng pool return an empty
+        list and keep the legacy single-blob path.
+        """
+        from sglang.srt.hardware_backend.cpu_kunpeng.memory_pool_kunpeng import (
+            KunpengNSATokenToKVPool,
+        )
+
+        pool = self.mem_pool_device
+        if not isinstance(pool, KunpengNSATokenToKVPool) or not getattr(
+            pool, "index_k_is_fp8", False
+        ):
+            return []
+        codes = getattr(pool, "index_k_buffer", None) or []
+        scales = getattr(pool, "index_k_scale_buffer", None) or []
+        layers = [s for c, s in zip(codes, scales) if c is not None]
+        if len(layers) != sum(1 for c in codes if c is not None):
+            return []
+        if self.has_l1l3_draft:
+            draft_pool = getattr(self, "mem_pool_device_draft", None)
+            d_codes = getattr(draft_pool, "index_k_buffer", None) or []
+            d_scales = getattr(draft_pool, "index_k_scale_buffer", None) or []
+            d_layers = [s for c, s in zip(d_codes, d_scales) if c is not None]
+            if len(d_layers) != sum(1 for c in d_codes if c is not None):
+                return []
+            layers += d_layers
+        return layers
+
+    def _indexer_scale_page_layers(self) -> list:
+        """Per-layer ``(slots, 1, 1)`` views of the ue8m0 scale tensors.
+
+        One byte per token, so the flatten/unflatten kernels walk the buffer
+        with the pool's real ``page_size`` (unlike the code views, which fold a
+        page into one row).
+        """
+        return [t.view(-1, 1, 1) for t in self.indexer_scale_layers]
+
+    def _indexer_scale_keys(self, hashes) -> list:
+        """Flat-interface keys of the fp8 index-K scale sidecars."""
+        return [f"{h}{self.indexer_scale_key_suffix}" for h in hashes]
+
+    def _restore_index_k_scales(
+        self,
+        batch_hashes,
+        hit_pages: int,
+        page_starts,
+        prefix_keys,
+        all_pages: bool = True,
+    ) -> int:
+        """Fetch the ue8m0 scale sidecars of a hit prefix and scatter them.
+
+        The scale bytes are a separate L3 object; only the KV object carries
+        completion markers, and the backup writes scales first, so a present KV
+        page always has them. A miss still truncates the hit prefix instead of
+        restoring codes with a zero/stale scale (which would silently score
+        every restored token as 0).
+
+        ``all_pages`` reads every page on this rank (private L1, and the
+        single-rank path). Otherwise the read is split across the index-K share
+        group, whose ranks scatter into the one shared scale buffer.
+        """
+        flat = getattr(self, "flat_read_idx_scale", None)
+        if not self.indexer_scale_page_elems or flat is None or hit_pages <= 0:
+            return hit_pages
+        if all_pages:
+            pages = list(range(hit_pages))
+        else:
+            group = max(
+                1, int(getattr(self, "tp_shard_share_g", [0, 0])[1])
+            )
+            my = int(getattr(self, "tp_rank", 0)) % max(
+                1, int(getattr(self, "tp_shard_nranks", 1))
+            )
+            pages = [i for i in range(hit_pages) if i % group == my % group]
+        if not pages:
+            return hit_pages
+        hits = self.storage_backend.batch_get_flat(
+            self._indexer_scale_keys([batch_hashes[i] for i in pages]),
+            [flat[k] for k in range(len(pages))],
+            HiCacheStorageExtraInfo(prefix_keys=prefix_keys),
+            # Already confirmed by the hit query / KV completion marker.
+            verify=False,
+        )
+        n = 0
+        for hit in hits:
+            if not hit:
+                break
+            n += 1
+        if n:
+            hicache_page_unflatten_batch(
+                self._indexer_scale_page_layers(),
+                flat[:n],
+                page_starts[pages[:n]],
+                self.page_size,
+            )
+        if all_pages and n < hit_pages:
+            logger.warning(
+                "[hicache] index-K scale sidecar missing for page %d of %d; "
+                "truncating the restored prefix",
+                n,
+                hit_pages,
+            )
+            return n
+        return hit_pages
 
     def detach_storage_backend(self):
         """Detach (disable) storage backend at runtime.
@@ -1288,6 +1472,8 @@ class HiCacheController:
         self.flat_read = None
         self.flat_write_idx = None
         self.flat_read_idx = None
+        self.flat_write_idx_scale = None
+        self.flat_read_idx_scale = None
         self.has_l1l3_draft = False
         # The segment geometry follows the flat buffers, so drop it on detach;
         # the next attach rebuilds it (the name carries the slot size).
@@ -2503,17 +2689,25 @@ class HiCacheController:
                 hit_pages,
                 "L3->L1",
             )
+            # fp8 index-K restores its ue8m0 scales from the @idks sidecar;
+            # a missing sidecar truncates the prefix (never restore codes with
+            # an unknown scale).
+            if self.indexer_scale_page_elems:
+                hit_pages = self._restore_index_k_scales(
+                    batch_hashes, hit_pages, page_starts, prefix_keys
+                )
+        if hit_pages:
             hicache_page_unflatten_batch(
                 self.l1l3_kv_layers,
                 self.flat_read[:hit_pages],
-                page_starts,
+                page_starts[:hit_pages],
                 self.page_size,
             )
             if self.indexer_page_elems:
                 hicache_page_unflatten_batch(
                     self._indexer_page_layers(),
                     self.flat_read_idx[:hit_pages],
-                    page_starts // self.page_size,
+                    page_starts[:hit_pages] // self.page_size,
                     1,
                 )
         return hit_pages
@@ -2650,6 +2844,17 @@ class HiCacheController:
                             page_starts[:hit_pages] // self.page_size,
                             1,
                         )
+                if hit_pages:
+                    # fp8 index-K scales ride in the @idks sidecar; the read is
+                    # split across the index-K share group, which scatters into
+                    # the one buffer its ranks share.
+                    self._restore_index_k_scales(
+                        batch_hashes,
+                        hit_pages,
+                        page_starts,
+                        prefix_keys,
+                        all_pages=False,
+                    )
 
             if hit_pages == 0:
                 operation.mark_terminate()
@@ -3117,9 +3322,26 @@ class HiCacheController:
             page_starts = None
             if mine:
                 page_starts = self._device_page_starts(batch_indices, pages, "L1->L3")
-                # Index-K first: the KV completion marker is what a reader
+                # fp8 index-K: the ue8m0 scale bytes live in their own object.
+                # Written before the code blob, and the KV completion marker is
+                # last, so a page hit implies both index-K objects exist.
+                if self.indexer_scale_page_elems:
+                    hicache_page_flatten_batch(
+                        self._indexer_scale_page_layers(),
+                        self.flat_write_idx_scale[: len(mine)],
+                        page_starts[mine],
+                        self.page_size,
+                    )
+                    scale_res = self.storage_backend.batch_set_flat(
+                        self._indexer_scale_keys([batch_hashes[j] for j in mine]),
+                        [self.flat_write_idx_scale[k] for k in range(len(mine))],
+                        extra_info,
+                    )
+                    failed += sum(1 for ok in scale_res if not ok)
+                    success = failed == 0
+                # Index-K next: the KV completion marker is what a reader
                 # trusts for the whole page, so it must appear last.
-                if self.indexer_page_elems:
+                if success and self.indexer_page_elems:
                     page_ids = page_starts // self.page_size
                     hicache_page_flatten_batch(
                         self._indexer_page_layers(),
