@@ -105,6 +105,7 @@ BASE_ARGS=(
     ${TOOL_CALL_PARSER:+--tool-call-parser "$TOOL_CALL_PARSER"}
     ${REASONING_PARSER:+--reasoning-parser "$REASONING_PARSER"}
     --stream-interval "$STREAM_INTERVAL"
+    --log-level "${LOG_LEVEL:-info}"
 )
 
 # Request logging (inputs/outputs of all requests), gated by LOG_REQUESTS
