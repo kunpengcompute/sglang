@@ -801,6 +801,22 @@ def get_available_gpu_memory(
     return free_gpu_memory / (1 << 30)
 
 
+def trim_cpu_heap() -> None:
+    """Return free glibc arena pages to the OS (best effort, CPU only).
+
+    Dropping the last reference of a multi-GB weight tensor does not always
+    give its pages back: glibc may keep them in the arena. Trimming makes the
+    DDR footprint reflect what the process actually still holds instead of
+    "freed but resident".
+    """
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 def is_pin_memory_available(device=None) -> bool:
     if not torch.cuda.is_available():
         return False

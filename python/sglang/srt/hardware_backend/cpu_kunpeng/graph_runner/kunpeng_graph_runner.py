@@ -49,6 +49,7 @@ from sglang.srt.utils import (
     is_kunpeng_hbw_resident_graph,
     is_kunpeng_hbw_resident_non_expert_weights,
     is_kunpeng_swap_expert,
+    trim_cpu_heap,
     validate_kunpeng_hbw_residency,
 )
 
@@ -413,6 +414,12 @@ class KunpengGraphRunner:
                 self._int8_scale_backing_hbw_count,
                 self._int8_scale_backing_hbw_bytes,
             )
+
+        # Dropping the DDR copies of the weights above leaves freed-but-resident
+        # pages in the glibc arenas. They are invisible to MemFree/MemAvailable,
+        # yet they cannot be reused by the shared KV segments created later, so
+        # return them to the OS here.
+        trim_cpu_heap()
 
         mb = 1024 * 1024
         logger.info(

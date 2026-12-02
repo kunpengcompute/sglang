@@ -867,6 +867,14 @@ def open_shared_kv_storage(
 
     if is_leader:
         nodes = resolve_group_nodes(request.numa_node, request.group_size)
+        # Return freed-but-resident glibc arena pages before the capacity check
+        # and the placement below: a rank that just loaded weights still holds
+        # GBs that neither MemFree nor MemAvailable account for, and the
+        # trailing small segments (draft) otherwise spill onto the neighbouring
+        # group's nodes and fail the placement verification.
+        from sglang.srt.utils import trim_cpu_heap
+
+        trim_cpu_heap()
         _check_capacity(layout, nodes)
         created = True
         shm = _create_segment(layout)
