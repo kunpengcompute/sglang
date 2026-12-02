@@ -49,6 +49,73 @@ def dtype_str(dtype: torch.dtype) -> str:
     }.get(dtype, str(dtype).split(".")[-1])
 
 
+def _mapping_residency(base: int, size: int) -> Tuple[int, int]:
+    """(covered_bytes, resident_bytes) of the VMAs intersecting [base, base+size).
+
+    ``MAP_HUGETLB | MAP_POPULATE`` is best-effort: when the node's hugepage pool
+    runs short, mmap still succeeds with some pages unpopulated, and the first
+    touch later raises SIGBUS (BUS_ADRERR) instead of a Python traceback. Parse
+    ``/proc/self/smaps`` so the pool can refuse to start instead of dying
+    mid-serving.
+
+    HugeTLB pages are NOT counted in ``Rss``; they are reported separately as
+    ``Private_Hugetlb`` / ``Shared_Hugetlb``. Summing only ``Rss`` would always
+    read 0 for a hugetlb mapping, so include both hugetlb fields.
+    """
+    end = base + size
+    covered = 0
+    resident = 0
+    cur_start = cur_end = None
+    cur_rss_kb = None
+    cur_hugetlb_kb = None
+
+    def _account():
+        nonlocal covered, resident
+        if cur_start is None:
+            return
+        lo, hi = max(base, cur_start), min(end, cur_end)
+        if lo >= hi:
+            return
+        covered += hi - lo
+        if cur_rss_kb is not None or cur_hugetlb_kb is not None:
+            resident_kb = (cur_rss_kb or 0) + (cur_hugetlb_kb or 0)
+            resident += min(hi - lo, resident_kb * 1024)
+
+    try:
+        with open("/proc/self/smaps", "r", encoding="ascii") as fh:
+            for line in fh:
+                head = line.split(None, 1)[0] if line.strip() else ""
+                if head and "-" in head:
+                    _account()
+                    try:
+                        lo_hex, hi_hex = head.split("-")
+                        cur_start, cur_end = int(lo_hex, 16), int(hi_hex, 16)
+                    except ValueError:
+                        cur_start = cur_end = None
+                    cur_rss_kb = None
+                    cur_hugetlb_kb = None
+                elif cur_start is None:
+                    continue
+                elif line.startswith("Rss:"):
+                    try:
+                        cur_rss_kb = int(line.split()[1])
+                    except (IndexError, ValueError):
+                        cur_rss_kb = None
+                elif line.startswith("Private_Hugetlb:") or line.startswith(
+                    "Shared_Hugetlb:"
+                ):
+                    try:
+                        cur_hugetlb_kb = (cur_hugetlb_kb or 0) + int(
+                            line.split()[1]
+                        )
+                    except (IndexError, ValueError):
+                        pass
+            _account()
+    except OSError:
+        return 0, 0
+    return covered, resident
+
+
 class KunpengHBWPool:
     """Free-list based HBW memory allocator.
 
@@ -73,6 +140,13 @@ class KunpengHBWPool:
         self.name = name
         self.pool_size = pool_size_bytes
         self.alignment = alignment
+
+        # Bind the HBM node before the pool mmap so MAP_POPULATE reserves the
+        # hugepages on the node the pool will actually use. The allocator reads
+        # this env at call time, so defaulting it here takes effect without a
+        # kernel rebuild; export =0 to opt out (pages then fault lazily on the
+        # HBM node after mbind, which is what leaves a late-SIGBUS window).
+        os.environ.setdefault("SGLANG_KUNPENG_HBW_BIND_BEFORE_MMAP", "1")
 
         # Allocate the entire pool (returns a uint8 tensor wrapping the HBM memory)
         self._borrowed_shared = (
@@ -118,6 +192,22 @@ class KunpengHBWPool:
             raise RuntimeError(
                 f"HBW pool allocation failed for {pool_size_bytes} bytes"
             )
+        if not self._borrowed_shared and not self._split_shared:
+            if os.environ.get("SGLANG_KUNPENG_HBW_BIND_BEFORE_MMAP") == "1":
+                # MAP_POPULATE faults under the mempolicy in effect at mmap time.
+                # Only with bind-before-mmap does it target this rank's HBM node;
+                # otherwise it runs on the DDR node (whose hugepage pool the
+                # launcher sets to 0) and populates nothing while the mbind'ed
+                # VMA faults lazily from the HBM node later. Checking residency
+                # in that configuration would be a false positive.
+                self._verify_population(int(self._base_tensor.numel()))
+            else:
+                logger.info(
+                    "[KunpengHBWPool] residency check skipped: "
+                    "MAP_POPULATE runs before the HBM mbind unless "
+                    "SGLANG_KUNPENG_HBW_BIND_BEFORE_MMAP=1, so the pool pages "
+                    "fault lazily on the HBM node instead of at mmap time"
+                )
 
         self._free_blocks: list = [
             (
@@ -142,6 +232,39 @@ class KunpengHBWPool:
             pool_size_bytes,
             pool_size_bytes / 1024 / 1024,
             self._base_addr,
+        )
+
+    def _verify_population(self, mapped_bytes: int) -> None:
+        """Refuse to start if the hugepage backing is only partially populated.
+
+        The pool is mmap'ed with ``MAP_HUGETLB | MAP_POPULATE``; the kernel does
+        not fail the mmap when prefaulting cannot obtain every hugepage, so the
+        missing pages surface later as SIGBUS (BUS_ADRERR, "nonexistent physical
+        address") on first touch -- typically on a graph replay writing into
+        fresh offsets. Check residency up front and abort with the real cause.
+        """
+        covered, resident = _mapping_residency(self._base_addr, mapped_bytes)
+        if covered != mapped_bytes:
+            logger.warning(
+                "[KunpengHBWPool] cannot prove residency of [%#x, %#x+%d): "
+                "covered=%d; skipping the hugepage population check",
+                self._base_addr,
+                self._base_addr,
+                mapped_bytes,
+                covered,
+            )
+            return
+        if resident >= mapped_bytes:
+            return
+        missing_pages = (mapped_bytes - resident) // (2 * 1024 * 1024)
+        raise RuntimeError(
+            f"HBW pool at {self._base_addr:#x} is only {resident / 2**30:.2f} GiB "
+            f"resident of {mapped_bytes / 2**30:.2f} GiB: MAP_HUGETLB|MAP_POPULATE "
+            f"left {missing_pages} 2 MiB hugepage(s) unpopulated. Touching them "
+            f"later would raise SIGBUS (BUS_ADRERR). Enlarge nr_hugepages on the "
+            f"target HBM NUMA node, set SGLANG_KUNPENG_HBW_BIND_BEFORE_MMAP=1 so "
+            f"pages come from that node, or reduce "
+            f"SGLANG_KUNPENG_WEIGHTS_HBW_POOL_SIZE_MB."
         )
 
     _instances: dict = {}
