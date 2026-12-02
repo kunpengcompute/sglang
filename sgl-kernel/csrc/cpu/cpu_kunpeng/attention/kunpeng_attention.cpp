@@ -1280,10 +1280,15 @@ void vision_rope_pad_kunpeng(at::Tensor q, at::Tensor k, at::Tensor v, at::Tenso
     TORCH_CHECK(q.scalar_type() == at::kBFloat16 && k.scalar_type() == at::kBFloat16 &&
                     v.scalar_type() == at::kBFloat16,
                 "q/k/v must be bfloat16");
+    TORCH_CHECK(padded_q.scalar_type() == at::kBFloat16 &&
+                    padded_k.scalar_type() == at::kBFloat16 &&
+                    padded_v.scalar_type() == at::kBFloat16,
+                "padded_q/padded_k/padded_v must be bfloat16");
     TORCH_CHECK(cos.scalar_type() == at::kBFloat16 && sin.scalar_type() == at::kBFloat16,
                 "cos/sin must be bfloat16");
     TORCH_CHECK(q.dim() == 3 && k.dim() == 3 && v.dim() == 3, "q/k/v must be 3D [rows, heads, head_dim]");
     TORCH_CHECK(cos.dim() == 3 && sin.dim() == 3, "cos/sin must be 3D [rows, 1, rot]");
+    TORCH_CHECK(cos.size(1) == 1 && sin.size(1) == 1, "cos/sin head dim must be 1");
 
     const int64_t rows = q.size(0);
     const int64_t heads = q.size(1);

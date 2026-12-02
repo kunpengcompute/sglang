@@ -256,9 +256,12 @@ _VIT_ROPE = {
 # compiled in, the rope call site defers the rotation: it stores the
 # prepared bf16 tables plus the tower's seq-lens source tensor here and
 # leaves q/k unrotated; the flash branch then applies rotation and
-# padding in one kernel while copying into its padded buffers. Any flash
-# fallback re-applies the plain bf16 rope before returning, so the SDPA
-# path always sees rotated q/k. The seq-lens key pairs the pending entry
+# padding in one kernel while copying into its padded buffers. A flash
+# bail-out leaves the entry armed, and VisionSdpaAttention.forward
+# re-applies the plain bf16 rope in its own frame right after the
+# failed flash call, so the SDPA path always sees rotated q/k (a
+# re-bind inside the callee would never reach the caller's frame). The
+# seq-lens key pairs the pending entry
 # with the flash call of the SAME tower pass (identity match, same
 # defense as _VIT_ROPE / _KUNPENG_FLASH_TOWER); the flash side consumes
 # and clears the slot, and every rope call site re-sets or clears it, so
@@ -298,17 +301,20 @@ def _is_graph_capturing() -> bool:
     return is_capturing()
 
 
-def _kunpeng_flash_apply_pending_rope(q, k):
-    """Re-apply the deferred rotation before any SDPA fallback.
+def _kunpeng_flash_apply_pending_rope(q, k, key=None):
+    """Re-apply the deferred rotation before the SDPA fallback.
 
     The rope call site deferred the rotation when the fused kernel path
-    was armed, leaving q/k unrotated in this slot. Every flash bail-out
-    (any return None below) must rotate q/k through the plain bf16 path
-    first, so the SDPA math downstream always sees rotated operands. A
-    no-op when nothing is pending."""
+    was armed, leaving q/k unrotated in this slot. The flash caller
+    applies this right after a bail-out, in its own frame where the
+    re-bound q/k are what the SDPA math downstream consumes. ``key`` is
+    the tower's seq-lens source tensor: a pending entry armed for a
+    different tower pass is left untouched (identity match, same defense
+    as _VIT_ROPE / _KUNPENG_FLASH_TOWER). A no-op when nothing is
+    pending."""
     p = _KUNPENG_PENDING_ROPE
     cc, ss = p.get("cc"), p.get("ss")
-    if cc is not None and ss is not None:
+    if cc is not None and ss is not None and (key is None or p.get("key") is key):
         p.clear()
         return _vit_rope_one(q, cc, ss), _vit_rope_one(k, cc, ss)
     return q, k
@@ -555,6 +561,16 @@ class VisionSdpaAttention(nn.Module):
             out = self._forward_kunpeng_flash(q, k, v, cu_seqlens, flash_seq_lens)
             if out is not None:
                 return out
+            # The flash branch bailed out while the rope call site had
+            # deferred the rotation to it. Apply the pending rope HERE,
+            # in the caller's frame, where the re-bound q/k are what
+            # the SDPA math below consumes; the key is the same
+            # seq-lens tensor the rope call site armed the slot with.
+            # (Rotating inside _forward_kunpeng_flash re-binds only the
+            # callee's locals and never reaches this frame.)
+            q, k = _kunpeng_flash_apply_pending_rope(
+                q, k, flash_seq_lens if flash_seq_lens is not None else cu_seqlens
+            )
 
         s = q.shape[0] // bsz
 
@@ -640,10 +656,8 @@ class VisionSdpaAttention(nn.Module):
         s = q.shape[0]
         if s == 0 or s > kunpeng_vision_flash_max_rows():
             # Empty or beyond the shared workspace's capacity; the SDPA
-            # path handles any size. Rotate first if the rope was
-            # deferred to the fused kernel - the SDPA math below always
-            # needs rotated q/k.
-            q, k = _kunpeng_flash_apply_pending_rope(q, k)
+            # path handles any size. A bail-out leaves any pending rope
+            # armed for the caller to apply after the failed call.
             return None
         # The kernel zero-pads each image's K to 16-row tiles and, with
         # causal=False, nothing masks those padding rows: zero rows carry
@@ -654,7 +668,6 @@ class VisionSdpaAttention(nn.Module):
         # there s is exactly the one image's token count, so this shape
         # check is exact; the eager branch re-checks every image below.
         if s % 16 != 0:
-            q, k = _kunpeng_flash_apply_pending_rope(q, k)
             return None
         from sglang.srt.graph import ops as kunpeng
         from sglang.srt.graph._capture import is_capturing
@@ -695,7 +708,6 @@ class VisionSdpaAttention(nn.Module):
         else:
             if flash_seq_lens is not None:
                 if flash_seq_lens.dtype != torch.int32:
-                    q, k = _kunpeng_flash_apply_pending_rope(q, k)
                     return None
                 seq_lens = flash_seq_lens
                 # Captured single-image path: the constant counts are [S],
@@ -704,18 +716,15 @@ class VisionSdpaAttention(nn.Module):
                 chunked_prefill_size = s
             else:
                 if cu_seqlens is None:
-                    q, k = _kunpeng_flash_apply_pending_rope(q, k)
                     return None
                 seq_lens = (cu_seqlens[1:] - cu_seqlens[:-1]).to(torch.int32)
                 if seq_lens.numel() == 0:
-                    q, k = _kunpeng_flash_apply_pending_rope(q, k)
                     return None
                 if bool((seq_lens % 16 != 0).any()):
                     # Multi-image eager: a 16-aligned total token count
                     # does not imply aligned images (100 + 124 = 224);
                     # each image must align on its own or its K padding
                     # rows bias the softmax denominator.
-                    q, k = _kunpeng_flash_apply_pending_rope(q, k)
                     return None
                 chunked_prefill_size = int(seq_lens.max())
 
@@ -735,11 +744,9 @@ class VisionSdpaAttention(nn.Module):
             if pad_qk > 256 or pad_vo > 256:
                 # Beyond the shared workspace's intended footprint; SDPA
                 # handles any head dim.
-                q, k = _kunpeng_flash_apply_pending_rope(q, k)
                 return None
             workspace = kunpeng_vision_flash_workspace(qk_head_dim, vo_head_dim)
             if workspace is None:
-                q, k = _kunpeng_flash_apply_pending_rope(q, k)
                 return None
 
             br, bc, _threads = _kunpeng_flash_geometry()
@@ -1703,6 +1710,15 @@ class VisionAttention(nn.Module):
                     and _KUNPENG_ROPE_PAD_FUSION["ok"]
                     and _defer_key is not None
                     and q.shape[1] == k.shape[1]
+                    # The internvl-style qk norm runs AFTER this rope
+                    # site; deferring the rotation would invert the
+                    # rope-then-norm order for those models. The
+                    # by-head-size variant (Qwen3-VL) runs before the
+                    # rope site and is unaffected.
+                    and not (
+                        self.qk_normalization
+                        and not self.qk_normalization_by_head_size
+                    )
                     and not _is_graph_capturing()
                 ):
                     # Deferred rope for the fused kernel: leave q/k
@@ -1711,9 +1727,9 @@ class VisionAttention(nn.Module):
                     # applies rotation and padding in one pass while
                     # copying into its padded buffers. Every other call
                     # path (including this one when the fusion is off)
-                    # rotates here, and the flash fallbacks re-rotate
-                    # before returning to SDPA, so q/k reaching the SDPA
-                    # math are always rotated.
+                    # rotates here, and the flash caller re-applies the
+                    # pending rope in its own frame after a bail-out,
+                    # so q/k reaching the SDPA math are always rotated.
                     cc, ss = _vit_rope_tables(cos, sin, self.head_size)
                     _KUNPENG_PENDING_ROPE.update(cc=cc, ss=ss, key=_defer_key)
                 else:
