@@ -1128,15 +1128,16 @@ class HiCacheController:
 
         scale_layout = None
         if idx_layout is not None and self.indexer_scale_page_elems:
-            # One ue8m0 byte per token per full layer; same PP-shared offsets as
-            # the code blob so every stage writes its own segment.
+            # One ue8m0 byte per token per LOCAL full layer (the draft row is
+            # appended only on the PP stage that owns it); same PP-shared
+            # offsets as the code blob so every stage writes its own segment.
             scale_bytes = self.page_size
             expected = len(self.indexer_scale_layers)
             got = idx_local + (idx_draft if owns_draft else 0)
             if expected != got:
                 logger.error(
-                    "[hicache] index-K scale layers %d != layout layers %d at "
-                    "pp=%d/%d; L3 index-K scales will not be persisted",
+                    "[hicache] index-K scale layers %d != local layout layers "
+                    "%d at pp=%d/%d; L3 index-K scales will not be persisted",
                     expected,
                     got,
                     pp_rank,
@@ -1323,12 +1324,19 @@ class HiCacheController:
         return [t.view(-1, 1, stride) for t in layers]
 
     def _indexer_scale_layout(self) -> list:
-        """Per-layer ue8m0 scale tensors, in :meth:`_indexer_layout` order.
+        """Per-layer ue8m0 scale tensors this PP stage persists.
 
         fp8 index-K keeps one scale byte per token per layer in a separate
         tensor, so it is persisted as its own page object. Only fp8 has scales;
         a plain (bf16) index-K pool and every non-Kunpeng pool return an empty
         list and keep the legacy single-blob path.
+
+        The list is layer-aligned with this stage's code views: the target
+        pool is already PP-local, and the MTP draft is appended only on the
+        last PP stage, which is the only one that owns (and writes) the draft
+        slot in the shared page. Appending it everywhere would make the local
+        row count disagree with the per-stage scale layout segment on the
+        other stages.
         """
         from sglang.srt.hardware_backend.cpu_kunpeng.memory_pool_kunpeng import (
             KunpengNSATokenToKVPool,
@@ -1344,7 +1352,8 @@ class HiCacheController:
         layers = [s for c, s in zip(codes, scales) if c is not None]
         if len(layers) != sum(1 for c in codes if c is not None):
             return []
-        if self.has_l1l3_draft:
+        owns_draft = int(self.pp_rank) == max(1, int(self.pp_size)) - 1
+        if self.has_l1l3_draft and owns_draft:
             draft_pool = getattr(self, "mem_pool_device_draft", None)
             d_codes = getattr(draft_pool, "index_k_buffer", None) or []
             d_scales = getattr(draft_pool, "index_k_scale_buffer", None) or []
