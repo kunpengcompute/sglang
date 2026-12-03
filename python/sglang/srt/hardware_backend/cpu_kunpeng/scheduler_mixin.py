@@ -32,6 +32,7 @@ from sglang.srt.hardware_backend.cpu_kunpeng.overlap_tracer import (
     get_overlap_tracer,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.utils import DynamicGradMode
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,7 @@ if TYPE_CHECKING:
 class SchedulerKunpengOverlapMixin:
     """Mixin that adds Kunpeng CPU overlap scheduling to :class:`Scheduler`."""
 
+    @DynamicGradMode()
     def event_loop_overlap_kunpeng(self: "Scheduler"):
         """Kunpeng CPU overlap loop.
 

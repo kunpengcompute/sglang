@@ -90,7 +90,7 @@ class SiluAndMul(MultiPlatformOp):
         return out
 
     def forward_cpu(self, x: torch.Tensor) -> torch.Tensor:
-        if _is_cpu_amx_available or _is_cpu_920f:
+        if _is_cpu_amx_available:
             out = torch.ops.sgl_kernel.silu_and_mul_cpu(x)
             return out
         else:

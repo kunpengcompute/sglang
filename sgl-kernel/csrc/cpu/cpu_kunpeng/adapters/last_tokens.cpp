@@ -37,6 +37,15 @@ void last_tokens_kunpeng(at::Tensor hidden_states,
     TORCH_CHECK(out.element_size() == hidden_states.element_size(),
                 "last_tokens dtype mismatch");
 
+    if (!hidden_states.is_contiguous() || !extend_seq_lens.is_contiguous() ||
+        !out.is_contiguous()) {
+        // Preserve the original ATen semantics for strided views; the memcpy
+        // fast path below is valid only for tightly packed tensors.
+        at::Tensor last_index = at::cumsum(extend_seq_lens, 0, at::kInt) - 1;
+        out.copy_(hidden_states.index({last_index}));
+        return;
+    }
+
     const int64_t batch = extend_seq_lens.size(0);
     const int64_t row_bytes = hidden_states.size(1) * hidden_states.element_size();
     const uint8_t *src = static_cast<const uint8_t *>(hidden_states.data_ptr());

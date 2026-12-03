@@ -204,6 +204,9 @@ class QwenHybridGraphProvider:
             kwargs["input_deepstack_embeds"] = deepstack
 
     def prefill_resources(self):
+        # Overridden by providers whose attention geometry differs from the
+        # explicit-Qwen default; bind must persist the same workspace tensors
+        # the captured forward will use.
         return prefill_graph.resources()
 
     def bind(self, runner, fb, kwargs):

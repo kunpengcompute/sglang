@@ -415,19 +415,22 @@ class KunpengGraphRunner:
                     )
 
     def _move_parameter_to_hbw(self, name, param, label=None):
-        """Move a parameter while preserving CPU920F scale backing views."""
+        """Move a parameter while preserving its scale backing view and tail."""
         if not name.endswith(".weight_scale"):
             return self.weight_hbw_pool.move_to_hbw(param, label=label)
         owner = self.model_runner.model.get_submodule(name.rsplit(".", 1)[0])
-        storage = getattr(owner, "_cpu920f_w8a8_scale_storage", None)
+        storage_name = "_cpu920f_w8a8_scale_storage"
+        storage = getattr(owner, storage_name, None)
+        if storage is None:
+            storage_name = "_gptq_scale_storage"
+            storage = getattr(owner, storage_name, None)
         if storage is None:
             return self.weight_hbw_pool.move_to_hbw(param, label=label)
         n = param.shape[0]
         if (
             param.dtype != torch.float32
-            or tuple(param.shape) != (n, 1)
             or storage.dtype != torch.float32
-            or tuple(storage.shape) != (n + 16, 1)
+            or tuple(storage.shape) != (n + 16, *param.shape[1:])
             or not param.is_contiguous()
             or not storage.is_contiguous()
             or param.storage_offset() != storage.storage_offset()
@@ -438,7 +441,7 @@ class KunpengGraphRunner:
             or storage.untyped_storage().nbytes() < (n + 16) * 4
         ):
             raise ValueError(
-                "CPU920F logical weight scale lost its N+16 backing before HBW move: "
+                "Logical weight scale lost its N+16 backing before HBW move: "
                 + name
             )
         storage_hbw = self.weight_hbw_pool.move_to_hbw(storage, label=label)
@@ -452,7 +455,7 @@ class KunpengGraphRunner:
             raise ValueError(
                 "HBW scale view does not retain its physical tail: " + name
             )
-        owner._cpu920f_w8a8_scale_storage = storage_hbw
+        setattr(owner, storage_name, storage_hbw)
         self._int8_scale_backing_hbw_count += 1
         self._int8_scale_backing_hbw_bytes += (
             storage_hbw.numel() * storage_hbw.element_size()

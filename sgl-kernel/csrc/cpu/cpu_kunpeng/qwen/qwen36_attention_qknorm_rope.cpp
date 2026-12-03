@@ -255,7 +255,7 @@ inline float sum_squares_bf16(const uint16_t *source, int64_t count) {
         first = svbfdot_f32(first, low, low);
         second = svbfdot_f32(second, high, high);
     }
-    if (column < count) {
+    for (; column < count; column += lanes) {
         const svbool_t tail = svwhilelt_b16(int64_t{0}, count - column);
         const svbfloat16_t values =
             svld1_bf16(tail, reinterpret_cast<const bfloat16_t *>(source + column));
@@ -270,7 +270,7 @@ inline float sum_squares_bf16(const uint16_t *source, int64_t count) {
         first = svmla_f32_z(all, first, low, low);
         second = svmla_f32_z(all, second, high, high);
     }
-    if (column < count) {
+    for (; column < count; column += lanes) {
         const svbool_t tail = svwhilelt_b32(int64_t{0}, count - column);
         const svfloat32_t values = widen_bf16(tail, source + column);
         first = svmla_f32_m(tail, first, values, values);

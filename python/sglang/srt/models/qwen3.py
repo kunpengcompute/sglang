@@ -417,7 +417,6 @@ class Qwen3DecoderLayer(nn.Module):
             # activations (its attention consumes a plain tensor), so mark
             # the norms as Qwen-family to take the plain fused-add path.
             self.input_layernorm._kunpeng_qwen = True
-            self.post_attention_layernorm._kunpeng_qwen = True
 
         self.layer_scatter_modes = LayerScatterModes.init_new(
             layer_id=layer_id,
@@ -560,14 +559,6 @@ class Qwen3ForCausalLM(nn.Module):
         self.capture_aux_hidden_states = False
 
         if is_cpu_920f():
-            # The generic 920F packed-bf16 lm_head branch feeds the *logical*
-            # weight to a kernel that expects a prepacked B operand, so it
-            # produces incorrect logits for dense Qwen3. Keep this flag as the
-            # fallback; KunpengDenseGQABackend installs a packed copy via
-            # lm_head._cpu_lm_head_apply when the HBW pool can hold it.
-            # Logits must stay bf16 because argmax_kunpeng requires bf16.
-            self.lm_head._cpu_lm_head_bypass_packed = True
-
             from sglang.srt.hardware_backend.cpu_kunpeng.qwen import (
                 enabled as kunpeng_qwen_enabled,
             )
@@ -581,20 +572,6 @@ class Qwen3ForCausalLM(nn.Module):
                 torch.set_num_threads(
                     int(os.environ.get("SGLANG_KUNPENG_TORCH_NUM_THREADS", "32"))
                 )
-
-                from sglang.srt.hardware_backend.cpu_kunpeng.qwen.linear import (
-                    declare_projection,
-                )
-
-                for name, module in self.model.named_modules():
-                    if name.endswith("qkv_proj"):
-                        declare_projection(module, "gqa.qkv")
-                    elif name.endswith("o_proj"):
-                        declare_projection(module, "gqa.out")
-                    elif name.endswith("gate_up_proj"):
-                        declare_projection(module, "gqa.gate_up")
-                    elif name.endswith("down_proj"):
-                        declare_projection(module, "gqa.down")
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.get_input_embeddings()

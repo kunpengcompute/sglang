@@ -919,9 +919,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         attn_tp_size = get_attention_tp_size()
 
         if _is_kunpeng_extend_pad and self.forward_mode == ForwardMode.EXTEND:
-            # Step mode (REF_TOKENS / STEPS) rounds to a fixed multiple so the
-            # same reference width yields fewer prefill graph shapes than the
-            # power-of-two bucket; step == 0 keeps the legacy policy.
+            # Step mode (SGLANG_KUNPENG_EXTEND_PAD_STEP) rounds to a fixed
+            # multiple so the same reference width yields fewer prefill graph
+            # shapes than the power-of-two bucket; step == 0 keeps the legacy
+            # policy.
             step = kunpeng_extend_pad_step()
             for i in range(sync_group_size):
                 n = global_num_tokens[i]

@@ -21,18 +21,12 @@ source ${HPCKIT_PATH}/latest/compiler/bisheng/env/setvars.sh
 # kunpeng overlap (decrease tpot)
 export SGLANG_KUNPENG_OVERLAP=1
 export SGLANG_ENABLE_OVERLAP_TRACE=0
-# kv use hbw
-export SGLANG_KUNPENG_HBW_GRAPH_RESERVE_MB=1800
-export SGLANG_KUNPENG_HBW_RESIDENT_KV=1
 # gemm tiling
 #export GEMM_TILING_PLAN_FILE=/path/to/tiling.csv
 # opti bindings
 export SGLANG_KUNPENG_FASTPATH_CACHE_GRAPH_BINDINGS=1
-# fastpath skip mlp sync for tp1dp1
-export SGLANG_KUNPENG_FASTPATH_SKIP_MLP_SYNC=1
 # linear padding
-export SGLANG_KUNPENG_EXTEND_PAD_REF_TOKENS=750
-export SGLANG_KUNPENG_EXTEND_PAD_STEPS=10
+export SGLANG_KUNPENG_EXTEND_PAD_STEP=75
 
 export SGLANG_USE_CPU_920F=1
 export SGLANG_USE_CPU_ENGINE=1
@@ -59,13 +53,14 @@ ARGS=(
   --trust-remote-code
   --tp-size 1 --dp-size 1
   --host 127.0.0.1 --port 30000
-  --page-size 64
-  --context-length 1024
-  --max-total-tokens 2048
+  --page-size 1
+  --context-length 896
+  --max-total-tokens 1792
   --max-running-requests 2
-  --max-prefill-tokens 800
-  --chunked-prefill-size 1024
+  --max-prefill-tokens 768
+  --chunked-prefill-size 768
   --mem-fraction-static 0.80
+  --quantization gptq
   --disable-radix-cache
 )
 

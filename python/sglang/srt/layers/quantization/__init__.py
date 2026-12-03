@@ -124,9 +124,7 @@ def get_quantization_config(quantization: str) -> Type[QuantizationConfig]:
         else:
             return CPU_QUANTIZATION_METHODS[quantization]
 
-    # Kunpeng 920F (arm64) has neither Intel AMX nor the GPU GPTQ kernels.
-    # Route GPTQ to the CPU config, whose non-AMX linear method dequantizes
-    # the packed weights after loading and runs a plain matmul.
+    # Kunpeng 920F routes GPTQ to its native Kutacc int8 implementation.
     if is_cpu_920f() and quantization == "gptq":
         return CPU_QUANTIZATION_METHODS["gptq"]
 

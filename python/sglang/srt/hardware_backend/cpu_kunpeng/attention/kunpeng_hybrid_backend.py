@@ -26,11 +26,10 @@ def padding_enabled() -> bool:
 def padded_tokens(tokens: int, cap: int = None) -> int:
     """Round ``tokens`` up to the EXTEND padding bucket.
 
-    Step mode (``SGLANG_KUNPENG_EXTEND_PAD_REF_TOKENS`` /
-    ``SGLANG_KUNPENG_EXTEND_PAD_STEPS``) rounds to a multiple of
-    ``ceil(ref / steps)`` (750 / 10 -> 75, 750 / 11 -> 69); otherwise the
-    historical power-of-two bucket is used. Counts whose bucket exceeds
-    ``cap`` are left unchanged.
+    Step mode (``SGLANG_KUNPENG_EXTEND_PAD_STEP``) rounds to a multiple of
+    that many tokens (step 75 -> 75, 150, 225); otherwise the historical
+    power-of-two bucket is used. Counts whose bucket exceeds ``cap`` are left
+    unchanged.
     """
     if not padding_enabled() or tokens <= 0:
         return tokens
@@ -58,8 +57,8 @@ def pad_extend_tokens(fb, cap: int = None) -> None:
 
     The prefill graph is keyed by the exact token-row count, so without this
     every distinct prefill length captures its own graph. The bucket policy is
-    either the step mode (``SGLANG_KUNPENG_EXTEND_PAD_REF_TOKENS`` /
-    ``_STEPS``) or the legacy power-of-two mode; see :func:`padded_tokens`.
+    either the step mode (``SGLANG_KUNPENG_EXTEND_PAD_STEP``) or the legacy
+    power-of-two mode; see :func:`padded_tokens`.
 
     Only the token-shaped inputs are extended; request metadata
     (req_pool_indices/seq_lens/extend_*, mamba query_start_loc) keeps the real
@@ -144,11 +143,8 @@ if (
 ):
     logger.warning(
         "[Kunpeng ExtendPad] both power-of-two padding and step padding are "
-        "enabled (SGLANG_KUNPENG_EXTEND_PAD_REF_TOKENS=%s, "
-        "SGLANG_KUNPENG_EXTEND_PAD_STEPS=%s -> step=%d); step mode takes "
+        "enabled (SGLANG_KUNPENG_EXTEND_PAD_STEP=%d); step mode takes "
         "precedence and the power-of-two bucket is ignored.",
-        os.environ.get("SGLANG_KUNPENG_EXTEND_PAD_REF_TOKENS"),
-        os.environ.get("SGLANG_KUNPENG_EXTEND_PAD_STEPS"),
         kunpeng_extend_pad_step(),
     )
 
@@ -178,9 +174,6 @@ def _logical_lm_head_mm(x, head, bias=None):
 class KunpengGQABackend(QwenAttention):
     def init_forward_metadata(self, fb):
         self.forward_metadata = None
-        # One KV-metadata validation per forward: the prefill layers share it,
-        # and a captured graph records exactly one validation node.
-        prefill_graph.begin_forward()
         # Runs before the GDN half builds its metadata (HybridLinearAttnBackend
         # inits full then linear) and is also the whole backend for Qwen models
         # without linear layers. The attached MTP draft's EXTEND batch runs on

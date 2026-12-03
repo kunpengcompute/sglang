@@ -34,8 +34,8 @@ calls and is compared against exact numpy references:
    independent bound (a requantized weight is the original on a coarser grid);
 2. the Kutacc int8 GEMM at decode and prefill shapes, the activation
    quantization included;
-3. GPTQLinearCPUMethod end to end: which implementation the layer is prepared
-   for, and every fallback (disabled, unsupported checkpoint, failing kernel).
+3. GPTQLinearCPUMethod end to end: native execution and load-time rejection
+   of unsupported checkpoints or kernels (this test build is int8-only).
 
 All inputs and references are produced in numpy, and bf16 tensors are created
 / read back by reinterpreting bits.  No torch compute op is involved in the
@@ -44,7 +44,6 @@ skips parallel_for (which used to turn torch.randn into zeros and made this
 test compare garbage).
 """
 
-import os
 import sys
 from types import SimpleNamespace
 
@@ -88,7 +87,7 @@ def _quant_act_np(x: np.ndarray):
 
 
 def _make_gptq_int8(n: int, k: int):
-    """Return (weight_int8[K,N], group_scale[G,N], dequant[N,K]) for sym GPTQ."""
+    """Return (weight_int8[K,N], group_scale[G,N]) for symmetric GPTQ."""
     rng = np.random.default_rng(n * 131 + k)
     weight = (rng.standard_normal((n, k)) * 0.02).astype(np.float32)
     groups = k // GROUP_SIZE
@@ -105,8 +104,7 @@ def _make_gptq_int8(n: int, k: int):
             np.rint(chunk / s), -127, 127
         ).astype(np.int8)
 
-    dequant = (q.astype(np.float32) * np.repeat(scale, GROUP_SIZE, axis=0)).T
-    return q, scale, np.ascontiguousarray(dequant)
+    return q, scale
 
 
 def _requant_ref(q: np.ndarray, scale: np.ndarray):
@@ -142,7 +140,7 @@ def _check_requant() -> None:
     """The per-channel requantization matches its reference and its own bound."""
     from sglang.srt.layers.quantization.gptq_cpu import _requant_group_to_channel
 
-    weight_int8, group_scale, _ = _make_gptq_int8(1024, 2048)
+    weight_int8, group_scale = _make_gptq_int8(1024, 2048)
     weight, channel, rel_error = _requant_group_to_channel(
         torch.from_numpy(weight_int8), torch.from_numpy(group_scale), GROUP_SIZE
     )
@@ -195,7 +193,7 @@ def _check_kutacc(m: int, n: int, k: int, kunpeng) -> None:
         _prepare_kutacc_int8,
     )
 
-    weight_int8, group_scale, _ = _make_gptq_int8(n, k)
+    weight_int8, group_scale = _make_gptq_int8(n, k)
     weight_ref, channel_ref = _requant_ref(weight_int8, group_scale)
 
     layer = SimpleNamespace()
@@ -247,13 +245,15 @@ def _check_kutacc(m: int, n: int, k: int, kunpeng) -> None:
 
 
 def _check_method() -> None:
-    """GPTQLinearCPUMethod from a packed checkpoint to the output."""
+    """GPTQLinearCPUMethod runs int8-only and rejects unsupported layers."""
     import sglang.srt.layers.quantization.gptq_cpu as gptq_cpu
     from sglang.srt.layers.quantization.gptq import GPTQConfig
 
     n, k = 256, 512
-    weight_int8, group_scale, dequant = _make_gptq_int8(n, k)
-    qweight, qzeros, scales, g_idx = _packed_checkpoint(weight_int8, group_scale, GROUP_SIZE)
+    weight_int8, group_scale = _make_gptq_int8(n, k)
+    qweight, qzeros, scales, g_idx = _packed_checkpoint(
+        weight_int8, group_scale, GROUP_SIZE
+    )
     rng = np.random.default_rng(11)
     x = _f32_to_bf16_tensor((rng.standard_normal((5, k)) * 0.5).astype(np.float32))
     ref_q, ref_s = _quant_act_np(_bf16_tensor_to_f32(x))
@@ -273,78 +273,176 @@ def _check_method() -> None:
         )
 
     def make_layer():
-        return SimpleNamespace(qweight=qweight, qzeros=qzeros, scales=scales, g_idx=g_idx)
-
-    saved = os.environ.get("SGLANG_GPTQ_NATIVE_INT8")
-    try:
-        for mode in ("1", "kutacc"):
-            os.environ["SGLANG_GPTQ_NATIVE_INT8"] = mode
-            layer = make_layer()
-            assert make_method()._try_prepare_native_int8(layer), (
-                f"{mode}: no int8 kernel took the layer"
-            )
-            assert layer._gptq_native_int8 == "kutacc", (
-                f"{mode}: the layer was prepared for {layer._gptq_native_int8}"
-            )
-            assert not hasattr(layer, "qweight"), "the packed parameters were kept"
-            method = make_method()
-            out = _bf16_tensor_to_f32(method.apply(layer, x))
-            assert tuple(out.shape) == (5, n)
-            rel = (np.abs(out - kutacc_ref) / np.maximum(np.abs(kutacc_ref), 1e-3)).max()
-            assert rel < 8e-2, f"{mode}: mismatch against the reference, rel={rel:.4g}"
-            # A 3-D input keeps its leading shape.
-            assert tuple(method.apply(layer, x.view(1, 5, k)).shape) == (1, 5, n)
-            print(f"  SGLANG_GPTQ_NATIVE_INT8={mode}: layer on kutacc, max_rel={rel:.4g}")
-
-        # The fused MLP activation fuses only when both projections are on
-        # the native int8 kernel; anything else keeps the bf16 SiLU-mul.
-        producer, consumer = make_method(), make_method()
-        assert producer.get_fused_mlp_activation(object()) is None
-        assert producer._try_prepare_native_int8(make_layer())
-        producer._native_int8 = consumer._native_int8 = True
-        fused = producer.get_fused_mlp_activation(consumer)
-        gateup = _f32_to_bf16_tensor(
-            (rng.standard_normal((5, 2 * k)) * 0.5).astype(np.float32)
+        return SimpleNamespace(
+            qweight=qweight, qzeros=qzeros, scales=scales, g_idx=g_idx
         )
-        q, scale = fused(gateup.clone())
-        gate = _bf16_tensor_to_f32(gateup)[:, :k]
-        up = _bf16_tensor_to_f32(gateup)[:, k:]
-        expect = gate / (1.0 + np.exp(-gate)) * up
-        got = q.numpy().astype(np.float32) * scale.numpy().ravel()[:, None]
-        rel = np.abs(got - expect).max() / np.abs(expect).max()
-        assert rel < 2e-2, f"fused activation mismatch, rel={rel:.4g}"
-        producer._native_int8 = False
-        bf16 = fused(gateup.clone())
-        assert bf16.dtype == torch.bfloat16 and tuple(bf16.shape) == (5, k)
-        print(f"  fused MLP activation: int8 pair, max_rel={rel:.4g}")
 
-        os.environ["SGLANG_GPTQ_NATIVE_INT8"] = "0"
-        layer = make_layer()
-        assert make_method()._try_prepare_native_int8(layer) is False
-        assert hasattr(layer, "qweight"), "SGLANG_GPTQ_NATIVE_INT8=0 must keep the checkpoint"
-        # Unset runs the Kutacc GEMM; other checkpoints never reach a kernel.
-        os.environ.pop("SGLANG_GPTQ_NATIVE_INT8")
-        assert make_method()._try_prepare_native_int8(make_layer()) is True
-        assert make_method(bits=4)._try_prepare_native_int8(make_layer()) is False
-
-        # A kernel that fails its load-time check leaves the layer on bf16
-        # instead of serving it.
-        real_prepare = gptq_cpu._prepare_kutacc_int8
+    def expect_load_error(method, layer):
         try:
-            gptq_cpu._prepare_kutacc_int8 = lambda *args: (_ for _ in ()).throw(
-                RuntimeError("forced failure")
-            )
-            layer = make_layer()
-            assert make_method()._try_prepare_native_int8(layer) is False
-            assert hasattr(layer, "qweight"), "a rejected layer must keep its checkpoint"
-        finally:
-            gptq_cpu._prepare_kutacc_int8 = real_prepare
-        print("  a failing int8 kernel leaves the layer on bf16")
-    finally:
-        if saved is None:
-            os.environ.pop("SGLANG_GPTQ_NATIVE_INT8", None)
+            method.process_weights_after_loading(layer)
+        except RuntimeError as exc:
+            assert "native Kutacc preparation failed" in str(exc)
         else:
-            os.environ["SGLANG_GPTQ_NATIVE_INT8"] = saved
+            raise AssertionError("an unsupported layer entered the int8-only path")
+
+    layer = make_layer()
+    method = make_method()
+    method.process_weights_after_loading(layer)
+    assert layer._gptq_native_int8 == "kutacc"
+    assert not hasattr(layer, "qweight"), "packed parameters must be released"
+    out = _bf16_tensor_to_f32(method.apply(layer, x))
+    assert tuple(out.shape) == (5, n)
+    rel = (np.abs(out - kutacc_ref) / np.maximum(np.abs(kutacc_ref), 1e-3)).max()
+    assert rel < 8e-2, f"native int8 mismatch against the reference, rel={rel:.4g}"
+    assert tuple(method.apply(layer, x.view(1, 5, k)).shape) == (1, 5, n)
+    print(f"  native int8 layer: max_rel={rel:.4g}")
+
+    # The fused MLP activation fuses only for the native int8 pair ABI.
+    producer, consumer = make_method(), make_method()
+    assert producer.get_fused_mlp_activation(object()) is None
+    assert producer._try_prepare_native_int8(make_layer())
+    producer._native_int8 = consumer._native_int8 = True
+    fused = producer.get_fused_mlp_activation(consumer)
+    gateup = _f32_to_bf16_tensor(
+        (rng.standard_normal((5, 2 * k)) * 0.5).astype(np.float32)
+    )
+    q, scale = fused(gateup.clone())
+    gate = _bf16_tensor_to_f32(gateup)[:, :k]
+    up = _bf16_tensor_to_f32(gateup)[:, k:]
+    expect = gate / (1.0 + np.exp(-gate)) * up
+    got = q.numpy().astype(np.float32) * scale.numpy().ravel()[:, None]
+    rel = np.abs(got - expect).max() / np.abs(expect).max()
+    assert rel < 2e-2, f"fused activation mismatch, rel={rel:.4g}"
+    producer._native_int8 = False
+    bf16 = fused(gateup.clone())
+    assert bf16.dtype == torch.bfloat16 and tuple(bf16.shape) == (5, k)
+    print(f"  fused MLP activation: int8 pair, max_rel={rel:.4g}")
+
+    for bits in (3, 4):
+        try:
+            make_method(bits=bits).create_weights(
+                object(), 96, [128], 96, 128, torch.bfloat16
+            )
+        except ValueError as exc:
+            assert "only 8-bit GPTQ" in str(exc)
+        else:
+            raise AssertionError(f"{bits}-bit GPTQ entered the int8-only path")
+    print("  non-8-bit GPTQ: rejected before weight allocation")
+
+    real_prepare = gptq_cpu._prepare_kutacc_int8
+    try:
+        gptq_cpu._prepare_kutacc_int8 = lambda *args: (_ for _ in ()).throw(
+            RuntimeError("forced failure")
+        )
+        expect_load_error(make_method(), make_layer())
+    finally:
+        gptq_cpu._prepare_kutacc_int8 = real_prepare
+    print("  a failing int8 kernel is rejected at load time")
+
+    layer = make_layer()
+    layer.bias = torch.nn.Parameter(
+        torch.zeros(n, dtype=torch.bfloat16), requires_grad=False
+    )
+    expect_load_error(make_method(), layer)
+    print("  biased GPTQ projection: rejected at load time")
+
+
+def _check_dynamic_config() -> None:
+    """Non-AMX layers honor GPTQ's dynamic skip and per-module overrides."""
+    from sglang.srt.layers.linear import LinearBase
+    from sglang.srt.layers.quantization.gptq_cpu import (
+        CPUGPTQConfig,
+        GPTQLinearCPUMethod,
+    )
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
+
+    config = CPUGPTQConfig(
+        weight_bits=8,
+        group_size=GROUP_SIZE,
+        desc_act=False,
+        lm_head_quantized=False,
+        dynamic={
+            "-:.*\\.skip": {},
+            "+:.*\\.qkv_proj": {"bits": 4, "group_size": 64, "desc_act": True},
+        },
+    )
+    layer = LinearBase(128, 128)
+    skipped = config.get_quant_method(layer, "model.layers.0.skip")
+    assert isinstance(skipped, UnquantizedLinearMethod)
+    overridden = config.get_quant_method(layer, "model.layers.0.qkv_proj")
+    assert isinstance(overridden, GPTQLinearCPUMethod)
+    assert overridden.quant_config.weight_bits == 4
+    assert overridden.quant_config.group_size == 64
+    assert overridden.quant_config.desc_act is True
+    assert config.weight_bits == 8 and config.group_size == GROUP_SIZE
+    assert config.desc_act is False
+    print("  dynamic GPTQ config: negative skip and positive override passed")
+
+
+def _check_hbw_scale_storage() -> None:
+    """Scale moves retain the N+16 backing for GPTQ and ModelSlim layouts."""
+    from sglang.srt.hardware_backend.cpu_kunpeng.graph_runner.kunpeng_graph_runner import (
+        KunpengGraphRunner,
+    )
+
+    class CopyPool:
+        def move_to_hbw(self, tensor, label=None):
+            moved = torch.empty_like(tensor)
+            moved.copy_(tensor)
+            return moved
+
+    n = 17
+    for storage_name, logical_shape in (
+        ("_gptq_scale_storage", (n,)),
+        ("_cpu920f_w8a8_scale_storage", (n, 1)),
+    ):
+        width = logical_shape[1] if len(logical_shape) == 2 else 1
+        storage = torch.arange((n + 16) * width, dtype=torch.float32).reshape(
+            n + 16, *logical_shape[1:]
+        )
+        layer = SimpleNamespace()
+        setattr(layer, storage_name, storage)
+        layer.weight_scale = torch.nn.Parameter(
+            storage[:n], requires_grad=False
+        )
+        model = SimpleNamespace(get_submodule=lambda _name: layer)
+        runner = SimpleNamespace(
+            weight_hbw_pool=CopyPool(),
+            model_runner=SimpleNamespace(model=model),
+            _int8_scale_backing_hbw_count=0,
+            _int8_scale_backing_hbw_bytes=0,
+        )
+        logical = KunpengGraphRunner._move_parameter_to_hbw(
+            runner, "model.layers.0.qkv_proj.weight_scale", layer.weight_scale
+        )
+        moved_storage = getattr(layer, storage_name)
+        assert logical.data_ptr() == moved_storage.data_ptr()
+        assert logical.untyped_storage().nbytes() == (n + 16) * width * 4
+        assert torch.equal(moved_storage, storage)
+    print("  HBW scale moves: GPTQ and ModelSlim physical tails passed")
+
+
+def _check_int8_norm_consumer() -> None:
+    """Native GPTQ projections mark their preceding norms as int8 producers."""
+    from sglang.srt.hardware_backend.cpu_kunpeng.attention.kunpeng_dense_backend import (
+        KunpengDenseGQABackend,
+    )
+
+    decoder = SimpleNamespace(
+        input_layernorm=SimpleNamespace(),
+        qkv_proj=SimpleNamespace(gptq_int8_tile=(16, 128)),
+        post_attention_layernorm=SimpleNamespace(),
+        mlp=SimpleNamespace(
+            gate_up_proj=SimpleNamespace(gptq_int8_tile=(16, 128))
+        ),
+    )
+    model = SimpleNamespace(modules=lambda: [decoder])
+    KunpengDenseGQABackend._wire_int8_norm_consumers(
+        object(), SimpleNamespace(model=model)
+    )
+    assert decoder.input_layernorm._kunpeng_int8_consumer is True
+    assert decoder.post_attention_layernorm._kunpeng_int8_consumer is True
+    print("  GPTQ norm consumers: fused int8 output wiring passed")
 
 
 def main() -> int:
@@ -377,8 +475,11 @@ def main() -> int:
             "command in the module docstring."
         )
 
-    print("=== GPTQLinearCPUMethod: kernel selection and fallbacks ===")
+    print("=== GPTQLinearCPUMethod: native execution and load-time validation ===")
     _check_method()
+    _check_dynamic_config()
+    _check_hbw_scale_storage()
+    _check_int8_norm_consumer()
     if failed:
         return 1
     print("PASS")

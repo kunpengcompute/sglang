@@ -336,26 +336,24 @@ def kunpeng_forward_count() -> int:
 
 
 def kunpeng_extend_pad_step() -> int:
-    """EXTEND padding bucket size, or 0 for the legacy power-of-two mode.
+    """EXTEND padding bucket size in tokens, or 0 to disable step mode.
 
-    Step mode is configured with ``SGLANG_KUNPENG_EXTEND_PAD_REF_TOKENS`` and
-    ``SGLANG_KUNPENG_EXTEND_PAD_STEPS``: the reference width is split into that
-    many steps and every EXTEND batch is rounded up to a multiple of one step
-    (750 / 10 -> 75). The step is rounded UP, so the reference width is always
-    covered by at most ``steps`` buckets (750 / 11 -> 69, 11 * 69 = 759 >= 750;
-    floor would put 750 in the 12th bucket). That keeps the graph count low
-    without the large jump a power-of-two bucket adds (e.g. 750 -> 1024).
+    ``SGLANG_KUNPENG_EXTEND_PAD_STEP`` is the number of tokens per bucket:
+    every EXTEND batch is rounded up to a multiple of it (step 75 -> 75, 150,
+    ..., 750). That keeps the graph count low without the large jump a
+    power-of-two bucket adds (e.g. 750 -> 1024). Pick a step that divides the
+    reference width (e.g. 512 with step 64) so a full-size request lands
+    exactly on a bucket.
     """
     if not is_cpu_920f():
         return 0
     try:
-        ref = int(os.environ.get("SGLANG_KUNPENG_EXTEND_PAD_REF_TOKENS", "0"))
-        steps = int(os.environ.get("SGLANG_KUNPENG_EXTEND_PAD_STEPS", "0"))
+        step = int(os.environ.get("SGLANG_KUNPENG_EXTEND_PAD_STEP", "0"))
     except ValueError:
         return 0
-    if ref <= 0 or steps <= 0:
+    if step <= 0:
         return 0
-    return max(1, (ref + steps - 1) // steps)
+    return step
 
 
 def is_kunpeng_extend_pad() -> bool:
@@ -364,7 +362,7 @@ def is_kunpeng_extend_pad() -> bool:
     # row-count invariant; equalizing pad rows keeps the graph-vs-eager
     # comparison free of the pad-count variable). It must NOT be gated on
     # is_kunpeng_graph_capture(). Two bucket policies share this switch: step
-    # mode (REF_TOKENS / STEPS) and the legacy power-of-two mode.
+    # mode (SGLANG_KUNPENG_EXTEND_PAD_STEP) and the legacy power-of-two mode.
     return is_cpu_920f() and (
         os.environ.get("SGLANG_KUNPENG_EXTEND_POWER_2_PADDING", "0") == "1"
         or kunpeng_extend_pad_step() > 0

@@ -7,8 +7,7 @@ prefill paths now derive heads, KV heads and head_dim from the layer, and the
 dense GQA SVE kernel serves the Qwen3 shape (16 / 8 / 128) without expanding
 the KV cache.
 
-Graph capture stays disabled for this model family: the capture-time adapters
-(``qwen_gqa_rows`` and the fixed input binding) still assume the Qwen3.5 shape.
+Graph capture is provided by ``KunpengDenseGraphProvider`` below.
 """
 
 import logging
@@ -18,7 +17,6 @@ import torch
 from sglang.srt.hardware_backend.cpu_kunpeng.attention.kunpeng_hybrid_backend import (
     KunpengGQABackend,
 )
-from sglang.srt.hardware_backend.cpu_kunpeng.qwen import prefill_graph
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 
 logger = logging.getLogger(__name__)
@@ -56,11 +54,8 @@ class KunpengDenseGQABackend(KunpengGQABackend, AttentionBackend):
                 return False
             if isinstance(getattr(linear, "scheme", None), CPU920FModelSlimW8A8Dynamic):
                 return True
-            # GPTQ-CPU keeps its prepared int8 tiling on the quant method.
-            return (
-                getattr(getattr(linear, "quant_method", None), "gptq_int8_tile", None)
-                is not None
-            )
+            # GPTQ-CPU stores the prepared int8 tiling on the linear layer.
+            return getattr(linear, "gptq_int8_tile", None) is not None
 
         for module in model.modules():
             norm = getattr(module, "input_layernorm", None)
@@ -77,14 +72,8 @@ class KunpengDenseGQABackend(KunpengGQABackend, AttentionBackend):
     def _prepare_lm_head(self, runner):
         """Give the dense LM head a packed-B copy, once, after weights load.
 
-        ``LogitsProcessor._compute_lm_head`` has no dense-specific LM head: its
-        generic 920F branch feeds the *logical* weight to
-        ``bf16_packed_gemm_kunpeng``, whose B operand must already be in
-        ``bf16_gemm_pack`` tiles, so such logits are silently wrong. Qwen3 keeps
-        ``_cpu_lm_head_bypass_packed`` to stay on a plain matmul, which reads the
-        whole vocab*hidden matrix from DDR on every step.
-
-        Pack into an independent buffer instead (the logical weight must stay
+        The generic 920F packed-GEMM branch expects a prepacked B operand.
+        Pack into an independent buffer (the logical weight must stay
         intact: Qwen3 ties it to the input embedding) and route logits through
         ``bf16_lm_head.linear``. The tiling is cached per {N, K}, so every M -
         including the M1 of plain decode - reuses the same packed layout.
@@ -113,7 +102,7 @@ class KunpengDenseGQABackend(KunpengGQABackend, AttentionBackend):
 
         try:
             prepare(head, pool)
-        except Exception as exc:  # A declined plan keeps the bypassed matmul.
+        except Exception as exc:
             logger.warning(
                 "Kunpeng dense: packed LM head unavailable (%r); keeping the "
                 "logical-weight LM head mm",
@@ -124,17 +113,6 @@ class KunpengDenseGQABackend(KunpengGQABackend, AttentionBackend):
         head._cpu_lm_head_apply = packed_linear
         logger.info(
             "Kunpeng dense: packed BF16 LM head %s in HBW", tuple(weight.shape)
-        )
-
-    def forward_extend(
-        self, q, k, v, layer, forward_batch, save_kv_cache=True, **kwargs
-    ):
-        if forward_batch.forward_mode.is_target_verify():
-            return self.forward_verify(q, k, v, layer, forward_batch, save_kv_cache)
-        # Dense Qwen3 runs the shared prefill kernel eagerly; graph capture is
-        # declined below until its shape adapters support this geometry.
-        return prefill_graph.forward_attention(
-            q, k, v, layer, forward_batch, save_kv_cache
         )
 
     def get_kunpeng_graph_provider(self, runner):
