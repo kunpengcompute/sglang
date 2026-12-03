@@ -39,7 +39,7 @@ from sglang.srt.distributed import (
 from sglang.srt.hardware_backend.cpu_kunpeng.pp_perf import pp_span
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode, PPProxyTensors
 from sglang.srt.utils import (
     is_cpu_920f,
     is_kunpeng_flash_comm,
@@ -1340,12 +1340,29 @@ class KunpengGraphRunner:
 
         if row is not None:
             row["supported"] += 1
+        from sglang.srt.hardware_backend.cpu_kunpeng.qwen import single_decode_priority
+
+        use_hbw = not self.model_runner.is_draft_worker
+        if single_decode_priority():
+            # Target prompt and all Draft modes share the existing HBW graph
+            # backing. Large packed Prefill KV has its own placement policy.
+            use_hbw = True
+            if self.model_runner.is_draft_worker and forward_batch.forward_mode == ForwardMode.EXTEND:
+                from sglang.srt.hardware_backend.cpu_kunpeng.qwen.prefill import draft_prefill_hidden_staging
+
+                hidden = forward_batch.spec_info.hidden_states
+                staging = draft_prefill_hidden_staging(
+                    int(os.environ.get("SGLANG_KUNPENG_MAX_CUR_LEN", "4096")),
+                    self.model_runner.model_config.hidden_size,
+                )[:hidden.shape[0]]
+                staging.copy_(hidden)
+                forward_batch.spec_info.hidden_states = staging
         inputs = self._build_kunpeng_graph_inputs(forward_batch, kwargs)
         return self._graph_forward(
             forward_batch,
             inputs,
             forward_batch.forward_mode.name,
-            use_hbw=not self.model_runner.is_draft_worker,
+            use_hbw=use_hbw,
             **kwargs,
         )
 
@@ -2142,6 +2159,23 @@ class KunpengGraphRunner:
             while len(self._sglang_graph_cache) >= self._sglang_graph_max_cache:
                 self._sglang_graph_cache.popitem(last=False)
 
+            if (
+                os.environ.get("SGLANG_KUNPENG_QWEN_PREFILL_SMALL_WORKSPACE_HBM") == "1"
+                and os.environ.get("SGLANG_KUNPENG_QWEN") == "1"
+            ):
+                # Reserve fixed buffers before the first graph claims all free
+                # HBW, even if a Draft graph is captured before Target Prefill.
+                from sglang.srt.hardware_backend.cpu_kunpeng.qwen.prefill_graph import resources
+                from sglang.srt.hardware_backend.cpu_kunpeng.qwen import single_decode_priority
+
+                resources()
+                if single_decode_priority():
+                    from sglang.srt.hardware_backend.cpu_kunpeng.qwen.prefill import draft_prefill_hidden_staging
+
+                    draft_prefill_hidden_staging(
+                        int(os.environ.get("SGLANG_KUNPENG_MAX_CUR_LEN", "4096")),
+                        self.model_runner.model_config.hidden_size,
+                    )
             fixed = self._build_graph_fixed_tensors(forward_batch)
 
             provider = self._provider_for_forward()
@@ -2291,6 +2325,20 @@ class KunpengGraphRunner:
                     external_shm_pool=KunpengGraphRunner._graph_shm_tensor,
                 )
             graph.has_hidden_states = (not is_pp_output) and hidden_states is not None
+
+            # One-time placement receipt during capture, outside warmed timing.
+            if (
+                os.environ.get("SGLANG_KUNPENG_QWEN_SINGLE_DECODE_PRIORITY") == "1"
+                and int(self.model_runner.tp_rank) == 0
+                and hasattr(graph, "describe_plan")
+            ):
+                plan = graph.describe_plan()
+                logger.info(
+                    "[SingleHBWGraph] draft=%s mode=%s tokens=%d use_hbw=%s "
+                    "required_bytes=%d capacity_bytes=%d shm_required_bytes=%d",
+                    self.model_runner.is_draft_worker, forward_batch.forward_mode.name,
+                    total_tokens, use_hbw, plan[4], plan[5], plan[6],
+                )
 
             if _graph_profile_active:
                 graph.enable_profile(True)

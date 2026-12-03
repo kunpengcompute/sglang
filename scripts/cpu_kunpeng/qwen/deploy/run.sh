@@ -11,7 +11,7 @@ fi
 export DEPLOY_CONFIG
 DEPLOY_CONFIG=$(realpath "${2:-$DEPLOY_TOOLS/config.sh}")
 while IFS= read -r key; do
-  case "$key" in SGLANG_*|KUTACC_*|KUPL_*) unset "$key" ;; esac
+  case "$key" in SGLANG_*|KUTACC_*|KUPL_*|QWEN_*) unset "$key" ;; esac
 done < <(compgen -e)
 unset PYTHONHOME PYTHONPATH LD_PRELOAD
 unset DEPLOY_PAYLOAD_ROOT
@@ -20,10 +20,19 @@ unset DEPLOY_MODE CLUSTER_STATE_FILE CLUSTER_TOKEN
 unset DISAGGREGATION_MODE DISAGGREGATION_BOOTSTRAP_PORT DISAGGREGATION_IB_DEVICE
 unset TP_SIZE PP_SIZE NNODES NODE_RANK DIST_INIT_ADDR SHM_MIB
 source "$DEPLOY_CONFIG"
+if [[ "${QWEN_DEPLOY_CONFIG:-0}" == 1 ]]; then
+  source "$DEPLOY_TOOLS/tools/deployment_defaults.sh"
+fi
 mode=${DEPLOY_MODE:-single}
 if [[ "$mode" != single && "$mode" != pd ]]; then
   echo 'DEPLOY_MODE must be single or pd' >&2
   exit 2
+fi
+if [[ "${SGLANG_KUNPENG_QWEN_SINGLE_DECODE_PRIORITY:-0}" == 1 ]]; then
+  if [[ "$mode" != single || "${PP_SIZE:-1}" != 1 || "${NNODES:-1}" != 1 || "${IS_PREFILL:-1}" != 1 ]]; then
+    echo 'Qwen single Decode-priority requires single mode, PP1, one node and IS_PREFILL=1' >&2
+    exit 2
+  fi
 fi
 if [[ "$mode" == single ]]; then
   : "${SHM_MIB:?Fill SHM_MIB for a single node; PD derives it from its role quota}"

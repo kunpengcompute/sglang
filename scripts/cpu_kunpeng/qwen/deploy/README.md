@@ -4,7 +4,10 @@
 
 ## 1. 环境与配置
 
-复制 `config.example.sh` 为自己的 `config.sh`，按标题从上到下修改。示例已填本集群路径；换机器至少核对以下内容。
+选择 `config.single.sh`（单节点混合）或 `config.pd.sh`（4P+1D），共用 `config.paths.sh` 中的路径。
+配置可复制到独立目录，但这三个文件须放在一起；不要编辑只读release里的副本。
+简明使用说明、两个资源开关及五节点分工见 [DEPLOYMENT_CONFIG.md](DEPLOYMENT_CONFIG.md)。
+`config.example.sh` 保留为PD示例入口。换机器至少核对以下内容。
 
 | 配置 | 含义 |
 |---|---|

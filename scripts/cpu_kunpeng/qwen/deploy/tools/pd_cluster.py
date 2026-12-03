@@ -53,6 +53,8 @@ def role_runtime_overrides(role):
     # A narrow list of typed configuration fields, never an arbitrary env map.
     prefix = 'PD_' + role.upper() + '_'
     fields = {
+        'PACKED_KV_HBW': 'QWEN_PACKED_KV_HBW',
+        'KV_SWAP': 'QWEN_KV_SWAP',
         'SWAP_KV_IN': 'SGLANG_KUNPENG_SWAP_KV_IN',
         'QWEN_DRAFT_MIRROR_REUSE': 'SGLANG_KUNPENG_QWEN_DRAFT_MIRROR_REUSE',
         'QWEN_DRAFT_RESIDENCY_V2': 'SGLANG_KUNPENG_QWEN_DRAFT_RESIDENCY_V2',
@@ -83,7 +85,10 @@ def role_runtime_overrides(role):
         if field == 'IS_PREFILL' and value != ('1' if role == 'prefill' else '0'):
             raise ValueError(prefix + field + '与角色不匹配')
         values[target] = value
-    if role == 'prefill' and values.get('SGLANG_KUNPENG_SWAP_KV_IN') == '1':
+    if role == 'prefill' and (
+        values.get('SGLANG_KUNPENG_SWAP_KV_IN') == '1'
+        or values.get('QWEN_KV_SWAP') == '1'
+    ):
         raise ValueError('此Qwen配方仅在Decode启用GQA换入；Prefill保持SWAP_KV_IN=0')
     if role == 'prefill' and values.get('SGLANG_KUNPENG_QWEN_DRAFT_MIRROR_REUSE') == '1':
         raise ValueError('Qwen draft mirror reuse仅用于Decode；Prefill保持0')

@@ -563,10 +563,14 @@ def gqa_swap_manager():
 
 
 def prepare_gqa_swap(runner):
-    """Register each D-side target/draft pool before the first lazy capture."""
+    """Register D-side or opt-in single-node pools before the first capture."""
     global _GQA_SWAP_MANAGER
     manager = runner.kunpeng_runner.swap_mgr
-    if not manager.enable_swap_kv_in or os.environ.get("IS_PREFILL", "1") != "0":
+    from . import single_decode_priority
+
+    if not manager.enable_swap_kv_in or (
+        os.environ.get("IS_PREFILL", "1") != "0" and not single_decode_priority()
+    ):
         return
     if manager.enable_swap_expert:
         raise ValueError("Qwen GQA SDMA does not support expert swap")
