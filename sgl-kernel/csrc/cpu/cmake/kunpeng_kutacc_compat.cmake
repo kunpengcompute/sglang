@@ -32,7 +32,8 @@ if(SGLANG_KUNPENG_ALLOW_MISSING_OPTIONAL_KUTACC_APIS)
          s.mode=kutacc::attention_schedule::Mode::kSplitKV;
          s.output_coord=kutacc::attention_schedule::OutputCoord::kPosition;
          s.row_start=0; s.row_rows=-1;
-         kutacc::paged_mqa_logits_topk(q,q,w,table,lens,lens,out,s,workspace,1);")
+         kutacc::paged_mqa_logits_topk(q,q,w,table,lens,lens,out,s,workspace,1);
+         (void)kutacc::get_paged_mqa_logits_topk_workspace_size(1,1,1);")
     kunpeng_optional_kutacc_api(SGLANG_KUTACC_HAS_FULL_ALLGATHER
         cpu_kunpeng/comm/allgather.cpp
         "kutacc::kurmcl_conn_info_h c=nullptr;

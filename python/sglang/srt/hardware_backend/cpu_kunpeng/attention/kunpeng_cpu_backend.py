@@ -215,11 +215,14 @@ def kutacc_mha(
 
 
 # Shared max-sized scratch for the real indexer scoring kernel
-# (paged_mqa_logits_topk_kunpeng): n_threads * max_k_end * 8 bytes with
-# max_k_end bounded by context_len + speculative_num_draft_tokens. One
-# buffer per process -- every backend instance (including the multi-step
-# draft backends) shares it, and the tensor identity must stay stable so
-# the graph capture can register it as a fixed input.
+# (paged_mqa_logits_topk_kunpeng): kutacc sizes it as n_threads * max_k_end
+# * 8 bytes of per-thread score pairs (max_k_end bounded by context_len +
+# speculative_num_draft_tokens) plus the staged split-KV top-k selection
+# metadata for the largest served row window (sized for n_threads;
+# kTokenBalance prefill calls ignore the metadata part). One buffer per
+# process -- every backend instance (including the multi-step draft
+# backends) shares it, and the tensor identity must stay stable so the
+# graph capture can register it as a fixed input.
 _INDEXER_WORKSPACE: Optional[torch.Tensor] = None
 
 _PAGE_MASK = ~0xFFF
@@ -466,11 +469,17 @@ class KunpengCpuBackend(AttentionBackend):
         if self._nsa_enabled and not _USE_FAKE_INDEXER:
             # Max-sized scoring scratch for the real indexer: k_end <=
             # seq_lens <= context_len (+ speculative_num_draft_tokens on
-            # verify, where seq_lens carry +nv). Larger than the per-step
-            # exact bound is always safe (the kernel checks a lower bound).
-            # Registered as a graph fixed tensor by the graph runner.
+            # verify, where seq_lens carry +nv). The row window is the
+            # worker-pool size n_threads -- the largest window after the
+            # library's clamp, so the buffer is valid for every runtime
+            # decode/verify window (wider windows fall back to
+            # token-balance and need no metadata). Larger than the
+            # per-step exact bound is always safe (the kernel checks a
+            # lower bound). Registered as a graph fixed tensor by the
+            # graph runner.
             ws_bytes = torch.ops.sgl_kernel.get_paged_mqa_logits_topk_workspace_size(
-                model_config.context_len + self.speculative_num_draft_tokens
+                model_config.context_len + self.speculative_num_draft_tokens,
+                torch.ops.sgl_kernel.get_flash_attention_thread_num(),
             )
             self.indexer_workspace = _get_shared_indexer_workspace(ws_bytes)
         if self._nsa_enabled:
