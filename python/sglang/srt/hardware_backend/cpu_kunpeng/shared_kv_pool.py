@@ -39,9 +39,11 @@ What happens with a switch on:
 
 * The leader creates ONE POSIX shm segment for that pool, INTERLEAVES every
   page over the group's NUMA nodes (``MPOL_INTERLEAVE``), pre-faults all pages
-  and checks via ``/proc/self/numa_maps`` that no page escaped the group --
-  balance is not enforced, a node that runs short simply spills to its
-  neighbours -- before publishing the header's ``ready`` flag.
+  and checks via ``/proc/self/numa_maps`` that every page is resident (a page
+  without backing would raise SIGBUS when touched). Placement is best-effort:
+  a node that runs short simply spills to its neighbours, and pages outside
+  the group are accepted silently (remote bandwidth only) before publishing
+  the header's ``ready`` flag.
   Rank and NUMA node are 1:1 on 920F and the leader is the lowest rank of the
   group, so the group owns ``leader_node .. leader_node + group_size - 1``:
   rank0 / group=4 -> nodes 0-3, group=16 -> nodes 0-15. Each rank re-checks
@@ -1444,32 +1446,37 @@ def _prefault_region(shm: shared_memory.SharedMemory, total_bytes: int) -> None:
 def _verify_placement(
     shm: shared_memory.SharedMemory, layout: KvShareLayout, nodes: List[int]
 ) -> Dict[int, int]:
-    """Every page of the segment must live on one of the group's nodes.
+    """Every page of the segment must have physical backing (be resident).
 
     ``/proc/self/numa_maps`` is the only reliable way to confirm that a memory
-    policy actually took effect for the pages of an mmap'ed tmpfs file.
+    policy actually took effect for the pages of an mmap'ed tmpfs file. It is
+    used here to check residency: a page that is not resident has no physical
+    backing, and touching it later would raise SIGBUS.
 
-    Balance is deliberately NOT validated: when a node runs short the kernel
-    spills to its neighbours, so the split is naturally uneven. All that
-    matters is that no page escapes the group -- a page on someone else's node
-    is remote bandwidth for every rank of this group. The per-node split is
-    logged instead, so an operator can see what actually happened.
+    NUMA placement is deliberately NOT enforced: ``MPOL_INTERLEAVE`` is
+    best-effort, so when a node runs short the kernel spills to its neighbours.
+    A page outside the group is still a valid, resident page -- it only costs
+    remote bandwidth for the group's ranks, so it is not reported here.
     """
     pages = _numa_maps_pages(shm.name)
     total = sum(pages.values())
     if total <= 0:
         raise SharedKvPoolError(
             f"cannot find the numa_maps entry of /dev/shm/{shm.name}; cannot "
-            f"verify that the shared KV pages were placed on nodes {nodes}. "
+            f"verify that the shared KV pages are resident. "
             "Refusing to start unverified"
         )
-    outside = sum(count for node, count in pages.items() if node not in nodes)
-    if outside:
+    try:
+        page_size = os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        page_size = 4096
+    expected = (layout.total_bytes + page_size - 1) // page_size
+    if total < expected:
         raise SharedKvPoolError(
-            f"{outside} of {total} shared KV pages landed OUTSIDE the group's "
-            f"nodes {nodes}: pages per node "
-            f"{ {n: c for n, c in sorted(pages.items())} }. Every page must be "
-            "on one of the group's nodes -- refusing to start"
+            f"only {total} of {expected} shared KV pages are resident: "
+            f"{expected - total} page(s) have no physical backing, touching "
+            f"them would raise SIGBUS. pages per node "
+            f"{ {n: c for n, c in sorted(pages.items())} }"
         )
     return pages
 
