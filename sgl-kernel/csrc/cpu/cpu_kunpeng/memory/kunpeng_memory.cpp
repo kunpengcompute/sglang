@@ -57,15 +57,22 @@ public:
 };
 } // namespace
 
-at::Tensor hbw_allocator_kunpeng(int64_t size)
+at::Tensor hbw_allocator_kunpeng(int64_t size, int64_t numa_node)
 {
     TORCH_CHECK(size > 0 && size <= INT64_MAX - PAGE_SIZE, "Invalid HBW pool size");
     int64_t aligned_size = (size + PAGE_SIZE - 1) / PAGE_SIZE * PAGE_SIZE;
     int64_t num_pages = aligned_size / PAGE_SIZE;
 
-    int cpu = sched_getcpu();
-    int cpu_node = numa_node_of_cpu(cpu);
+    // Prefer the rank-local DDR node supplied by the caller (derived from the
+    // process CPU affinity).  sched_getcpu() is only a fallback: at pool
+    // creation the calling thread may still be running on any CPU, which would
+    // bind the whole HBW pool to a remote HBM node.
+    int cpu_node = (numa_node >= 0)
+                       ? static_cast<int>(numa_node)
+                       : numa_node_of_cpu(sched_getcpu());
     int hbm_node = cpu_node + 16;
+    TORCH_CHECK(hbm_node >= 0 && hbm_node < 64,
+                "HBW HBM node out of range: ", hbm_node);
     HBWAllocationPolicy allocation_policy(hbm_node);
 
     // Step 1: mmap with MAP_HUGETLB + MAP_POPULATE

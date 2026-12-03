@@ -257,7 +257,7 @@ void bf16_packed_gemm_rows_kunpeng(
     at::Tensor output);
 
 // === Memory operator definition ===
-at::Tensor hbw_allocator_kunpeng(int64_t size);
+at::Tensor hbw_allocator_kunpeng(int64_t size, int64_t numa_node);
 
 void hbw_destroy_kunpeng(at::Tensor ptr_tensor);
 
@@ -953,7 +953,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m)
     m.impl("bf16_packed_gemm_rows_kunpeng", bf16_packed_gemm_rows_kunpeng);
 
     // hbw_allocator
-    m.def("hbw_allocator_kunpeng(int size) -> Tensor");
+    m.def("hbw_allocator_kunpeng(int size, int numa_node) -> Tensor");
     m.impl("hbw_allocator_kunpeng", hbw_allocator_kunpeng);
 
     m.def("hbw_destroy_kunpeng(Tensor ptr_tensor) -> ()");

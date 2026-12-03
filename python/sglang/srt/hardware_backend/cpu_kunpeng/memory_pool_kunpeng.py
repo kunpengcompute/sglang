@@ -154,10 +154,21 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
                 getattr(storage, "index_k_scale_views", [None] * len(self.index_k_buffer))
             )
             if self.index_k_is_fp8:
-                assert all(v is not None for v in self.index_k_scale_buffer), (
+                # Skip-topk layers legitimately have no index-K buffer, so the
+                # scale list carries a None placeholder for them; only layers
+                # that own a code buffer must own a scale row.
+                missing = [
+                    i
+                    for i, (code, scale) in enumerate(
+                        zip(self.index_k_buffer, self.index_k_scale_buffer)
+                    )
+                    if code is not None and scale is None
+                ]
+                assert not missing, (
                     "SGLANG_KUNPENG_INDEXER_K_FP8=1 requires the shared "
                     "index-K segment to carry the scale region -- every rank "
-                    "of the share group must run with the same flag"
+                    "of the share group must run with the same flag "
+                    f"(layers missing scales: {missing})"
                 )
         else:
             with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):

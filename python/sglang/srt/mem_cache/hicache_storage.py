@@ -297,14 +297,18 @@ class HiCacheStorage(ABC):
         kv_layout: Optional["FlatPageLayout"],
         idx_layout: Optional["FlatPageLayout"] = None,
         idx_key_suffix: str = "@idx",
+        scale_layout: Optional["FlatPageLayout"] = None,
+        scale_key_suffix: str = "@idks",
     ) -> None:
         """Declare the shared PP page geometry used by the flat interface.
 
         Backends that keep one whole page per object (the file backend when
         ``SGLANG_HICACHE_FILE_PP_SHARED`` is on) use this to pwrite/pread only
         the slice of the current PP stage, so a PP1 and a PP16 process can
-        share one pool. The default keeps whole-page I/O, i.e. the flat
-        interface behaves exactly as before.
+        share one pool. ``idx_*`` describe the index-K code blob and
+        ``scale_*`` its fp8 ue8m0 sidecar; both are ``None`` when absent. The
+        default keeps whole-page I/O, i.e. the flat interface behaves exactly
+        as before.
         """
         pass
 
@@ -485,6 +489,10 @@ class HiCacheFile(HiCacheStorage):
         self.kv_layout: Optional[FlatPageLayout] = None
         self.idx_layout: Optional[FlatPageLayout] = None
         self.idx_key_suffix = "@idx"
+        # fp8 index-K: one ue8m0 byte per token per layer, stored beside the
+        # code blob. ``None`` keeps the legacy whole-file behavior.
+        self.scale_layout: Optional[FlatPageLayout] = None
+        self.scale_key_suffix = "@idks"
         if not os.path.exists(self.file_path) and tp_rank == 0:
             os.makedirs(self.file_path)
             logger.info(f"Created HiCacheFile storage directory at {self.file_path}")
@@ -494,17 +502,23 @@ class HiCacheFile(HiCacheStorage):
         kv_layout: Optional[FlatPageLayout],
         idx_layout: Optional[FlatPageLayout] = None,
         idx_key_suffix: str = "@idx",
+        scale_layout: Optional[FlatPageLayout] = None,
+        scale_key_suffix: str = "@idks",
     ) -> None:
         if not self.pp_shared:
             return
         self.kv_layout = kv_layout
         self.idx_layout = idx_layout
         self.idx_key_suffix = idx_key_suffix
+        self.scale_layout = scale_layout
+        self.scale_key_suffix = scale_key_suffix
 
     def _layout_for(self, key: str) -> Optional[FlatPageLayout]:
         """Page layout of one key; ``None`` means the legacy whole-file I/O."""
         if self.kv_layout is None:
             return None
+        if self.scale_layout is not None and self.scale_key_suffix in key:
+            return self.scale_layout
         if self.idx_layout is not None and self.idx_key_suffix in key:
             return self.idx_layout
         return self.kv_layout
@@ -1023,7 +1037,7 @@ class HiCacheFile(HiCacheStorage):
                             tensor_path,
                             buffer,
                             layout,
-                            markers=layout is not self.idx_layout,
+                            markers=layout is self.kv_layout,
                         )
                     )
                     continue

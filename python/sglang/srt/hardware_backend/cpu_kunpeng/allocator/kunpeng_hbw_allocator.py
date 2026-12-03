@@ -97,6 +97,14 @@ class KunpengHBWPool:
             if pool_size_bytes <= 0:
                 raise RuntimeError("SHM payload exhausts total rank budget")
             self.pool_size = pool_size_bytes
+        local_node: Optional[int] = None
+        if not (self._borrowed_shared or self._split_shared):
+            try:
+                from sglang.srt.utils.numa_utils import get_current_numa_node
+
+                local_node = get_current_numa_node()
+            except Exception:
+                local_node = None
         if self._borrowed_shared:
             if name != "default":
                 raise RuntimeError(
@@ -110,9 +118,26 @@ class KunpengHBWPool:
                 raise RuntimeError("Shared HBW window/pool budget mismatch")
             self._payload_reserved_bytes = int(info[3])
         else:
-            self._base_tensor = torch.ops.sgl_kernel.hbw_allocator_kunpeng(
-                pool_size_bytes
-            )
+            node = -1 if local_node is None else local_node
+            try:
+                self._base_tensor = torch.ops.sgl_kernel.hbw_allocator_kunpeng(
+                    pool_size_bytes, node
+                )
+            except RuntimeError as exc:
+                # Backward compatibility: an sgl-kernel built before the
+                # numa_node argument still exposes the 1-arg schema.  Keep
+                # starting, but the pool then falls back to sched_getcpu()
+                # placement until the extension is rebuilt.
+                if "argument" not in str(exc):
+                    raise
+                logger.warning(
+                    "sgl_kernel hbw_allocator_kunpeng does not accept numa_node "
+                    "yet; falling back to 1-arg call. Rebuild sgl-kernel to "
+                    "enable explicit NUMA-local HBW pool placement."
+                )
+                self._base_tensor = torch.ops.sgl_kernel.hbw_allocator_kunpeng(
+                    pool_size_bytes
+                )
         self._base_addr = self._base_tensor.data_ptr()
         if self._base_addr == 0:
             raise RuntimeError(
