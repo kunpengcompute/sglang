@@ -1,4 +1,4 @@
-# Introduction to SGLang-ops
+# Introduction to SGLang
 
 ## Latest Updates
 
@@ -6,7 +6,7 @@
 
 ## Project Introduction
 
-SGLang-ops is a performance improvement project for SGLang inference on the Kunpeng platform. It uses Python code optimization on the CPU side to reduce data transmission between the CPU and GPU, and OS-side optimization to improve throughput. This project provides optimization patches for the community SGLang 0.5.18.
+SGLang is a performance improvement project for SGLang inference on the Kunpeng platform. It uses Python code optimization on the CPU side to reduce data transmission between the CPU and GPU, and OS-side optimization to improve throughput. This project provides optimization patches for the community SGLang 0.5.18.
 
 ## Directory Structure
 
@@ -16,12 +16,12 @@ sglang/
 ├── docs
 │   ├── zh                                                                    # Chinese document directory
 │   │   ├── feature_introduction.md                                           # Feature description document
-│   │   ├── menu_sglang_ops.md                                                # Document guide
+│   │   ├── menu_sglang.md                                                # Document guide
 │   │   ├── release_notes.md                                                  # Release notes
 │   │   └── user_guide.md                                                     # User guide
 │   └── en                                                                    # English document directory
 │       ├── feature_introduction.md                                           # Feature description document
-│       ├── menu_sglang_ops.md                                                # Document guide
+│       ├── menu_sglang.md                                                # Document guide
 │       ├── release_notes.md                                                  # Release notes
 │       └── user_guide.md                                                     # User guide
 ├── LICENSE                                                                   # Apache License 2.0
@@ -32,15 +32,15 @@ sglang/
 
 ## Release Notes
 
-For details about the SGLang-ops version description, see [Release Notes](./docs/en/release_notes.md).
+For details about the SGLang version description, see [Release Notes](./docs/en/release_notes.md).
 
 ## Documents
 
 | Document Name | Description |
 | ------------ | ------------ |
-| [Release Notes](./docs/en/release_notes.md) | Provides basic information and feature updates of each SGLang-ops version. |
-| [Feature Introduction](./docs/en/feature_introduction.md) | Provides SGLang-ops optimization description. |
-| [User Guide](./docs/en/user_guide.md) | Provides SGLang-ops optimization usage description. |
+| [Release Notes](./docs/en/release_notes.md) | Provides basic information and feature updates of each SGLang version. |
+| [Feature Introduction](./docs/en/feature_introduction.md) | Provides SGLang optimization description. |
+| [User Guide](./docs/en/user_guide.md) | Provides SGLang optimization usage description. |
 
 ## Contribution Statement
 
@@ -57,4 +57,4 @@ The documents of this project are licensed under CC-BY 4.0. For details, see [LI
 
 ## Acknowledgments
 
-Thank you to everyone in the community for your PRs. We warmly welcome contributions to SGLang-ops!
+Thank you to everyone in the community for your PRs. We warmly welcome contributions to SGLang!
