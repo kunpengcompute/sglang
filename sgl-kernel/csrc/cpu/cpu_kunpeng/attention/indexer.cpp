@@ -121,15 +121,26 @@ void paged_mqa_logits_topk_kunpeng(at::Tensor q, at::Tensor cur_kv_cache,
 #endif
 }
 
-// Workspace bytes for paged_mqa_logits_topk_kunpeng: one (fp32 score, int id)
-// pair (8 bytes) per visible KV position per worker thread. max_k_end is an
-// upper bound of the visible KV count of any query row (seq_lens[b] for the
-// bfloat16 uncompressed path).
-int64_t get_paged_mqa_logits_topk_workspace_size(int64_t max_k_end)
+// Workspace bytes for paged_mqa_logits_topk_kunpeng, sized by kutacc: one
+// (fp32 score, int id) pair (8 bytes) per visible KV position per worker
+// thread (n_threads * max_k_end pairs; max_k_end is an upper bound of the
+// visible KV count of any query row, seq_lens[b] for the bfloat16
+// uncompressed path) plus -- for kSplitKV calls whose scored row window has
+// row_rows <= n_threads -- the staged top-k selection metadata the split-KV
+// pipeline keeps in front of the score slots (kTokenBalance calls ignore
+// the metadata part). row_rows is the largest scored row window the buffer
+// will serve; the library clamps it to n_threads, so pass the worker-pool
+// size for a max-size scratch shared across arbitrary runtime windows
+// (wider windows fall back to token balance and need no metadata).
+int64_t get_paged_mqa_logits_topk_workspace_size(int64_t max_k_end, int64_t row_rows)
 {
 #if SGLANG_KUTACC_HAS_DSA_INDEXER
     TORCH_CHECK(max_k_end > 0, "max_k_end must be positive, got ", max_k_end);
-    return kutacc::get_thread_num() * max_k_end * 8;
+    TORCH_CHECK(row_rows > 0, "row_rows (largest scored row window the buffer serves; "
+                "pass the worker-pool size for a max-size buffer) must be positive, got ",
+                row_rows);
+    return kutacc::get_paged_mqa_logits_topk_workspace_size(
+        kutacc::get_thread_num(), max_k_end, row_rows);
 
 #else
     TORCH_CHECK(false, "This KuTACC build does not provide SGLANG_KUTACC_HAS_DSA_INDEXER; install a matching KuTACC release to use get_paged_mqa_logits_topk_workspace_size");

@@ -408,7 +408,11 @@ def _run_kutacc_topk(q, kv, weight, bt, sl, cl, tk, output_coord,
                      mode=0, row_start=0, row_rows=-1):
     out = torch.full((q.shape[0], tk), -1, dtype=torch.int32)
     max_k_end = int(sl.max())
-    ws_bytes = int(_sgl_kernel.get_paged_mqa_logits_topk_workspace_size(max_k_end))
+    # Size the workspace for exactly the served row window: the explicit
+    # window, else the full effective row stream (sum of cur_lens) --
+    # per-thread score pairs plus the split-KV staged selection metadata.
+    window = row_rows if row_rows > 0 else int(cl.sum())
+    ws_bytes = int(_sgl_kernel.get_paged_mqa_logits_topk_workspace_size(max_k_end, window))
     workspace = torch.empty(ws_bytes, dtype=torch.uint8)
     _sgl_kernel.paged_mqa_logits_topk_kunpeng(
         q, kv, weight, bt, sl, cl, out, workspace, tk, output_coord,
@@ -1381,9 +1385,13 @@ def test_sparse_prefill_matches_reference():
 def test_workspace_helpers():
     """Workspace-size helpers must match their documented byte contracts.
 
-    The paged_mqa_logits_topk contract is always checked; the MHA sparse
-    prefill helper is only checked when its operator exists (absent on the
-    glm5 absorbed-prefill branch).
+    The paged_mqa_logits_topk helper is checked against its kutacc.h
+    contract: n_threads * max_k_end * 8 bytes of per-thread (fp32 score,
+    int id) pairs plus the staged split-KV top-k selection metadata,
+    which is nonzero even for a 1-row window, grows with the served row
+    window and clamps at n_threads (kTokenBalance calls ignore it). The
+    MHA sparse prefill helper is only checked when its operator exists
+    (absent on the glm5 absorbed-prefill branch).
     """
     if _sgl_kernel is None:
         print("  [skip] sgl_kernel not available (workspace helpers)")
@@ -1391,8 +1399,18 @@ def test_workspace_helpers():
     n = int(torch.ops.sgl_kernel.get_flash_attention_thread_num())
     assert n > 0
     for max_k_end in (1, 1234):
-        # n_threads * max_k_end * sizeof(pair<float,int>) (8 bytes)
-        assert int(_sgl_kernel.get_paged_mqa_logits_topk_workspace_size(max_k_end)) == n * max_k_end * 8
+        base = n * max_k_end * 8  # per-thread (fp32 score, int id) pairs
+        assert int(
+            _sgl_kernel.get_paged_mqa_logits_topk_workspace_size(max_k_end, 1)
+        ) > base
+        assert (
+            _sgl_kernel.get_paged_mqa_logits_topk_workspace_size(max_k_end, min(2, n))
+            >= _sgl_kernel.get_paged_mqa_logits_topk_workspace_size(max_k_end, 1)
+        )
+        assert (
+            _sgl_kernel.get_paged_mqa_logits_topk_workspace_size(max_k_end, n)
+            == _sgl_kernel.get_paged_mqa_logits_topk_workspace_size(max_k_end, 3 * n)
+        )
     if not hasattr(_sgl_kernel, "flash_attention_sparse_prefill_workspace_size_kunpeng"):
         print("  [skip] sparse-prefill workspace helper not available")
         return
@@ -2188,10 +2206,12 @@ def test_m_fp8_golden_matches_naive():
 
 
 def _run_kutacc_fp8_topk(q, codes, k_scale, weight, bt, sl, cl, tk, output_coord,
-                        mode=0, row_start=0, row_rows=-1):
+                         mode=0, row_start=0, row_rows=-1):
     out = torch.full((q.shape[0], tk), -1, dtype=torch.int32)
     max_k_end = int(sl.max())
-    ws_bytes = int(_sgl_kernel.get_paged_mqa_logits_topk_workspace_size(max_k_end))
+    # Same window-exact sizing contract as the bf16 helper.
+    window = row_rows if row_rows > 0 else int(cl.sum())
+    ws_bytes = int(_sgl_kernel.get_paged_mqa_logits_topk_workspace_size(max_k_end, window))
     workspace = torch.empty(ws_bytes, dtype=torch.uint8)
     _sgl_kernel.paged_mqa_logits_topk_fp8_kunpeng(
         q, codes, k_scale, weight, bt, sl, cl, out, workspace, tk,

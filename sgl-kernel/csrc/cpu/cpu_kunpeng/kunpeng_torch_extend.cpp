@@ -167,7 +167,7 @@ void paged_mqa_logits_topk_kunpeng(at::Tensor q, at::Tensor cur_kv_cache,
                                    int64_t topk, int64_t output_coord,
                                    int64_t mode, int64_t row_start,
                                    int64_t row_rows);
-int64_t get_paged_mqa_logits_topk_workspace_size(int64_t max_k_end);
+int64_t get_paged_mqa_logits_topk_workspace_size(int64_t max_k_end, int64_t row_rows);
 
 // DSA indexer scoring kernel (kutacc adapter, fp8 e4m3 index-K cache) and
 // the store-side bf16 -> e4m3 + per-slot scale quantization: see
@@ -802,7 +802,12 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m)
         "Tensor(a!) output, Tensor workspace, int topk, int output_coord, "
         "int mode, int row_start, int row_rows) -> ()");
     m.impl("paged_mqa_logits_topk_kunpeng", paged_mqa_logits_topk_kunpeng);
-    m.def("get_paged_mqa_logits_topk_workspace_size(int max_k_end) -> int");
+    // Workspace bytes for paged_mqa_logits_topk_kunpeng (kutacc sizes it):
+    // per-thread score pairs plus the staged split-KV top-k selection
+    // metadata for the largest scored row window the buffer will serve
+    // (row_rows, clamped to n_threads; kTokenBalance calls ignore the
+    // metadata part -- pass the worker-pool size for a max-size buffer).
+    m.def("get_paged_mqa_logits_topk_workspace_size(int max_k_end, int row_rows) -> int");
     m.impl("get_paged_mqa_logits_topk_workspace_size", get_paged_mqa_logits_topk_workspace_size);
 
     // DSA indexer scoring kernel (kutacc adapter, fp8 e4m3 index-K cache).
