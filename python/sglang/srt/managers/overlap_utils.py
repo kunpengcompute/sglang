@@ -150,6 +150,24 @@ class FutureMap:
             if spec_need_hidden_states():
                 draft_input.hidden_states = self.hidden_states_buf[indices]
 
+    def resolve_future_tensor(self, input_ids: torch.Tensor):
+        """Resolve future indices in-place on the given input_ids tensor.
+
+        Unlike :meth:`resolve_future` (which operates on
+        ``batch.input_ids`` before padding), this method operates on an
+        already-padded ``forward_batch.input_ids`` tensor. Padding positions
+        are filled with 0 (>= 0), so ``_resolve_future_token_ids`` leaves
+        them unchanged — only the negative future indices are replaced with
+        actual token ids.
+
+        This enables the Kunpeng async overlap optimization: data prep
+        (including ``prepare_mlp_sync_batch`` padding) can run on the main
+        thread before the sample result is available, and the future
+        resolution is deferred to just before the async graph submit.
+        """
+        if self.spec_algo.is_none():
+            _resolve_future_token_ids(input_ids, self.token_ids_buf)
+
     def is_empty_slice(self, s: slice) -> bool:
         start, stop, step = s.indices(self.future_buffer_len)
         if step > 0:

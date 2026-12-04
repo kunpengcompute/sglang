@@ -2427,6 +2427,23 @@ def launch_server(
     1. The HTTP server, Engine, and TokenizerManager all run in the main process.
     2. Inter-process communication is done through IPC (each process uses a different port) via the ZMQ library.
     """
+    # The HTTP/tokenizer process never runs model kernels, but its CPU torch
+    # intra-op pool defaults to the machine's core count (607 on a 920F NUMA
+    # node) and spawns that many native threads on the first parallel op. On
+    # the kupl/native-parallel torch build OMP_NUM_THREADS does not cap it, and
+    # the cpu_affinity binding below only rebinds the calling thread, so those
+    # pool threads would stay on 0..N-1 and preempt the scheduler. Limit this
+    # process to one thread; the scheduler subprocess sets its own count.
+    import torch
+
+    torch.set_num_threads(1)
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        # The inter-op pool was already initialised; the intra-op limit above
+        # is the one that would have created the per-core pool.
+        pass
+
     # Bind the main process (HTTP server + tokenizer) away from the scheduler
     # main thread's core (*38+17) so tokenizer work cannot preempt it.  Kept
     # in this add-data module (not the pyinstall entry script) so changes take

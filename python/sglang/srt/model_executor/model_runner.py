@@ -316,6 +316,58 @@ class ModelRunnerOutput:
     routed_experts_output: Optional[RoutedExpertsOutput] = None
 
 
+class _PendingForwardDecodeOutput:
+    """Pending handle for async graph forward (submit→wait, no async sample).
+
+    Returned by ``ModelRunner.submit_decode_forward`` under Kunpeng overlap
+    scheduling for decode/idle graph batches. The run is submitted to a
+    kupl worker via ``Graph::submit``; the scheduler calls :meth:`wait`
+    (before sample) to get the ``ModelRunnerOutput``.
+
+    When the graph runner fell back to the eager path for this batch
+    (``_graph_supports_forward`` veto), ``_pending`` holds the already
+    computed sync output instead of a pending handle.
+    """
+
+    def __init__(
+        self,
+        model_runner: "ModelRunner",
+        forward_batch: ForwardBatch,
+        pending,
+    ):
+        self._mr = model_runner
+        self._forward_batch = forward_batch
+        self._pending = pending
+        self._waited = False
+
+    def wait(self) -> "ModelRunnerOutput":
+        if self._waited:
+            raise RuntimeError("_PendingForwardDecodeOutput.wait() called twice")
+        self._waited = True
+        ret = self._pending.wait() if hasattr(self._pending, "wait") else self._pending
+        # ret: PPProxyTensors or (logits, hidden_states) tuple (graph path)
+        #      or LogitsProcessorOutput (eager fallback, already normalized)
+        if isinstance(ret, tuple):
+            logits, hidden_states = ret
+            ret = LogitsProcessorOutput(
+                next_token_logits=logits, hidden_states=hidden_states
+            )
+        if (
+            self._forward_batch.global_num_tokens_cpu is not None
+            and self._mr.pp_group.is_last_rank
+        ):
+            self._forward_batch.post_forward_mlp_sync_batch(ret)
+        return ModelRunnerOutput(logits_output=ret, can_run_graph=True)
+
+    def __del__(self):
+        # Drain any in-flight run eagerly to keep the single-in-flight invariant.
+        if not self._waited:
+            try:
+                self.wait()
+            except Exception:
+                pass
+
+
 class ModelRunner(ModelRunnerKVCacheMixin):
     """ModelRunner runs the forward passes of the models."""
 
@@ -3344,6 +3396,65 @@ class ModelRunner(ModelRunnerKVCacheMixin):
                         )
 
         return output
+
+    def prepare_decode_forward(self, forward_batch: ForwardBatch):
+        """Phase 1 of Kunpeng async overlap: prepare metadata before sample.
+
+        Calls prepare_mlp_sync_batch (pads input_ids/seq_lens/etc.) and
+        init_forward_metadata (builds block_table). These do not need the
+        actual token IDs — input_ids still holds negative future indices
+        which are resolved later in submit_decode_forward().
+
+        Mirrors the metadata prep that replay()'s decode/idle branch (and
+        _forward_raw) would otherwise do inside forward, so the submit phase
+        can pass ``skip_attn_backend_init=True``.
+        """
+        if forward_batch.global_num_tokens_cpu is not None:
+            forward_batch.prepare_mlp_sync_batch(self)
+        if hasattr(self.model, "prepare_forward_batch"):
+            self.model.prepare_forward_batch(forward_batch)
+        # Precompute SWA cache location (mirrors _forward_raw).
+        if forward_batch.out_cache_loc_swa is not None:
+            self.token_to_kv_pool.set_swa_loc(forward_batch.out_cache_loc_swa)
+        # Skip init_forward_metadata for idle batches with no requests
+        # (matches replay()'s idle branch: batch_size > 0 check).
+        if not forward_batch.forward_mode.is_idle() or forward_batch.batch_size > 0:
+            # Honor a per-step backend switch (multi-step MTP chain drafts
+            # pre-init forward_batch.attn_backend); otherwise init the default.
+            attn_backend = (
+                getattr(forward_batch, "attn_backend", None) or self.attn_backend
+            )
+            if hasattr(attn_backend, "_switch_decode_meta"):
+                # Kunpeng overlap: flip to the other decode-meta buffer so the
+                # worker (still reading the previous buffer for the in-flight
+                # forward) is not affected by in-place modifications.
+                attn_backend._switch_decode_meta()
+            attn_backend.init_forward_metadata(forward_batch)
+
+    def submit_decode_forward(
+        self, forward_batch: ForwardBatch
+    ) -> "_PendingForwardDecodeOutput":
+        """Phase 2 of Kunpeng async overlap: submit graph after sample.
+
+        resolve_future_tensor must have been called before this to fill in
+        the actual token IDs. Builds graph inputs and submits the run to a
+        kupl worker (no GIL). When the graph runner vetoes this batch
+        (eager fallback), a sync output is returned instead and wait()
+        degenerates to a passthrough.
+        """
+        # Same EP-domain sync as _forward_raw: happens before dispatching to
+        # the worker (no-op for tp1 dense without MoE comm).
+        if _is_cpu_920f:
+            kunpeng_forward_count_inc()
+            if self.kunpeng_runner.is_graph_active():
+                with pp_span("moe_comm_barrier"):
+                    torch.ops.sgl_kernel.moe_comm_barrier_kunpeng()
+        pending = self.kunpeng_runner.replay(
+            forward_batch,
+            skip_attn_backend_init=True,  # metadata was prepared in phase 1
+            async_submit=True,
+        )
+        return _PendingForwardDecodeOutput(self, forward_batch, pending)
 
     def _forward_raw(
         self,

@@ -32,6 +32,9 @@ extern "C" int qwen36_gqa_decode_bf16_parallel_with_workspace(const uint16_t *, 
                                                               uint16_t *, float *, int64_t, int64_t,
                                                               int64_t, int64_t, float, float *,
                                                               int64_t);
+extern "C" int qwen36_gqa_decode_dense_bf16_with_workspace(
+    const uint16_t *, const uint16_t *, const uint16_t *, const int32_t *, uint16_t *, float *,
+    int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, float *, int64_t);
 static std::atomic<uint64_t> conv_calls{0}, gqa_calls{0};
 extern "C" int qwen36_attention_qkv_layout_bf16(const uint16_t *, uint16_t *, uint16_t *,
                                                 uint16_t *, uint16_t *, int64_t, int64_t);
@@ -39,6 +42,10 @@ extern "C" int qwen36_attention_qknorm_rope_bf16(const uint16_t *, const uint16_
                                                  const uint16_t *, const uint16_t *,
                                                  const uint16_t *, const int64_t *, uint16_t *,
                                                  uint16_t *, int64_t, int64_t, float, int64_t);
+extern "C" int qwen36_attention_qknorm_rope_dense_bf16(
+    const uint16_t *, const uint16_t *, const uint16_t *, const uint16_t *, const uint16_t *,
+    const int64_t *, uint16_t *, uint16_t *, int64_t, int64_t, int64_t, int64_t, int64_t,
+    int64_t, int64_t, int64_t, float, int64_t);
 
 extern "C" int qwen36_attention_qknorm_mrope_bf16(
     const uint16_t *, const uint16_t *, const uint16_t *, const uint16_t *,
@@ -109,6 +116,38 @@ extern "C" void qwen_graph_rope_dispatch(std::vector<at::Tensor> &t,
         t[4].size(0), static_cast<float>(std::get<double>(s[0])), std::get<int64_t>(s[1]),
         effective_axes, section_t, section_h, section_w, interleaved);
     TORCH_CHECK(rc == 0, "QKNorm RoPE kernel error ", rc);
+}
+
+extern "C" void qwen_graph_qknorm_rope_dense_dispatch(std::vector<at::Tensor> &t,
+                                                      const std::vector<ScalarArg> &s) {
+    TORCH_CHECK(t.size() == 8 && s.size() == 6, "Dense QKNorm RoPE graph ABI");
+    for (int i : {0, 1})
+        TORCH_CHECK(t[i].device().is_cpu() && t[i].scalar_type() == at::kBFloat16 &&
+                        t[i].dim() == 2 && t[i].stride(1) == 1,
+                    "Dense QKNorm RoPE requires a 2D BF16 q/k view with unit head stride");
+    for (int i : {2, 3, 4, 6, 7})
+        check(t[i], at::kBFloat16);
+    check(t[5], at::kLong);
+    const auto rows = t[0].size(0);
+    const auto query_heads = std::get<int64_t>(s[0]);
+    const auto key_heads = std::get<int64_t>(s[1]);
+    const auto head_dim = std::get<int64_t>(s[2]);
+    const auto rotary_dim = std::get<int64_t>(s[3]);
+    TORCH_CHECK(rows > 0 && t[0].dim() == 2 && t[1].dim() == 2 &&
+                    t[0].size(1) == query_heads * head_dim &&
+                    t[1].size(1) == key_heads * head_dim && t[5].numel() == rows &&
+                    t[4].dim() == 2 && t[4].size(1) == rotary_dim &&
+                    t[6].sizes() == t[0].sizes() && t[7].sizes() == t[1].sizes(),
+                "Dense QKNorm RoPE shapes");
+    auto *pos = static_cast<const int64_t *>(t[5].data_ptr());
+    for (int64_t row = 0; row < rows; ++row)
+        TORCH_CHECK(pos[row] >= 0 && pos[row] < t[4].size(0),
+                    "Dense RoPE position out of range");
+    auto rc = qwen36_attention_qknorm_rope_dense_bf16(
+        bf(t[0]), bf(t[1]), bf(t[2]), bf(t[3]), bf(t[4]), pos, bf_out(t[6]), bf_out(t[7]),
+        rows, t[4].size(0), t[0].stride(0), t[1].stride(0), query_heads, key_heads, head_dim,
+        rotary_dim, static_cast<float>(std::get<double>(s[4])), std::get<int64_t>(s[5]));
+    TORCH_CHECK(rc == 0, "Dense QKNorm RoPE kernel error ", rc);
 }
 
 extern "C" void qwen_graph_gdn_dispatch(std::vector<at::Tensor> &t,
@@ -296,11 +335,15 @@ extern "C" void qwen_graph_gqa_dispatch(std::vector<at::Tensor> &t,
     TORCH_CHECK(t[0].dim() == 3 && t[1].dim() == 3 && t[2].sizes() == t[1].sizes() &&
                     t[3].dim() == 2,
                 "GQA graph ranks");
-    auto batch = t[0].size(0), heads = t[0].size(1), capacity = t[3].size(1), slots = t[1].size(0);
-    TORCH_CHECK(batch > 0 && batch <= qwen_graph_limits::decode_tokens && (heads == 2 || heads == 6) && t[0].size(2) == 256 &&
-                    t[1].size(1) == 1 && t[1].size(2) == 256 && t[4].numel() == batch &&
-                    t[5].numel() == batch && t[6].sizes() == t[0].sizes() && t[7].dim() == 1 &&
-                    t[7].numel() >= heads * (capacity + 256),
+    auto batch = t[0].size(0), heads = t[0].size(1), dim = t[0].size(2),
+         capacity = t[3].size(1), slots = t[1].size(0);
+    const auto kv_heads = t[1].size(1);
+    const bool dense = !(heads == 2 || heads == 6) || dim != 256 || kv_heads != 1;
+    TORCH_CHECK(batch > 0 && batch <= qwen_graph_limits::decode_tokens && heads > 0 &&
+                    dim > 0 && dim % 64 == 0 && kv_heads > 0 && heads % kv_heads == 0 &&
+                    t[1].size(2) == dim && t[4].numel() == batch && t[5].numel() == batch &&
+                    t[6].sizes() == t[0].sizes() && t[7].dim() == 1 &&
+                    t[7].numel() >= heads * (capacity + dim),
                 "GQA graph shapes");
     const uintptr_t scratch_begin = reinterpret_cast<uintptr_t>(t[7].data_ptr());
     const uintptr_t scratch_end = scratch_begin + t[7].numel() * t[7].element_size();
@@ -319,12 +362,23 @@ extern "C" void qwen_graph_gqa_dispatch(std::vector<at::Tensor> &t,
         const auto *indices = table + req * capacity;
         for (int64_t j = 0; j < len; ++j)
             TORCH_CHECK(indices[j] >= 0 && indices[j] < slots, "GQA graph KV slot out of bounds");
-        auto fn = len >= 384 ? qwen36_gqa_decode_bf16_parallel_with_workspace
-                             : qwen36_gqa_decode_bf16_serial_with_workspace;
-        int rc = fn(bf(t[0]) + row * heads * 256, bf(t[1]), bf(t[2]), indices,
-                    bf_out(t[6]) + row * heads * 256, static_cast<float *>(t[7].data_ptr()), len,
-                    slots, heads, 256, static_cast<float>(std::get<double>(s[0])),
-                    static_cast<float *>(t[7].data_ptr()) + heads * capacity, heads * 256);
+        int rc;
+        if (dense) {
+            rc = qwen36_gqa_decode_dense_bf16_with_workspace(
+                bf(t[0]) + row * heads * dim, bf(t[1]), bf(t[2]), indices,
+                bf_out(t[6]) + row * heads * dim,
+                static_cast<float *>(t[7].data_ptr()), len, slots, heads, kv_heads, dim,
+                t[1].stride(0), static_cast<float>(std::get<double>(s[0])),
+                static_cast<float *>(t[7].data_ptr()) + heads * capacity, heads * dim);
+        } else {
+            auto fn = len >= 384 ? qwen36_gqa_decode_bf16_parallel_with_workspace
+                                 : qwen36_gqa_decode_bf16_serial_with_workspace;
+            rc = fn(bf(t[0]) + row * heads * dim, bf(t[1]), bf(t[2]), indices,
+                    bf_out(t[6]) + row * heads * dim,
+                    static_cast<float *>(t[7].data_ptr()), len, slots, heads, dim,
+                    static_cast<float>(std::get<double>(s[0])),
+                    static_cast<float *>(t[7].data_ptr()) + heads * capacity, heads * dim);
+        }
         TORCH_CHECK(rc == 0, "GQA graph native failure: ", rc);
     }
     ++gqa_calls;

@@ -100,6 +100,13 @@ void bf16_gemm_pack_kunpeng(at::Tensor input, at::Tensor out, int64_t split_r, i
 void bf16_packed_gemm_kunpeng(at::Tensor input, at::Tensor weight, at::Tensor output, at::Tensor workspace,
                               int64_t num_threads);
 
+// Explicit-tiling entry used by the decode tiling autotuner; not a runtime op.
+void bf16_packed_gemm_tiled_kunpeng(at::Tensor input, at::Tensor weight, at::Tensor output, at::Tensor workspace,
+                                    int64_t tile_m, int64_t tile_n, int64_t tile_k);
+
+// KuPL-pool cache flush used by the same autotuner; not a runtime op.
+void cache_flush_kunpeng(at::Tensor buffer);
+
 void bf16_packed_gemm_f32_kunpeng(at::Tensor input, at::Tensor weight, at::Tensor output, at::Tensor workspace,
                                   int64_t num_threads);
 
@@ -674,6 +681,16 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m)
         "bf16_packed_gemm_kunpeng(Tensor input, Tensor weight, Tensor(a!) output, Tensor workspace, int num_threads) "
         "-> ()");
     m.impl("bf16_packed_gemm_kunpeng", bf16_packed_gemm_kunpeng);
+
+    // bgemm with caller-provided tiling (decode tiling autotuner only)
+    m.def(
+        "bf16_packed_gemm_tiled_kunpeng(Tensor input, Tensor weight, Tensor(a!) output, Tensor workspace, "
+        "int tile_m, int tile_n, int tile_k) -> ()");
+    m.impl("bf16_packed_gemm_tiled_kunpeng", bf16_packed_gemm_tiled_kunpeng);
+
+    // KuPL-pool L2/L3 flush for the decode tiling autotuner
+    m.def("cache_flush_kunpeng(Tensor buffer) -> ()");
+    m.impl("cache_flush_kunpeng", cache_flush_kunpeng);
 
     // bgemm, fp32 output (fp32 K-split partials + fp32 store)
     m.def(

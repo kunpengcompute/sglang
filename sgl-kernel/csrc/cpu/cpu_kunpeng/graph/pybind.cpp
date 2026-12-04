@@ -221,6 +221,15 @@ void init_graph_cpp(py::module& m)
             py::gil_scoped_release release;
             return self.run(inputs);
         }, py::arg("inputs"))
+        .def("submit", [](Graph &self, const std::vector<torch::Tensor> &inputs) {
+            py::gil_scoped_release release;
+            self.submit(inputs);
+        }, py::arg("inputs"))
+        .def("wait", [](Graph &self) {
+            py::gil_scoped_release release;
+            return self.wait();
+        })
+        .def("get_worker_timestamps", &Graph::get_worker_timestamps)
         .def("set_fixed", &Graph::set_fixed)
         .def("describe_plan", &Graph::describe_plan)
         .def("enable_profile", &Graph::enable_profile)

@@ -119,7 +119,9 @@ endif()
 set(KUTACC_LIB "$ENV{KUTACC_LIB}/libkutacc.so")
 set(KUTACC_INCLUDE "$ENV{KUTACC_INCLUDE}")
 Python_add_library(common_ops MODULE USE_SABI ${SKBUILD_SABI_VERSION} WITH_SOABI ${SOURCES})
-target_link_libraries(common_ops PRIVATE ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIB} ${NUMA_LIB} ${KUTACC_LIB})
+# "kupl" links libkupl for Graph::submit/wait (graph_async.cpp): the async
+# graph run is dispatched to a kupl worker executor without the GIL.
+target_link_libraries(common_ops PRIVATE ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIB} ${NUMA_LIB} ${KUTACC_LIB} kupl)
 target_include_directories(common_ops PRIVATE ${TORCH_INCLUDE_DIRS} ${KUTACC_INCLUDE})
 
 install(TARGETS common_ops

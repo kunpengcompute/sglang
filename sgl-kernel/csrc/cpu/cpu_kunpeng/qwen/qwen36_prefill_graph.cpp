@@ -183,13 +183,24 @@ void validate_prefill_kv(std::vector<at::Tensor> &t, int64_t m, int64_t slots,
     if (!write_cache) return;
     // Only the live prefix is stored; the padding tail carries the -1 skip
     // sentinel that set_kv_buffer_kunpeng never writes.
+    //
+    // The readers are hoisted out of the row loops: this check runs for every
+    // layer of a captured graph, and integer() would re-validate the tensor
+    // (device, contiguity, dtype) on each of the ~live rows.
+    const auto out_loc = t[6].data_ptr();
+    const auto out_loc_i32 = t[6].scalar_type() == at::kInt;
+    auto slot_at = [out_loc, out_loc_i32](int64_t row) -> int64_t {
+        return out_loc_i32 ? static_cast<const int32_t *>(out_loc)[row]
+                           : static_cast<const int64_t *>(out_loc)[row];
+    };
     int64_t live = 0;
     for (int64_t batch = 0; batch < batches; ++batch)
         live += integer(t[4], batch);
     TORCH_CHECK(live <= m, "Prefill KV live coverage exceeds the token count");
     std::unordered_set<int64_t> written;
+    written.reserve(live);
     for (int64_t row = 0; row < live; ++row) {
-        const auto slot = integer(t[6], row);
+        const auto slot = slot_at(row);
         TORCH_CHECK(slot >= 0 && slot < slots && written.insert(slot).second,
                     "Prefill KV writes require unique valid output locations");
     }
@@ -201,7 +212,7 @@ void validate_prefill_kv(std::vector<at::Tensor> &t, int64_t m, int64_t slots,
             TORCH_CHECK(written.count(indices[row]) == 0,
                         "Prefill KV write would overwrite a request's live prefix");
         for (int64_t row = 0; row < count; ++row)
-            TORCH_CHECK(indices[prefix + row] == integer(t[6], start + row),
+            TORCH_CHECK(indices[prefix + row] == slot_at(start + row),
                         "Prefill KV output locations disagree with request table");
     }
 }
@@ -359,13 +370,16 @@ void shared(std::vector<at::Tensor> &t, double scale, bool metadata_validated = 
         check(t[i], at::kBFloat16);
     check(t[3], at::kInt);
     check(t[14], at::kByte);
-    TORCH_CHECK(t[0].dim() == 3 && t[0].size(1) == 2 && t[0].size(2) == 256 && t[0].size(0) > 0 &&
+    TORCH_CHECK(t[0].dim() == 3 && t[0].size(1) > 0 && t[0].size(2) > 0 &&
+                    t[0].size(2) % 64 == 0 && t[0].size(0) > 0 &&
                     t[0].size(0) <= 4096 && t[9].sizes() == t[0].sizes(),
                 "Shared prefill query/output shape");
     const auto m = t[0].size(0), dim = t[0].size(2), heads = t[0].size(1);
-    TORCH_CHECK(t[1].dim() == 3 && t[1].size(1) == 1 && t[1].size(2) == dim &&
+    TORCH_CHECK(t[1].dim() == 3 && t[1].size(1) > 0 && t[1].size(2) == dim &&
                     t[2].sizes() == t[1].sizes(),
                 "Shared prefill KV shape");
+    const auto kv_heads = t[1].size(1);
+    TORCH_CHECK(heads % kv_heads == 0, "Shared prefill GQA grouping");
     TORCH_CHECK(t[11].dim() == 3 && t[11].size(1) == heads && t[11].size(2) == dim &&
                     t[12].sizes() == t[11].sizes(),
                 "Shared prefill packed buffers");
@@ -395,12 +409,16 @@ void shared(std::vector<at::Tensor> &t, double scale, bool metadata_validated = 
     for (int64_t batch = 0; batch < batches; ++batch) {
         const auto req = integer(t[4], batch), length = integer(t[5], batch);
         const auto count = integer(t[7], batch), start = integer(t[8], batch);
-        // The existing gather/attention arithmetic is unchanged. Workspace
-        // is shared sequentially; only live query/output slices are copied.
-        std::memcpy(t[10].data_ptr(), t[0].select(0, start).data_ptr(), count * heads * dim * 2);
-        qwen_prefill_flash_shared_gather(t[10], t[1], t[2],
-            t[3].select(0, req).narrow(0, 0, length), t[13], t[11], t[12], t[14], count, scale);
-        std::memcpy(t[9].select(0, start).data_ptr(), t[13].data_ptr(), count * heads * dim * 2);
+        // Bind the live segment as views instead of copying it into qbuf/outbuf:
+        // a dim-0 narrow of the contiguous q/out tensors is itself contiguous,
+        // and the attention kernel only touches the `count` live rows. This
+        // removes two single-threaded staging copies per segment
+        // (count * heads * dim * 2 bytes each) that the op used to pay.
+        qwen_prefill_flash_shared_gather(
+            t[0].narrow(0, start, count), t[1], t[2],
+            t[3].select(0, req).narrow(0, 0, length),
+            t[9].narrow(0, start, count), t[11], t[12], t[14], count,
+            scale);
         covered += count;
     }
     // Only the live prefix [0, covered) was produced by the segments; zero

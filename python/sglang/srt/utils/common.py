@@ -335,15 +335,37 @@ def kunpeng_forward_count() -> int:
     return _kunpeng_forward_count
 
 
+def kunpeng_extend_pad_step() -> int:
+    """EXTEND padding bucket size in tokens, or 0 to disable step mode.
+
+    ``SGLANG_KUNPENG_EXTEND_PAD_STEP`` is the number of tokens per bucket:
+    every EXTEND batch is rounded up to a multiple of it (step 75 -> 75, 150,
+    ..., 750). That keeps the graph count low without the large jump a
+    power-of-two bucket adds (e.g. 750 -> 1024). Pick a step that divides the
+    reference width (e.g. 512 with step 64) so a full-size request lands
+    exactly on a bucket.
+    """
+    if not is_cpu_920f():
+        return 0
+    try:
+        step = int(os.environ.get("SGLANG_KUNPENG_EXTEND_PAD_STEP", "0"))
+    except ValueError:
+        return 0
+    if step <= 0:
+        return 0
+    return step
+
+
 def is_kunpeng_extend_pad() -> bool:
-    # Power-of-2 EXTEND padding must apply in BOTH graph and eager paths so
-    # that a graph run and a graph-disabled run pad tokens identically
-    # (kernels must be row-count invariant; equalizing pad rows keeps the
-    # graph-vs-eager comparison free of the pad-count variable). It must NOT
-    # be gated on is_kunpeng_graph_capture().
-    return (
-        is_cpu_920f()
-        and os.environ.get("SGLANG_KUNPENG_EXTEND_POWER_2_PADDING", "0") == "1"
+    # EXTEND padding must apply in BOTH graph and eager paths so that a graph
+    # run and a graph-disabled run pad tokens identically (kernels must be
+    # row-count invariant; equalizing pad rows keeps the graph-vs-eager
+    # comparison free of the pad-count variable). It must NOT be gated on
+    # is_kunpeng_graph_capture(). Two bucket policies share this switch: step
+    # mode (SGLANG_KUNPENG_EXTEND_PAD_STEP) and the legacy power-of-two mode.
+    return is_cpu_920f() and (
+        os.environ.get("SGLANG_KUNPENG_EXTEND_POWER_2_PADDING", "0") == "1"
+        or kunpeng_extend_pad_step() > 0
     )
 
 

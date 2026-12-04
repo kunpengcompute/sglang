@@ -84,8 +84,16 @@ std::vector<int64_t> get_divisors(int64_t x, int64_t align)
 void init_tiling_impl()
 {
     std::call_once(g_init_tiling_once, []() {
-        bool is_prefill = read_is_prefill_env();
-        printf("[tiling][init] IS_PREFILL=%s\n", is_prefill ? "1" : "0");
+        // Stage used to select plans: GEMM_TILING_STAGE (0/1) overrides
+        // IS_PREFILL, so a PD-mixed process can load, e.g., decode plans
+        // without flipping the global role flag (which also controls MoE
+        // buffers, flash comm, HBW SHM sizing, ...).
+        const char *stage_env = std::getenv("GEMM_TILING_STAGE");
+        bool is_prefill = stage_env != nullptr ? (std::string(stage_env) == "1")
+                                               : read_is_prefill_env();
+        printf("[tiling][init] IS_PREFILL=%s GEMM_TILING_STAGE=%s -> stage=%s\n",
+               read_is_prefill_env() ? "1" : "0", stage_env != nullptr ? stage_env : "(unset)",
+               is_prefill ? "prefill" : "decode");
 
         const char *path = std::getenv("GEMM_TILING_PLAN_FILE");
         if (path == nullptr || path[0] == '\0') {

@@ -31,12 +31,24 @@ from sglang.srt.models.qwen2 import Qwen2MLP as Qwen3MLP
 from sglang.srt.models.qwen2 import Qwen2Model
 from sglang.srt.models.utils import apply_qk_norm
 from sglang.srt.server_args import get_global_server_args
-from sglang.srt.utils import add_prefix, get_bool_env_var, is_cuda, is_hip, is_npu
+from sglang.srt.utils import (
+    add_prefix,
+    get_bool_env_var,
+    is_cpu_920f,
+    is_cuda,
+    is_hip,
+    is_npu,
+)
 
 Qwen3Config = None
 
 logger = logging.getLogger(__name__)
 _is_cuda = is_cuda()
+from sglang.srt.hardware_backend.cpu_kunpeng.qwen import (
+    enabled as _kunpeng_qwen_enabled,
+)
+
+_USE_KUNPENG_QKNORM_ROPE = is_cpu_920f() and _kunpeng_qwen_enabled()
 _is_hip = is_hip()
 _is_npu = is_npu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
@@ -151,6 +163,13 @@ class Qwen3Attention(nn.Module):
         )
         self.alt_stream = alt_stream
 
+        if _USE_KUNPENG_QKNORM_ROPE:
+            from sglang.srt.hardware_backend.cpu_kunpeng.qwen.backend import (
+                native_rope_cache,
+            )
+
+            native_rope_cache(self)
+
         self.use_fused_qk_norm_mrope = (
             _has_fused_qk_norm_mrope
             and isinstance(self.rotary_emb, MRotaryEmbedding)
@@ -167,15 +186,39 @@ class Qwen3Attention(nn.Module):
     def forward_prepare_native(self, positions, hidden_states):
         qkv, _ = self.qkv_proj(hidden_states)
         q, k, v = qkv.split([self.q_size, self.kv_size, self.kv_size], dim=-1)
-        q, k = apply_qk_norm(
-            q=q,
-            k=k,
-            q_norm=self.q_norm,
-            k_norm=self.k_norm,
-            head_dim=self.head_dim,
-            alt_stream=self.alt_stream,
-        )
-        q, k = self.rotary_emb(positions, q, k)
+        if _USE_KUNPENG_QKNORM_ROPE:
+            from sglang.srt.graph import ops
+
+            qw = self.q_norm.weight
+            kw = self.k_norm.weight
+            if qw.dtype != torch.bfloat16:
+                qw = qw.to(torch.bfloat16)
+            if kw.dtype != torch.bfloat16:
+                kw = kw.to(torch.bfloat16)
+            q, k = ops.qwen_qknorm_rope_dense(
+                q,
+                k,
+                qw,
+                kw,
+                self.registered_graph_rope_cache,
+                positions,
+                self.num_heads,
+                self.num_kv_heads,
+                self.head_dim,
+                self.head_dim,
+                self.q_norm.variance_epsilon,
+                0,
+            )
+        else:
+            q, k = apply_qk_norm(
+                q=q,
+                k=k,
+                q_norm=self.q_norm,
+                k_norm=self.k_norm,
+                head_dim=self.head_dim,
+                alt_stream=self.alt_stream,
+            )
+            q, k = self.rotary_emb(positions, q, k)
         return q, k, v
 
     def forward_prepare_npu(self, positions, hidden_states, forward_batch):
@@ -368,6 +411,13 @@ class Qwen3DecoderLayer(nn.Module):
             config.hidden_size, eps=config.rms_norm_eps, **norm_kwargs
         )
 
+        if is_cpu_920f():
+            # LayerCommunicator only folds RMSNorm into the int8 quantized
+            # tuple for DeepSeek-style models. Qwen3 dense keeps bf16
+            # activations (its attention consumes a plain tensor), so mark
+            # the norms as Qwen-family to take the plain fused-add path.
+            self.input_layernorm._kunpeng_qwen = True
+
         self.layer_scatter_modes = LayerScatterModes.init_new(
             layer_id=layer_id,
             num_layers=config.num_hidden_layers,
@@ -396,13 +446,20 @@ class Qwen3DecoderLayer(nn.Module):
             forward_batch,
             post_residual_addition=post_residual_addition,
         )
-        if hidden_states.shape[0] != 0:
+        # The 920F int8-consumer path makes the norm emit (int8, scale) so the
+        # qkv GEMM can skip its own quant pass; the token count then lives on
+        # the first element of that tuple.
+        hidden_tokens = (
+            hidden_states[0].shape[0]
+            if isinstance(hidden_states, tuple)
+            else hidden_states.shape[0]
+        )
+        if hidden_tokens != 0:
             hidden_states = self.self_attn(
                 positions=positions,
                 hidden_states=hidden_states,
                 forward_batch=forward_batch,
             )
-
         # Fully Connected
         hidden_states, residual = self.layer_communicator.prepare_mlp(
             hidden_states,
@@ -500,6 +557,21 @@ class Qwen3ForCausalLM(nn.Module):
 
         # For EAGLE3 support
         self.capture_aux_hidden_states = False
+
+        if is_cpu_920f():
+            from sglang.srt.hardware_backend.cpu_kunpeng.qwen import (
+                enabled as kunpeng_qwen_enabled,
+            )
+
+            if kunpeng_qwen_enabled():
+                # Enter the Kunpeng CPU attention backend instead of falling
+                # back to torch_native for this dense GQA model.
+                self._kunpeng_dense_gqa = True
+                import os
+
+                torch.set_num_threads(
+                    int(os.environ.get("SGLANG_KUNPENG_TORCH_NUM_THREADS", "32"))
+                )
 
     def get_input_embeddings(self) -> nn.Embedding:
         return self.model.get_input_embeddings()

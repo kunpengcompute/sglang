@@ -197,8 +197,14 @@ def linear(x, head, bias=None):
     packed_logits = try_linear(x, head, bias)
     if packed_logits is not None:
         return packed_logits
-    if x.shape[0] == 1:
+    if x.shape[0] == 1 and not getattr(
+        head, "_kunpeng_lm_head_packed_any_m", False
+    ):
         # Preserve the existing logical-weight ATen M1 contract, as a typed out op.
+        # Dense Qwen3 opts out: its tied embedding keeps the logical weight in
+        # DDR, so the M1 mm re-reads vocab*hidden bytes every step, while the
+        # prepared packed copy may live in HBW. The tiling only depends on
+        # {N, K}, so the prepared buffer is valid for a single row as well.
         return ops.tensor_mm(x, head.weight)
     # General path: same packed buffer and tiling that prepare() recorded.
     k = head._kunpeng_lm_head_plan["tile_k"]

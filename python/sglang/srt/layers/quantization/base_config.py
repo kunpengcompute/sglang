@@ -265,6 +265,20 @@ def method_has_implemented_embedding(method_class: Type[QuantizeMethodBase]) -> 
 
 
 def resolve_mlp_activation(producer, consumer):
+    """Fused activation for ``producer``'s output that ``consumer`` accepts.
+
+    A quantization scheme may replace the MLP's ``SiluAndMul`` (e.g. with a
+    fused SiLU-mul + quantize), in which case the callable returns whatever
+    the consumer's ``apply`` takes instead of a bf16 tensor.  Both the
+    modelslim scheme hook (``layer.scheme``) and the plain linear method hook
+    (``layer.quant_method``) are consulted.
+    """
     scheme = getattr(producer, 'scheme', None)
     resolve = getattr(scheme, 'get_fused_mlp_activation', None)
-    return resolve(getattr(consumer, 'scheme', None)) if resolve is not None else None
+    if resolve is not None:
+        return resolve(getattr(consumer, 'scheme', None))
+    method = getattr(producer, 'quant_method', None)
+    resolve = getattr(method, 'get_fused_mlp_activation', None)
+    if resolve is not None:
+        return resolve(getattr(consumer, 'quant_method', None))
+    return None

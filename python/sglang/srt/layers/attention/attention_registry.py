@@ -184,6 +184,9 @@ def create_kunpeng_backend(runner):
     if getattr(runner.model, "_kunpeng_explicit_graph", False):
         from sglang.srt.hardware_backend.cpu_kunpeng.attention.kunpeng_hybrid_backend import KunpengGQABackend
         return KunpengGQABackend()
+    if getattr(runner.model, "_kunpeng_dense_gqa", False):
+        from sglang.srt.hardware_backend.cpu_kunpeng.attention.kunpeng_dense_backend import KunpengDenseGQABackend
+        return KunpengDenseGQABackend(runner)
     from sglang.srt.hardware_backend.cpu_kunpeng.qwen import enabled as _kunpeng_qwen_enabled
 
     if _kunpeng_qwen_enabled():

@@ -86,12 +86,13 @@ void qwen_prefill_flash_shared_gather(at::Tensor q, at::Tensor k, at::Tensor v, 
     const auto threads = kutacc::get_thread_num();
     auto [br, bc] = kutacc::get_flash_attention_block();
     TORCH_CHECK(heads > 0 && dim > 0 && dim % 64 == 0 && k.size(0) > 0 && k.size(2) == dim &&
-                    (k.size(1) == 1 || k.size(1) == heads) && packed_k.size(1) == heads &&
+                    k.size(1) > 0 && heads % k.size(1) == 0 && packed_k.size(1) == heads &&
                     packed_k.size(2) == dim && count > 0 && count <= length && count <= q.size(0) &&
                     length <= INT32_MAX && capacity > 0 && capacity % 1024 == 0 &&
                     length <= capacity && br > 0 && bc > 0 && bc % 16 == 0 && capacity % bc == 0 &&
                     threads > 0 && std::isfinite(scale) && scale > 0,
                 "Indexed shared prefill lengths/configuration");
+    const auto group = heads / k.size(1);
     const auto head_span = (capacity / 1024) * 1024 / heads * heads;
     const auto blocks = (length + bc - 1) / bc;
     TORCH_CHECK(head_span >= blocks * bc, "Indexed shared prefill packed head capacity");
@@ -101,12 +102,6 @@ void qwen_prefill_flash_shared_gather(at::Tensor q, at::Tensor k, at::Tensor v, 
                        threads * br * 4})
         scratch_bytes += (bytes + 63) / 64 * 64;
     TORCH_CHECK(workspace.numel() >= scratch_bytes, "Indexed shared prefill scratch too small");
-    auto index = [&](int64_t row) -> int64_t {
-        return indices.scalar_type() == at::kInt ? indices.data_ptr<int32_t>()[row]
-                                                 : indices.data_ptr<int64_t>()[row];
-    };
-    for (int64_t row = 0; row < length; ++row)
-        TORCH_CHECK(index(row) >= 0 && index(row) < k.size(0), "Indexed shared prefill KV index");
     std::vector<at::Tensor> tensors{q, k, v, indices, out, packed_k, packed_v, workspace};
     for (size_t write : {4, 5, 6, 7})
         for (size_t other = 0; other < tensors.size(); ++other)
@@ -120,10 +115,27 @@ void qwen_prefill_flash_shared_gather(at::Tensor q, at::Tensor k, at::Tensor v, 
     const auto *values = static_cast<const uint8_t *>(v.data_ptr());
     auto *pk = static_cast<uint8_t *>(packed_k.data_ptr());
     auto *pv = static_cast<uint8_t *>(packed_v.data_ptr());
+    // Resolve the gather once per row: the inner loops otherwise re-read the
+    // index tensor (with its dtype branch and stride math) for every head.
+    const auto k_stride0 = k.stride(0), k_stride1 = k.stride(1);
+    const auto v_stride0 = v.stride(0), v_stride1 = v.stride(1);
+    const auto kv_rows = k.size(0);
+    const void *index_data = indices.data_ptr();
+    const bool index_i32 = indices.scalar_type() == at::kInt;
+    std::vector<const uint8_t *> k_row(length), v_row(length);
+    for (int64_t row = 0; row < length; ++row) {
+        const auto slot = index_i32 ? static_cast<const int32_t *>(index_data)[row]
+                                    : static_cast<const int64_t *>(index_data)[row];
+        TORCH_CHECK(slot >= 0 && slot < kv_rows, "Indexed shared prefill KV index");
+        k_row[row] = keys + slot * k_stride0 * 2;
+        v_row[row] = values + slot * v_stride0 * 2;
+    }
+    const bool debug_split = std::getenv("SGLANG_KUTACC_FA_DEBUG") != nullptr && count >= 512;
+    const auto debug_t0 = std::chrono::steady_clock::now();
     kutacc::parallel_for(0, heads * blocks, 1, [&](int64_t begin, int64_t end) {
         for (auto task = begin; task < end; ++task) {
             const auto head = task / blocks, block = task % blocks, first = block * bc;
-            const auto live = std::min(bc, length - first), kv_head = k.size(1) == 1 ? 0 : head;
+            const auto live = std::min(bc, length - first), kv_head = head / group;
             auto *dst_k = pk + (head * head_span + first) * dim * 2;
             auto *dst_v = pv + (head * head_span + first) * dim * 2;
             // K: [16-row panel, D/2, row-in-panel, BF16 pair]. The
@@ -134,9 +146,7 @@ void qwen_prefill_flash_shared_gather(at::Tensor q, at::Tensor k, at::Tensor v, 
                     std::memset(dst_k + panel * dim * 2, 0, 16 * dim * 2);
                 const uint8_t *source[16];
                 for (int64_t row = 0; row < rows; ++row)
-                    source[row] =
-                        keys +
-                        (index(first + panel + row) * k.stride(0) + kv_head * k.stride(1)) * 2;
+                    source[row] = k_row[first + panel + row] + kv_head * k_stride1 * 2;
                 for (int64_t pair = 0; pair < dim / 2; ++pair)
                     for (int64_t row = 0; row < rows; ++row)
                         std::memcpy(dst_k + (panel * dim + pair * 32 + row * 2) * 2,
@@ -149,19 +159,24 @@ void qwen_prefill_flash_shared_gather(at::Tensor q, at::Tensor k, at::Tensor v, 
             for (int64_t group = 0; group < dim / 16; ++group) {
                 const auto column = (group % (dim / 32)) * 32 + (group / (dim / 32)) * 16;
                 for (int64_t row = 0; row < live; row += 2) {
-                    const auto *a =
-                        values +
-                        (index(first + row) * v.stride(0) + kv_head * v.stride(1) + column) * 2;
-                    const uint8_t *b = row + 1 < live
-                                           ? values + (index(first + row + 1) * v.stride(0) +
-                                                       kv_head * v.stride(1) + column) *
-                                                          2
-                                           : nullptr;
+                    const auto *a = v_row[first + row] + (kv_head * v_stride1 + column) * 2;
+                    const auto *b = row + 1 < live
+                                        ? v_row[first + row + 1] + (kv_head * v_stride1 + column) * 2
+                                        : nullptr;
                     auto *target = dst_v + (group * 16 * bc + row * 16) * 2;
-                    for (int64_t col = 0; col < 16; ++col) {
-                        std::memcpy(target + col * 4, a + col * 2, 2);
-                        if (b)
-                            std::memcpy(target + col * 4 + 2, b + col * 2, 2);
+                    // One 4-byte store per column instead of two 2-byte stores,
+                    // with the odd last row handled outside the loop.
+                    if (b) {
+                        for (int64_t col = 0; col < 16; ++col) {
+                            uint16_t lo, hi;
+                            std::memcpy(&lo, a + col * 2, 2);
+                            std::memcpy(&hi, b + col * 2, 2);
+                            const uint32_t both = lo | (static_cast<uint32_t>(hi) << 16);
+                            std::memcpy(target + col * 4, &both, 4);
+                        }
+                    } else {
+                        for (int64_t col = 0; col < 16; ++col)
+                            std::memcpy(target + col * 4, a + col * 2, 2);
                     }
                 }
             }
