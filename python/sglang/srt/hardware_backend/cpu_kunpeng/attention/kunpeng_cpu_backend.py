@@ -736,16 +736,33 @@ class KunpengCpuBackend(AttentionBackend):
         metadata.absorbed_carry_slots = None
         carry = getattr(forward_batch, "pp_topk_indices", None)
         if carry is not None and carry.numel() > 0:
-            if row_start + rows > carry.shape[0]:
-                raise RuntimeError(
-                    f"absorbed prefill PP topk carry: rank window [{row_start}, "
-                    f"{row_start + rows}) exceeds the carried topk rows "
-                    f"({carry.shape[0]})"
-                )
             metadata.absorbed_carry_raw = carry
-            metadata.absorbed_carry_slots = carry[
-                row_start : row_start + rows
-            ].view(rows, 1, carry.shape[-1])
+            if carry.shape[0] == rows:
+                # Flash-comm SP: the sender already sliced topk_indices to this
+                # rank's window, so the carry IS the window (rows == carry rows).
+                # Use it directly to match the 1:1 unsharded slice payloads.
+                metadata.absorbed_carry_slots = carry.view(
+                    rows, 1, carry.shape[-1]
+                )
+            else:
+                # Full [T_full, topk] carry: slice out this rank's window.
+                if row_start + rows > carry.shape[0]:
+                    raise RuntimeError(
+                        f"absorbed prefill PP topk carry: rank window [{row_start}, "
+                        f"{row_start + rows}) exceeds the carried topk rows "
+                        f"({carry.shape[0]})"
+                    )
+                metadata.absorbed_carry_slots = carry[
+                    row_start : row_start + rows
+                ].view(rows, 1, carry.shape[-1])
+            # The producer's -1 sentinel fill covers only its live window; in
+            # the short final chunk of a long absorbed prefill the pad rows
+            # past real_rows may carry stale heap bytes. Reset them to -1 so
+            # flash_mla_sparse_decode skips them instead of dereferencing
+            # garbage slot ids (which segfaults on the last chunk).
+            if real_rows < row_start + rows:
+                pad_from = max(real_rows - row_start, 0)
+                metadata.absorbed_carry_slots[pad_from:].fill_(-1)
 
         if _USE_FAKE_INDEXER:
             # Per-row slots, once per step: straight from req_to_token

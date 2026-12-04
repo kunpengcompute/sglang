@@ -2657,6 +2657,29 @@ class DeepseekV2Model(nn.Module):
             # (next_skip_topk); that is exactly what the next stage's first
             # layer needs. topk_indices is None when that first layer is full.
             if self._pp_topk_carry and topk_indices is not None:
+                # Flash-comm SP: hidden_states/residual travel as per-rank
+                # token slices, but topk_indices is the FULL [T_full, topk]
+                # indexer output (the absorbed-prefill indexer scores the
+                # whole batch and writes only this rank's row window). Slice
+                # it to this rank's window so it ships 1:1 unsharded like the
+                # other slice payloads and the receiver uses it directly.
+                if is_kunpeng_flash_comm() and forward_batch.input_ids is not None:
+                    meta = forward_batch.attn_backend.forward_metadata
+                    # Use the consumption window (absorbed_row_start/rows), NOT
+                    # the scoring window (indexer_score_row_start/rows): the
+                    # latter is -1 ("score to end of stream") for the common
+                    # flat_rows >= 64*a2a branch, which would skip this slice.
+                    row_start = getattr(meta, "absorbed_row_start", None)
+                    row_rows = getattr(meta, "absorbed_rows", None)
+                    if (
+                        row_start is not None
+                        and row_rows is not None
+                        and row_rows > 0
+                        and topk_indices.shape[0] > row_rows
+                    ):
+                        topk_indices = topk_indices[
+                            row_start : row_start + row_rows
+                        ]
                 proxy_tensors.tensors["topk_indices"] = topk_indices
             return proxy_tensors
         else:
