@@ -1158,12 +1158,26 @@ class HiRadixCache(RadixCache):
 
     def _evict_regular(self, node: TreeNode):
         # evict a node not initiated write to host -- emit BlockRemoved
-        assert len(node.children) == 0, f"non-leaf, {node.id=}"
+        # HiCache keeps evicted (storage-only) children in the tree, and a
+        # device node's L3 write may still be in flight (storage_backed is set
+        # on ack) while its children have already been evicted to L3-only.
+        # Such a node is in evictable_leaves with non-empty children whose
+        # value is None. Unlinking it would orphan the storage-only subtree
+        # (see _update_storage_leaf_status), so release only the device slots
+        # and keep the node as the anchor of its subtree.
+        assert all(c.evicted for c in node.children.values()), f"non-leaf, {node.id=}"
 
         self._record_remove_event(node)
         self.cache_controller.mem_pool_device_allocator.free(node.value)
         num_evicted = len(node.value)
-        self._delete_leaf(node)
+        if node.children:
+            node.value = None
+            self.evictable_size_ -= num_evicted
+            self._update_leaf_status(node)
+            self._update_host_leaf_status(node)
+            self._update_leaf_status(node.parent)
+        else:
+            self._delete_leaf(node)
         return num_evicted
 
     def evict_host(self, num_tokens: int):
