@@ -224,6 +224,11 @@ void run_bf16_packed_gemm(at::Tensor input, at::Tensor weight, at::Tensor output
     TORCH_CHECK(weight.size(1) == k, "A.k != W.k");
     TORCH_CHECK(output.size(0) == m && output.size(1) == n, "output shape mismatch");
 
+    // Idle (all-padding) graph replay runs this op with m == 0; the tiling plan
+    // would return tile_m == 0 and trip the check below. Zero rows -> no-op.
+    if (m == 0 || n == 0 || k == 0)
+        return;
+
     if (tile_m <= 0 || tile_n <= 0 || tile_k <= 0) {
         std::tie(tile_m, tile_n, tile_k) = bgemm_find_optimal_tiling_plan(m, n, k);
     }
@@ -317,6 +322,10 @@ void bf16_packed_gemm_f32_kunpeng(at::Tensor input, at::Tensor weight, at::Tenso
 
     TORCH_CHECK(weight.size(1) == k, "A.k != W.k");
     TORCH_CHECK(output.size(0) == m && output.size(1) == n, "output shape mismatch");
+
+    // Same idle-replay guard as run_bf16_packed_gemm: zero rows -> no-op.
+    if (m == 0 || n == 0 || k == 0)
+        return;
 
     kutacc::MatrixTilingBlock t = bgemm_find_optimal_tiling_plan(m, n, k);
     auto [tile_m, tile_n, tile_k] = t;
