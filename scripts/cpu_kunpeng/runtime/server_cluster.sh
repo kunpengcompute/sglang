@@ -108,6 +108,13 @@ BASE_ARGS=(
     --log-level "${LOG_LEVEL:-info}"
 )
 
+# Prefill waits at every forward on the 256-rank MoE barrier for the slowest
+# DP group; a multi-minute local tail in one group otherwise kills the whole
+# cluster at the default 300s watchdog. Decode/native keep the default.
+if [[ "$ROLE" == "prefill" ]]; then
+    BASE_ARGS+=(--watchdog-timeout "${PREFILL_WATCHDOG_TIMEOUT:-300}")
+fi
+
 # Request logging (inputs/outputs of all requests), gated by LOG_REQUESTS
 if [[ "${LOG_REQUESTS:-0}" == "1" ]]; then
     BASE_ARGS+=(

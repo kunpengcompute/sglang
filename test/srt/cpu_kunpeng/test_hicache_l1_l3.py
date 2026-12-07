@@ -191,6 +191,11 @@ class _TreeHarness:
             # HiCacheFile reads its directory from an env var; point this
             # instance at the temp dir instead of mutating the environment.
             self.tree.cache_controller.storage_backend.file_path = self.tmpdir
+        # Mirror the scheduler's startup sequence: in two-tier mode the flat
+        # L1<->L3 buffers are built only by finalize_l1l3_io(), after the page
+        # geometry (layer count / draft layers) is known.
+        self.tree.cache_controller.set_flat_shard_layout(LAYER_NUM)
+        self.tree.cache_controller.finalize_l1l3_io()
 
     # -- helpers ----------------------------------------------------------
 
@@ -477,6 +482,52 @@ def test_evict_keeps_storage_only_index():
         h.close()
 
 
+def test_evict_non_leaf_with_storage_only_child():
+    """Regression: a device node whose children are all storage-only must not
+    be unlinked by ``_evict_regular`` (field crash: "AssertionError: non-leaf,
+    node.id=...").
+
+    In two-tier mode ``storage_backed`` is set when the L3 write is acked, so
+    a parent can still be device-only while its child was already evicted to
+    L3-only. The parent then sits in ``evictable_leaves`` with children whose
+    value is None; unlinking it would orphan the storage-only subtree.
+    """
+    h = _TreeHarness(batch_pages=8)
+    try:
+        page_a = list(range(PAGE_SIZE))
+        page_b = list(range(PAGE_SIZE, PAGE_SIZE * 2))
+        # Insert A first so B becomes its child (a single 128-token insert
+        # would create one node, not a parent/child pair).
+        h.insert_tokens(page_a)
+        h.wait_l3_writes()
+        h.insert_tokens(page_a + page_b)
+        h.wait_l3_writes()
+
+        # Evict the leaf page first: it becomes a storage-only child, and the
+        # parent becomes an evictable device leaf with one evicted child.
+        h.tree.evict(EvictParams(num_tokens=PAGE_SIZE))
+        parent = h.tree.root_node.children[tuple(page_a)]
+        child = parent.children[tuple(page_b)]
+        assert child.value is None and child.storage_backed
+        assert parent in h.tree.evictable_leaves
+
+        # Simulate the parent's L3 write not being acknowledged yet.
+        parent.storage_backed = False
+        free_before = h.allocator.available_size()
+
+        result = h.tree.evict(EvictParams(num_tokens=PAGE_SIZE))
+        assert result.num_tokens_evicted == PAGE_SIZE
+        assert parent.value is None, "device slots of the anchor must be freed"
+        assert (
+            parent.children.get(tuple(page_b)) is child
+        ), "storage-only subtree must stay reachable"
+        assert h.allocator.available_size() > free_before
+        assert child in h.tree.evictable_storage_leaves
+        assert h.tree.storage_only_tokens == PAGE_SIZE
+    finally:
+        h.close()
+
+
 def test_unbacked_node_is_deleted_on_evict():
     """A node never handed to L3 has no index entry, so eviction drops it."""
     h = _TreeHarness(storage=False)
@@ -716,6 +767,10 @@ if __name__ == "__main__":
             test_write_through_content_matches_device_pool,
         ),
         ("evict keeps storage-only index", test_evict_keeps_storage_only_index),
+        (
+            "evict non-leaf with storage-only child",
+            test_evict_non_leaf_with_storage_only_child,
+        ),
         ("unbacked node deleted on evict", test_unbacked_node_is_deleted_on_evict),
         (
             "prefetch promotes storage-only node",

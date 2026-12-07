@@ -1204,6 +1204,26 @@ class KunpengGraphRunner:
             else nullcontext()
         )
 
+    @staticmethod
+    def _prefault_graph_pool(tensor: Optional[torch.Tensor], label: str) -> None:
+        """Touch every page of a graph pool once, before any replay can.
+
+        A hugetlb-backed pool may have been mapped with only part of its pages
+        actually populated; the first write into a missing page raises SIGBUS
+        (BUS_ADRERR). Fault the whole region here, once, so a broken pool fails
+        at claim time instead of mid-serving on a fresh graph replay.
+        """
+        if tensor is None or tensor.numel() == 0:
+            return
+        started = time.time()
+        tensor.zero_()
+        logger.info(
+            "[graph] prefaulted %s pool: %.1f MB in %.2fs",
+            label,
+            tensor.numel() / (1024 * 1024),
+            time.time() - started,
+        )
+
     def _provider_for_forward(self):
         if getattr(self.model_runner.attn_backend, "_kunpeng_explicit_graph", False):
             return None
@@ -2385,6 +2405,9 @@ class KunpengGraphRunner:
                             torch.uint8, [remaining]
                         )
                     )
+                    self._prefault_graph_pool(
+                        KunpengGraphRunner._graph_shm_tensor, "graph shm"
+                    )
 
             if use_hbw and _is_kunpeng_hbw_pool and _hbw_resident_graph:
                 if KunpengGraphRunner._graph_hbw_tensor is None:
@@ -2405,6 +2428,7 @@ class KunpengGraphRunner:
                         (remaining,), torch.uint8, label="graph_capture"
                     )
                     self._graph_hbw_raw_bytes = raw.numel()
+                    self._prefault_graph_pool(raw, "graph hbw")
                     # Round the pool base up to 2M so that per-storage offset
                     # alignment in pack_intervals (2M/512K/1K workspace bufs)
                     # equals absolute-address alignment.
