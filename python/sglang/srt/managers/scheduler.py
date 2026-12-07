@@ -3863,6 +3863,32 @@ class Scheduler(
         if hasattr(runner, "graph_coverage_snapshot"):
             ret["kunpeng_graph_coverage"] = runner.graph_coverage_snapshot()
         evidence_dir = os.environ.get("SGLANG_KUNPENG_STAGE_EVIDENCE_DIR")
+        # Acceptance: per-rank three-way counters (triton/native/fallback)
+        # of the gems replay dispatch, observable per rank via internal state.
+        # Truthy set mirrors sglang.srt.environ.EnvBool; keep in sync with
+        # the SGLANG_FLAGGEMS_REPLAY gate in kunpeng_graph_runner.py.
+        if os.environ.get("SGLANG_FLAGGEMS_REPLAY", "").strip().lower() in (
+            "true", "1", "yes", "y"
+        ):
+            try:
+                from sgl_kernel import graph_cpp as _gems_C
+
+                ret["gems_replay_stats"] = _gems_C.gems_stats()
+                ret["gems_plans_frozen"] = _gems_C.gems_plans_frozen()
+                try:
+                    ret["gems_launch_diag"] = _gems_C.gems_launch_diag()
+                except Exception:  # noqa: BLE001  旧 wheel 无该绑定
+                    pass
+                if os.environ.get("SGLANG_GEMS_MISS_CENSUS", "").strip().lower() in (
+                    "true", "1", "yes", "y"
+                ):
+                    ret["gems_miss_census"] = _gems_C.gems_miss_census()
+                if os.environ.get("SGLANG_GEMS_HIT_CENSUS", "").strip().lower() in (
+                    "true", "1", "yes", "y"
+                ):
+                    ret["gems_hit_census"] = _gems_C.gems_hit_census()
+            except Exception as exc:  # noqa: BLE001
+                ret["gems_replay_stats_error"] = str(exc)
         if hasattr(runner, "memory_placement_snapshot") and (
             evidence_dir
             or os.environ.get("SGLANG_KUNPENG_HBW_LOG_PLACEMENT", "0") == "1"
@@ -3876,18 +3902,27 @@ class Scheduler(
 
             directory = Path(evidence_dir)
             directory.mkdir(parents=True, exist_ok=True)
+            evidence = {
+                "rank": self.ps.tp_rank,
+                "graph": ret.get("kunpeng_graph_coverage"),
+                "memory": ret.get("kunpeng_memory_placement"),
+            }
+            if "gems_replay_stats" in ret:
+                evidence["gems_replay_stats"] = ret["gems_replay_stats"]
+                evidence["gems_plans_frozen"] = ret.get("gems_plans_frozen")
+            if "gems_launch_diag" in ret:
+                evidence["gems_launch_diag"] = ret["gems_launch_diag"]
+            if "gems_miss_census" in ret:
+                evidence["gems_miss_census"] = ret["gems_miss_census"]
+            if "gems_hit_census" in ret:
+                evidence["gems_hit_census"] = ret["gems_hit_census"]
             target = directory / f"rank{self.ps.tp_rank}_latest.json"
             temporary = target.with_suffix(".tmp")
+            # C++ binding payloads (gems stats/diag/census) can carry
+            # non-JSON-native values (bytes/set); default=str keeps the dump
+            # from crashing while ordinary JSON-native fields stay untouched.
             temporary.write_text(
-                json.dumps(
-                    {
-                        "rank": self.ps.tp_rank,
-                        "graph": ret.get("kunpeng_graph_coverage"),
-                        "memory": ret.get("kunpeng_memory_placement"),
-                    },
-                    sort_keys=True,
-                )
-                + "\n"
+                json.dumps(evidence, sort_keys=True, default=str) + "\n"
             )
             os.replace(temporary, target)
 

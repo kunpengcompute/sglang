@@ -1,5 +1,6 @@
 #include <ATen/Tensor.h>
 
+#include "cpu_kunpeng/gems_replay/gem_plan.h"
 #include "register_graph_kernels.h"
 
 void copy_kunpeng(at::Tensor dst, at::Tensor src)
@@ -7,6 +8,43 @@ void copy_kunpeng(at::Tensor dst, at::Tensor src)
     dst.copy_(src);
 }
 
-static KernelRegistrar _r_copy(
-    "copy_kunpeng",
-    make_dispatch_v<decltype(&copy_kunpeng), &copy_kunpeng>);
+// gems-aware dispatch. 受控产物为手写 triton copy kernel（per-geometry
+// dtype/shape/stride 特化，纯字节搬运天然逐位）。kernel ABI 为 11 参 2-MemRef
+//（arg0=src, arg1=dst），dispatch 顺序为 [dst, src]，重排为 [src, dst]
+//（out 槽 = dst，in-place）。
+static void copy_kunpeng_native(std::vector<at::Tensor>& tensors,
+                                const std::vector<ScalarArg>& scalars)
+{
+    (void)scalars;
+    TORCH_CHECK(tensors.size() >= 2,
+                "copy_kunpeng replay: expected [dst, src], got ", tensors.size());
+    copy_kunpeng(tensors[0], tensors[1]);
+}
+
+static void copy_kunpeng_graph(std::vector<at::Tensor>& tensors,
+                               const std::vector<ScalarArg>& scalars)
+{
+    if (!gems_replay::gems_replay_enabled() || tensors.size() < 2) {
+        // REPLAY=0 路径不触碰 stats_for（mutex+map）；native 计数仅在
+        // REPLAY=1 时维护（理由见 adapters/tensor_ops.cpp）。
+        return copy_kunpeng_native(tensors, scalars);
+    }
+    static auto& stats = gems_replay::stats_for("copy_kunpeng");
+    // 复用线程局部 kern 缓冲，避免每次派发堆分配临时 vector。lookup/
+    // launcher 均按 const 引用消费且不保留引用（gem_plan.h 契约：数据指针
+    // 逐调用读取），thread_local 保证无跨线程共享。
+    static thread_local std::vector<at::Tensor> kern;
+    kern.assign({tensors[1], tensors[0]});
+    const auto* plan =
+        gems_replay::GemPlanCache::instance().lookup("copy_kunpeng", kern, scalars);
+    if (plan != nullptr && gems_replay::launch_pointwise_unary_p4(*plan, kern)) {
+        stats.triton.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (plan != nullptr)  // launch 失败清 last-hit memo（恢复 census 可见性）
+        gems_replay::GemPlanCache::instance().invalidate_memo("copy_kunpeng");
+    stats.fallback.fetch_add(1, std::memory_order_relaxed);
+    (plan == nullptr ? stats.fb_noplan : stats.fb_launch).fetch_add(1, std::memory_order_relaxed);
+    copy_kunpeng_native(tensors, scalars);
+}
+static KernelRegistrar _r_copy_gems("copy_kunpeng", &copy_kunpeng_graph);

@@ -25,7 +25,8 @@ from sglang.srt.utils import (
 )
 
 _is_npu = is_npu()
-_use_cpu = is_cpu() and cpu_has_amx_support()
+_is_cpu = is_cpu()
+_use_cpu = _is_cpu and cpu_has_amx_support()
 
 # Maximum rows per Triton block for layernorm gated kernel
 MAX_ROWS_PER_BLOCK = 4
@@ -416,6 +417,21 @@ class RMSNorm(torch.nn.Module):
         group_size=None is equivalent to group_size=hidden_size (i.e. there's only 1 group).
         """
         factory_kwargs = {"device": device, "dtype": dtype}
+        # flag_gems patches torch.cpu.current_device() to return a bare int 0
+        # on CPU builds; torch reads a bare int as an accelerator index and
+        # torch.empty raises "Cannot access accelerator device when none is
+        # available".  Resolve bare ints explicitly per detected platform
+        # instead of gating on torch.cuda.is_available(), which alone
+        # misroutes ints on non-CUDA accelerator builds: NPU keeps its
+        # indexed device, accelerator-less builds route to cpu, and real
+        # accelerator builds keep stock int-index semantics.  Other
+        # accelerator builds (XPU etc.) intentionally keep stock semantics;
+        # bare ints there are left untouched rather than force-routed.
+        if device is not None and not isinstance(device, (str, torch.device)):
+            if _is_npu:
+                factory_kwargs["device"] = torch.device("npu", int(device))
+            elif _is_cpu:
+                factory_kwargs["device"] = "cpu"
         super().__init__()
         self.eps = eps
         self.activation = activation

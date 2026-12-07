@@ -37,6 +37,10 @@ from sglang.srt.distributed import (
     get_attn_tensor_model_parallel_world_size,
 )
 from sglang.srt.hardware_backend.cpu_kunpeng.pp_perf import pp_span
+from sglang.srt.speculative.kunpeng_sched_spans import (
+    report as _sched_report,
+    span as _sched_span,
+)
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
@@ -201,6 +205,135 @@ class _PendingGraphForward:
         (logits,) = outputs
         return logits, None
 
+def _try_load_gems_replay_plans() -> None:
+    """Load + freeze gems replay plans before the first graph capture.
+
+    The plan cache is process-global and immutable after freeze (design doc
+    R1), so runner construction — strictly before any capture/precompute —
+    is the service-side loading point. Any failure leaves plans unfrozen:
+    every dispatch lookup then returns None and traffic stays on the native
+    path (graceful degradation, no service impact).
+    """
+    # Truthy set mirrors sglang.srt.environ.EnvBool so "false"/"off"/"0"
+    # stay disabled instead of counting as enabled.
+    if os.environ.get("SGLANG_FLAGGEMS_REPLAY", "").strip().lower() not in (
+        "true", "1", "yes", "y"
+    ):
+        return
+    if getattr(_try_load_gems_replay_plans, "_done", False):
+        return
+    _try_load_gems_replay_plans._done = True
+    try:
+        from pathlib import Path
+
+        from sgl_kernel import graph_cpp as _gems_C
+
+        default_manifest = (
+            Path(__file__).resolve().parents[5].parent
+            / "sgl-kernel/csrc/cpu/cpu_kunpeng/gems_replay/artifacts/"
+            "gems_replay.manifest"
+        )
+        manifest = os.environ.get(
+            "SGLANG_FLAGGEMS_REPLAY_MANIFEST", str(default_manifest)
+        )
+        # NUMA-local .so: rewrite every ARTIFACT so= path to a same-node copy
+        # before load (pure optimization, disabled unless
+        # SGLANG_TRITON_NUMA_LOCAL=1; failures fall back to the source paths).
+        from sglang.srt.graph.triton_cpu_locality import localize_manifest
+
+        manifest, local_manifest = localize_manifest(manifest)
+        try:
+            err = _gems_C.gems_plans_load(manifest)
+        finally:
+            if local_manifest is not None:
+                Path(local_manifest).unlink(missing_ok=True)
+        if err:
+            logger.warning(
+                "[gems replay] plan load FAILED, all nodes stay native: %s", err
+            )
+            return
+        _gems_C.gems_plans_freeze()
+        logger.info("[gems replay] plans loaded and frozen from %s", manifest)
+    except Exception as exc:  # noqa: BLE001 — never block graph capture
+        logger.warning("[gems replay] unavailable (%s); native fallback", exc)
+
+
+def _gems_replay_targets(views, records) -> list:
+    """Extract replay plan targets from captured gems-eligible nodes.
+
+    Covers pointwise nodes with exact-matchable scalars:
+      - tensor_unary: one int scalar (kind), silu ABI (1-in/1-out);
+      - tensor_softplus: two float scalars (beta, threshold), softplus ABI;
+      - tensor_binary: one int scalar (kind 0=add/1=mul), 2-in/1-out —
+        records x and y geometry;
+      - tensor_scalar: float scalar + int kind, 1-in/1-out with fp32 kernel
+        scalar.
+    the generic non-kuTACC/Qwen operator set is recorded as well
+    (pointwise / copy / cat / where / fused-scalar / reduction / index), with
+    the FULL per-input/per-output geometry in "ins"/"outs" so the prepare
+    script can close per-operator ABIs without further service evidence.
+    Returns a compact list of {node, shape, strides, dtype, scalars[, y_*][,
+    ins, outs]} — one entry per record. Dispatch tensors are laid out
+    inputs-first, so view 0 of each record is the first input. dtype is the
+    raw ATen scalar_type int.
+    """
+    gems_nodes = (
+        "tensor_unary", "tensor_softplus", "tensor_binary", "tensor_scalar",
+        # 全量接入录制面（通用算子，排除 kuTACC/Qwen/通信/attention）
+        "tensor_where", "mul_scalar_add_kunpeng", "copy_kunpeng",
+        "contiguous_kunpeng", "zero_", "cat_kunpeng", "last_tokens",
+        "tensor_select", "tensor_mean_last", "repeat_interleave_kunpeng",
+    )
+    try:
+        by_id = {int(v.id): v for v in views}
+        targets = []
+        for record in records:
+            if record.op_name not in gems_nodes:
+                continue
+            if not record.input_view_ids:
+                continue
+            x = by_id.get(int(record.input_view_ids[0]))
+            if x is None:
+                continue
+            entry = {
+                "node": record.op_name,
+                "shape": [int(s) for s in x.shape],
+                "strides": [int(s) for s in x.strides],
+                "dtype": int(x.scalar_type),
+                "scalars": [
+                    s if isinstance(s, (int, float, str, bool)) else str(s)
+                    for s in record.scalar_args
+                ],
+            }
+            if record.op_name == "tensor_binary" and len(record.input_view_ids) > 1:
+                y = by_id.get(int(record.input_view_ids[1]))
+                if y is not None:
+                    entry["y_shape"] = [int(s) for s in y.shape]
+                    entry["y_strides"] = [int(s) for s in y.strides]
+                    entry["y_dtype"] = int(y.scalar_type)
+            # full per-view geometry (inputs then outputs) — the
+            # generic ABI closure needs every tensor's shape/strides/dtype.
+            def _view_geo(v):
+                return {
+                    "shape": [int(s) for s in v.shape],
+                    "strides": [int(s) for s in v.strides],
+                    "dtype": int(v.scalar_type),
+                }
+            ins = [_view_geo(by_id[i]) for i in map(int, record.input_view_ids)
+                   if by_id.get(i) is not None]
+            outs = [_view_geo(by_id[i]) for i in map(int, record.output_view_ids)
+                    if by_id.get(i) is not None]
+            if len(ins) > 1 or outs:
+                entry["ins"] = ins
+                entry["outs"] = outs
+            targets.append(entry)
+        return targets
+    except Exception as exc:  # noqa: BLE001 — diagnostics must never break the snapshot
+        logger.warning(
+            "[gems replay] target extraction failed (%s); empty target list", exc
+        )
+        return []
+
 
 class KunpengGraphRunner:
     """Manages Kunpeng CPU 920F specific functionality:
@@ -261,6 +394,9 @@ class KunpengGraphRunner:
         self.weight_hbw_pool = None
         self._forward_hbw = None
         self.swap_mgr = None
+
+        # freeze gems replay plans strictly before any graph capture
+        _try_load_gems_replay_plans()
 
     @classmethod
     def create(cls, model_runner: ModelRunner) -> Optional["KunpengGraphRunner"]:
@@ -749,6 +885,12 @@ class KunpengGraphRunner:
         ``_PendingGraphForward``; the caller must wait() before sample.
         """
 
+        # Sched-spans report: every phase span lives inside this call tree,
+        # so each replay() entry closes one graph forward (spec-decode may
+        # issue two forwards per iteration -- target and draft); report()
+        # flushes the previous window every 32 graph forwards (no-op while
+        # the SGLANG_KUNPENG_SCHED_SPANS accumulator is inactive).
+        _sched_report(forward_batch.forward_mode.name)
         self.swap_mgr.set_idle_forward(forward_batch.forward_mode.is_idle())
 
         # Non-greedy sampling (temperature > 0) makes the sampler return
@@ -788,9 +930,10 @@ class KunpengGraphRunner:
         if forward_batch.forward_mode.is_extend(include_draft_extend_v2=True):
             # ── Extend ──
             if not skip_attn_backend_init:
-                if hasattr(self.model_runner.model, "prepare_forward_batch"):
-                    self.model_runner.model.prepare_forward_batch(forward_batch)
-                self.model_runner.attn_backend.init_forward_metadata(forward_batch)
+                with _sched_span("graph_meta"):
+                    if hasattr(self.model_runner.model, "prepare_forward_batch"):
+                        self.model_runner.model.prepare_forward_batch(forward_batch)
+                    self.model_runner.attn_backend.init_forward_metadata(forward_batch)
 
             if forward_batch.input_embeds is not None:
                 kwargs["input_embeds"] = forward_batch.input_embeds.bfloat16()
@@ -818,7 +961,6 @@ class KunpengGraphRunner:
                     self.model_runner.attn_backend.init_forward_metadata(
                         forward_batch
                     )
-
                 if self.model_runner.support_pp and pp_proxy_tensors is not None:
                     hidden_states = pp_proxy_tensors.tensors["hidden_states"]
                     residual = pp_proxy_tensors.tensors["residual"]
@@ -844,24 +986,25 @@ class KunpengGraphRunner:
             else:
                 # ── Decode ──
                 if not skip_attn_backend_init:
-                    with pp_span("prepare_forward_batch"):
-                        if hasattr(self.model_runner.model, "prepare_forward_batch"):
-                            self.model_runner.model.prepare_forward_batch(forward_batch)
-                    with pp_span("init_forward_metadata"):
-                        if self.model_runner.server_args.enable_pdmux:
-                            self.model_runner.decode_attn_backend.init_forward_metadata(
-                                forward_batch
-                            )
-                            forward_batch.attn_backend = (
-                                self.model_runner.decode_attn_backend
-                            )
-                        else:
-                            # Honor a per-step backend switch (multi-step MTP
-                            # chain drafts pre-init draft_attn_backend.attn_backends[i]
-                            # and skip re-init here); otherwise init the default.
-                            self._resolve_attn_backend(
-                                self.model_runner, forward_batch
-                            ).init_forward_metadata(forward_batch)
+                    with _sched_span("graph_meta"):
+                        with pp_span("prepare_forward_batch"):
+                            if hasattr(self.model_runner.model, "prepare_forward_batch"):
+                                self.model_runner.model.prepare_forward_batch(forward_batch)
+                        with pp_span("init_forward_metadata"):
+                            if self.model_runner.server_args.enable_pdmux:
+                                self.model_runner.decode_attn_backend.init_forward_metadata(
+                                    forward_batch
+                                )
+                                forward_batch.attn_backend = (
+                                    self.model_runner.decode_attn_backend
+                                )
+                            else:
+                                # Honor a per-step backend switch (multi-step MTP
+                                # chain drafts pre-init draft_attn_backend.attn_backends[i]
+                                # and skip re-init here); otherwise init the default.
+                                self._resolve_attn_backend(
+                                    self.model_runner, forward_batch
+                                ).init_forward_metadata(forward_batch)
 
                 output = self._forward_decode(
                     forward_batch, async_submit=async_submit, **kwargs
@@ -1103,6 +1246,13 @@ class KunpengGraphRunner:
                     op_counts=dict(Counter(record.op_name for record in records)),
                     profile_name_counts=dict(
                         Counter(record.profile_name for record in records)
+                    ),
+                    # plan-set discovery: exact (shape, strides, dtype,
+                    # scalars) of every gems-eligible node in this captured
+                    # graph, consumed by prepare_gems_replay_artifacts.py to
+                    # build the replay manifest plan list.
+                    gems_replay_targets=_gems_replay_targets(
+                        views, records
                     ),
                     shm_outputs_outside_prefix=sum(
                         bool(storage.size)
@@ -1531,6 +1681,12 @@ class KunpengGraphRunner:
         The input set differs per forward mode; PP proxy tensors are appended
         when pipeline parallelism is active, and None entries are filtered out.
         """
+        with _sched_span("graph_inputs"):
+            return self._build_kunpeng_graph_inputs_inner(forward_batch, kwargs)
+
+    def _build_kunpeng_graph_inputs_inner(
+        self, forward_batch: ForwardBatch, kwargs: dict
+    ) -> List[torch.Tensor]:
         backend = self._resolve_attn_backend(self.model_runner, forward_batch)
         if hasattr(backend, "get_graph_inputs"):
             self._graph_bindings = None
@@ -2491,7 +2647,7 @@ class KunpengGraphRunner:
                 t0,
                 skip_idle_log,
             )
-        with pp_span("graph_run"), self._forward_hbw_scope():
+        with _sched_span("graph_run"), pp_span("graph_run"), self._forward_hbw_scope():
             outputs = graph.run(inputs)
         if self._graph_bindings is not None:
             self._graph_replay_count += 1
