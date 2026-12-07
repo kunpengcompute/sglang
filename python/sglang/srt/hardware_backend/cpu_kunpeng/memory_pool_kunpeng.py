@@ -59,6 +59,12 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
     # singleton-level set would let one runner's registration clobber the
     # other's. See index_k_direct_layers in model_runner_kv_cache_mixin.py.
     index_k_direct_layers = frozenset()
+    # Absolute layer ids of the config-derived LEADING run of FULL indexers
+    # (always a prefix of the full-layer sequence, e.g. GLM-5.3: 0/1/2).
+    # ``index_k_direct_layers`` may be a superset of this (opt-in extra direct
+    # layers); the swap manager uses this prefix to decide when to issue the
+    # first deferred copies. Kept per pool for the same reason as above.
+    index_k_leading_direct_layers = frozenset()
 
     def __init__(
         self,
@@ -76,6 +82,7 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
         skip_topk_layers=None,
         shared_pool_requests=None,
         index_k_direct_layers=None,
+        index_k_leading_direct_layers=None,
     ):
         # --- shared pools (SGLANG_KUNPENG_KV_SHARE_GROUP /
         #     SGLANG_KUNPENG_INDEXER_SHARE_GROUP = 4/8/16; 0/1 = no sharing) --
@@ -94,6 +101,9 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
         # Absolute layer ids whose index-K cache is read/written directly in
         # DDR (no HBM swap mirror). Empty by default -> legacy behaviour.
         self.index_k_direct_layers = frozenset(index_k_direct_layers or ())
+        self.index_k_leading_direct_layers = frozenset(
+            index_k_leading_direct_layers or ()
+        )
         # FP8 (e4m3) index-K storage: read once; every rank of a shared
         # index-K group must agree (the shm header dtype exchange fails
         # loudly otherwise) and PD sides must match too (raw-byte transfer).

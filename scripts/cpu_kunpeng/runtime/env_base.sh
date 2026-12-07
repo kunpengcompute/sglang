@@ -213,6 +213,12 @@ export SGLANG_KUNPENG_SWAP_KV_OUT=0
 export SGLANG_KUNPENG_SWAP_KV_BLOCKWISE=0
 export SGLANG_KUNPENG_SWAP_MAX_KV_BLOCKS=512
 export SGLANG_KUNPENG_SWAP_INDEX_K_IN=0
+# Extra direct-DDR FULL indexers: the config-derived leading run (GLM-5.3:
+# layers 0/1/2) always stays in DDR. N>0 keeps the next N full indexers in
+# DDR too (GLM-5.3 with 1: layer 6) and defers the first two index-K copies
+# past the leading run, so no DDR->HBM DMA competes with the direct layers'
+# DDR reads at the forward head. 0 keeps the legacy entry prefetch.
+export SGLANG_KUNPENG_INDEX_K_EXTRA_DIRECT=0
 # Block-wise granularity for the DSA index-K swap (decode/verify only; in the
 # PD-separated deployment only the decode rank enables index-K swap). When
 # SGLANG_KUNPENG_SWAP_INDEX_K_IN=1 and this is 1, only the DDR pages the

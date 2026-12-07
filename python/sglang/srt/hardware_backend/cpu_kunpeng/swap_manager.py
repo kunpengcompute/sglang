@@ -46,6 +46,11 @@ Behavior (controlled by environment variables):
     overridable via SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS) the step
     automatically falls back to the whole-layer swap instead of overflowing
     the SDMA driver.
+    SGLANG_KUNPENG_INDEX_K_EXTRA_DIRECT=N keeps the next N FULL indexers after
+    the config-derived leading run in DDR too (GLM-5.3 with N=1: layer 6) and
+    defers the first two swap-in issues until that run ends (L10 after the
+    leading run, L14 after the first extra direct layer), so no index-K DMA
+    competes with the direct layers' DDR reads at the forward head.
 
 Usage:
     mgr = KunpengSwapManager.get_instance()
@@ -185,6 +190,16 @@ class KunpengSwapManager:
         self._index_k_buffer_free = [True, True]
         self._index_k_next_buffer = 0
         self._index_k_layer: Optional[int] = None
+        # Forward-level schedule. The leading direct run scores from DDR with
+        # no DMA pending, so issuing its copies at forward entry only competes
+        # for DDR bandwidth with that compute and stalls the first swapped
+        # layer. Instead the first copy is issued after the leading run ends
+        # and the second after the first extra direct layer (or the same point
+        # when there is no extra direct layer).
+        self._index_k_warmup_after_layer: Optional[int] = None
+        self._index_k_second_after_layer: Optional[int] = None
+        self._index_k_armed: bool = False
+        self._index_k_second_pending: bool = False
         # Legacy alias (buffer 0) for introspection / external callers.
         self._cur_index_k_hbm: Optional[torch.Tensor] = None
 
@@ -829,6 +844,14 @@ class KunpengSwapManager:
             self._index_k_next_buffer = 0
         if not hasattr(self, "_index_k_layer"):
             self._index_k_layer = None
+        if not hasattr(self, "_index_k_warmup_after_layer"):
+            self._index_k_warmup_after_layer = None
+        if not hasattr(self, "_index_k_second_after_layer"):
+            self._index_k_second_after_layer = None
+        if not hasattr(self, "_index_k_armed"):
+            self._index_k_armed = False
+        if not hasattr(self, "_index_k_second_pending"):
+            self._index_k_second_pending = False
         if not hasattr(self, "_index_k_swap_in_event_tensors"):
             self._index_k_swap_in_event_tensors = [None, None]
         if not hasattr(self, "_index_k_swap_in_event_num_tensors"):
@@ -1158,14 +1181,102 @@ class KunpengSwapManager:
             event_num_tensor,
         )
 
+    def _reset_index_k_pipeline(self) -> None:
+        """Drop the ping-pong bookkeeping for a new forward.
+
+        Both mirrors are free again; their SDMA events were drained by the
+        layers that consumed them. Event counters are intentionally left
+        alone: appending to an already-empty table is a no-op.
+        """
+        self._ensure_index_k_state()
+        self._index_k_buffer_layers = [None, None]
+        self._index_k_buffer_free = [True, True]
+        self._index_k_next_buffer = 0
+
+    def _index_k_layer_ids(self, pool) -> list:
+        """This rank's FULL indexers in layer order (skip-topk has no buffer)."""
+        start = getattr(pool, "start_layer", 0)
+        return [
+            start + offset
+            for offset, buf in enumerate(pool.index_k_buffer)
+            if buf is not None
+        ]
+
+    def _compute_index_k_schedule(self, forward_batch) -> None:
+        """Derive the two deferred issue points from this rank's direct set.
+
+        ``index_k_leading_direct_layers`` is the config-derived leading run
+        (a prefix of the full-layer sequence); ``index_k_direct_layers`` is a
+        superset holding the opt-in extra direct layers after it. The first
+        copy is issued once the WHOLE leading run has finished scoring, and
+        the second once the FIRST extra direct layer has finished. When there
+        is no extra direct layer both copies are issued at the end of the
+        leading run, which keeps the old two-ahead head start but moves it off
+        the forward head. A rank without any leading direct layer gets
+        ``None`` and keeps issuing both copies at forward entry.
+        """
+        self._ensure_index_k_state()
+        pool = forward_batch.token_to_kv_pool
+        direct = getattr(pool, "index_k_direct_layers", ())
+        full_layers = self._index_k_layer_ids(pool)
+        # The leading run is the model's config-derived prefix of full
+        # indexers. Prefer the explicit set (a superset of `direct` may be
+        # opt-in); fall back to a topology walk for bare test pools.
+        leading_ids = getattr(pool, "index_k_leading_direct_layers", None)
+        if leading_ids is not None:
+            leading = [lid for lid in full_layers if lid in leading_ids]
+            extra = [
+                lid
+                for lid in full_layers
+                if lid in direct and lid not in leading_ids
+            ]
+        else:
+            leading, extra = [], []
+            prev = None
+            leading_open = bool(full_layers) and full_layers[0] == 0
+            for lid in full_layers:
+                if (
+                    leading_open
+                    and lid in direct
+                    and (prev is None or lid == prev + 1)
+                ):
+                    leading.append(lid)
+                else:
+                    leading_open = False
+                    if lid in direct:
+                        extra.append(lid)
+                prev = lid
+        # Defer only when an extra direct layer actually follows the leading
+        # run; with no extra layer the legacy entry prefetch is strictly
+        # better (it copies the first swapped layer earlier), so keep it.
+        if leading and extra:
+            self._index_k_warmup_after_layer = leading[-1]
+            self._index_k_second_after_layer = extra[0]
+        else:
+            self._index_k_warmup_after_layer = None
+            self._index_k_second_after_layer = None
+        # Layer topology is constant per rank; log the derived schedule once
+        # instead of once per decode step.
+        key = (tuple(full_layers), tuple(sorted(direct)))
+        if key != getattr(self, "_index_k_schedule_key", None):
+            self._index_k_schedule_key = key
+            logger.info(
+                "index-K schedule: direct leading=%s extra=%s "
+                "warmup_after=%s second_after=%s",
+                leading,
+                extra,
+                self._index_k_warmup_after_layer,
+                self._index_k_second_after_layer,
+            )
+
     def _first_full_index_k_layers(
         self, forward_batch, count: int = 2
     ) -> list:
         """First ``count`` swapped full layers of this rank, in layer order.
 
-        Leading full indexers that stay in DDR (``index_k_direct_layers``)
-        are skipped: the HBM mirrors must start at the first full layer that
-        follows a shared gap, so their DMAs overlap the intervening compute
+        Full indexers that stay in DDR (``index_k_direct_layers``) are
+        skipped: the HBM mirrors must start at the first full layer that is
+        actually swapped, so their DMAs overlap the intervening compute
         instead of stalling back-to-back full layers.
         """
         pool = forward_batch.token_to_kv_pool
@@ -1188,13 +1299,15 @@ class KunpengSwapManager:
     def swap_first_index_k_layers(
         self, forward_batch, count: int = 2
     ) -> None:
-        """Prefetch the first ``count`` swapped full layers at forward entry.
+        """Prefetch the first ``count`` swapped full layers of a forward.
 
-        Both mirrors are free here, so issuing two copies gives the pipeline a
-        two-full-layer head start; per-layer calls then refill whichever mirror
-        has been consumed. This is identical for whole-layer and block-wise
-        mode -- the latter still has two independent mirrors, it just DMAs
-        fewer pages into each.
+        Called at forward entry when no deferred schedule is active, or with
+        ``count=1`` at the end of a leading direct run (see
+        :meth:`on_layer_attention_end`). Both mirrors are free at that point,
+        so issuing ``count`` copies gives the pipeline a head start; per-layer
+        calls then refill whichever mirror has been consumed. This is identical
+        for whole-layer and block-wise mode -- the latter still has two
+        independent mirrors, it just DMAs fewer pages into each.
         """
         self._ensure_index_k_state()
         # Pure-idle forwards (batch_size == 0) never run init_forward_metadata,
@@ -1210,9 +1323,7 @@ class KunpengSwapManager:
         # New forward: mirrors' events were drained by their consumers. Reset
         # bookkeeping; event counters are left untouched (appending to an
         # already-empty table is a no-op).
-        self._index_k_buffer_layers = [None, None]
-        self._index_k_buffer_free = [True, True]
-        self._index_k_next_buffer = 0
+        self._reset_index_k_pipeline()
         pool = forward_batch.token_to_kv_pool
         start = getattr(pool, "start_layer", 0)
         for layer_id in self._first_full_index_k_layers(forward_batch, count):
@@ -1256,6 +1367,63 @@ class KunpengSwapManager:
                 continue
             self.swap_index_k_layer(layer_id, buf)
             return
+
+    def on_forward_entry(self, forward_batch) -> None:
+        """Forward entry: reset the ping-pong state and issue (or defer) the
+        first copies.
+
+        A rank that owns the leading direct run defers every index-K DMA until
+        that run has been scored: issuing them at entry would put eight ranks
+        of whole-layer copies on the DDR fabric while those direct layers are
+        reading the same DDR pool, which is exactly the stall this schedule
+        removes. Ranks without a leading direct run keep the legacy entry
+        prefetch of two layers.
+        """
+        self._ensure_index_k_state()
+        if not self.enable_swap_index_k_in or self._idle_forward:
+            return
+        self._compute_index_k_schedule(forward_batch)
+        if self._index_k_warmup_after_layer is None:
+            self.swap_first_index_k_layers(forward_batch, count=2)
+            self._index_k_armed = True
+            self._index_k_second_pending = False
+            return
+        self._reset_index_k_pipeline()
+        self._index_k_armed = False
+        self._index_k_second_pending = False
+
+    def on_layer_attention_end(
+        self, layer_id: int, forward_batch
+    ) -> None:
+        """Per-layer index-K prefetch driver, called after attention.
+
+        Deferred mode timeline (GLM-5.3, extra direct = layer 6):
+
+            L2 end -> mirror A = L10, arm, hold the second copy
+            L3..L5 -> nothing (the hold keeps L14 from racing L10)
+            L6 end -> release the hold, mirror B = L14
+            L10 .. -> normal two-ahead refill
+
+        Without a leading direct run this is just the legacy per-layer refill.
+        """
+        self._ensure_index_k_state()
+        if not self.enable_swap_index_k_in or self._idle_forward:
+            return
+        warmup = self._index_k_warmup_after_layer
+        if warmup is None:
+            self.swap_next_index_k_layer(layer_id, forward_batch)
+            return
+        if layer_id == warmup:
+            self.swap_first_index_k_layers(forward_batch, count=1)
+            self._index_k_armed = True
+            self._index_k_second_pending = True
+        if (
+            self._index_k_second_pending
+            and layer_id >= self._index_k_second_after_layer
+        ):
+            self._index_k_second_pending = False
+        if self._index_k_armed and not self._index_k_second_pending:
+            self.swap_next_index_k_layer(layer_id, forward_batch)
 
     def wait_index_k_swap_in(self, layer_id: Optional[int] = None) -> None:
         """Drain the DDR→HBM copy events of ``layer_id``'s mirror.

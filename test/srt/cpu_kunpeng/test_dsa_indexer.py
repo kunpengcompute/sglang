@@ -919,6 +919,95 @@ def test_index_k_double_buffer_prefetch():
         kunpeng.kupl_sdma_wait_all = orig_wait
 
 
+def test_index_k_deferred_schedule():
+    """M: deferred index-K schedule (extra direct layer / L10 after direct run).
+
+    GLM-5.3 shape: full at 0,1,2,6,10,14,18. The first three are the direct
+    leading run, layer 6 is the opt-in extra direct layer. Nothing may be
+    issued at forward entry; L10 is issued only after L2, L14 only after L6,
+    and the steady-state ping-pong then refills L18 after L10 is consumed.
+    """
+    try:
+        from sglang.srt.graph import ops as kunpeng
+        from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import (
+            KunpengSwapManager,
+        )
+    except Exception:
+        print("  [skip] swap_manager not importable")
+        return
+
+    from types import SimpleNamespace
+
+    mgr = object.__new__(KunpengSwapManager)
+    mgr.enable_swap_index_k_in = True
+    mgr._idle_forward = False
+    mgr._kv_end_layer = 20
+    mgr._ensure_index_k_state()
+    hbm = [torch.zeros(4, 4, dtype=torch.bfloat16) for _ in range(2)]
+    mgr._index_k_hbm_buffers = hbm
+    mgr._index_k_swap_in_event_tensors = [
+        torch.zeros(8, dtype=torch.int32) for _ in range(2)
+    ]
+    mgr._index_k_swap_in_event_num_tensors = [
+        torch.tensor([0], dtype=torch.int32) for _ in range(2)
+    ]
+
+    full_by_layer = {
+        i: torch.zeros(4, 4, dtype=torch.bfloat16) for i in (0, 1, 2, 6, 10, 14, 18)
+    }
+    pool = SimpleNamespace(
+        start_layer=0,
+        index_k_buffer=[full_by_layer.get(i) for i in range(20)],
+        # L6 is an opt-in extra direct layer.
+        index_k_direct_layers=frozenset({0, 1, 2, 6}),
+        index_k_leading_direct_layers=frozenset({0, 1, 2}),
+    )
+    fb = SimpleNamespace(token_to_kv_pool=pool)
+    ptr_to_layer = {t.data_ptr(): i for i, t in full_by_layer.items()}
+
+    orig_swapin = kunpeng.kupl_sdma_kv_swapin
+    orig_wait = kunpeng.kupl_sdma_wait_all
+    issued = []
+
+    def fake_swapin(dst, src, events, event_num, total_bytes, profile_name=""):
+        issued.append((ptr_to_layer[src.data_ptr()], dst.data_ptr()))
+
+    def fake_wait(events, event_num, profile_name=""):
+        event_num[0] = 0
+
+    kunpeng.kupl_sdma_kv_swapin = fake_swapin
+    kunpeng.kupl_sdma_wait_all = fake_wait
+    try:
+        mgr.on_forward_entry(fb)
+        assert mgr._index_k_warmup_after_layer == 2
+        assert mgr._index_k_second_after_layer == 6
+        assert issued == [], f"entry must defer every copy, got {issued}"
+
+        # Leading direct run: no copy until the run's last layer ends.
+        for layer_id in (0, 1):
+            mgr.on_layer_attention_end(layer_id, fb)
+        assert issued == [], issued
+        mgr.on_layer_attention_end(2, fb)
+        assert [(l, d) for l, d in issued] == [(10, hbm[0].data_ptr())], issued
+
+        # The second copy is held back across the shared gap L3..L5.
+        for layer_id in (3, 4, 5):
+            mgr.on_layer_attention_end(layer_id, fb)
+        assert len(issued) == 1, issued
+
+        # L6 (extra direct) ends -> L14 to the second mirror, two-ahead restored.
+        mgr.on_layer_attention_end(6, fb)
+        assert issued[-1] == (14, hbm[1].data_ptr()), issued
+
+        # Steady state: consume L10, refill its mirror with L18.
+        mgr.wait_index_k_swap_in(10)
+        mgr.on_layer_attention_end(10, fb)
+        assert issued[-1] == (18, hbm[0].data_ptr()), issued
+    finally:
+        kunpeng.kupl_sdma_kv_swapin = orig_swapin
+        kunpeng.kupl_sdma_wait_all = orig_wait
+
+
 def test_index_k_blockwise_swap():
     """M: block-wise index-K swap reuses the two ping-pong mirrors + remapping.
 
@@ -2719,6 +2808,7 @@ def main():
         ("D. test_count_indexer_layers_ranges", test_count_indexer_layers_ranges),
         ("M. test_leading_full_indexer_layers", test_leading_full_indexer_layers),
         ("M. test_index_k_swap_skips_direct_layers", test_index_k_swap_skips_direct_layers),
+        ("M. test_index_k_deferred_schedule", test_index_k_deferred_schedule),
         ("M. test_index_k_blockwise_swap", test_index_k_blockwise_swap),
         ("M. test_index_k_blockwise_event_budget_fallback", test_index_k_blockwise_event_budget_fallback),
         ("D. test_skip_topk_chain", test_skip_topk_chain),

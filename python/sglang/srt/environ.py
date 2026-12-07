@@ -688,6 +688,13 @@ class Envs:
     # the two pools live in separate shm segments and may use different group
     # sizes (the index-K rows are identical on every attn-TP rank).
     SGLANG_KUNPENG_INDEXER_SHARE_GROUP = EnvInt(0)
+    # Extra direct-DDR FULL indexers for the DSA index-K swap. The config
+    # derived leading run (GLM-5.3: layers 0/1/2) always stays in DDR; setting
+    # this to N > 0 extends it by the next N full indexers (GLM-5.3 with 1:
+    # layer 6), removing the first swap-in stall from the forward head. Only
+    # effective when a real leading run exists (leading_full_indexer_layers
+    # > 0); degenerate models keep their legacy all-swap behaviour.
+    SGLANG_KUNPENG_INDEX_K_EXTRA_DIRECT = EnvInt(0)
     # DSA index-K cache FP8 (e4m3) storage: bf16 rows -> uint8 e4m3 codes +
     # one ue8m0 scale byte per token (129 vs 256 B/token); scoring
     # dequantizes in the kutacc kernel. All ranks of a shared index-K group
