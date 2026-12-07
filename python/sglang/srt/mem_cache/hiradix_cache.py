@@ -1403,6 +1403,10 @@ class HiRadixCache(RadixCache):
         self.writing_check()
         self.loading_check()
         if self.enable_storage:
+            if self.l1l3_only:
+                # Two-tier: L1 slots for hit pages are taken here (scheduler
+                # thread), after the async L3 hit query has returned.
+                self._promote_pending_prefetch_allocs()
             self.drain_storage_control_queues()
             if self.l1l3_only:
                 self._trim_storage_index()
@@ -1495,8 +1499,19 @@ class HiRadixCache(RadixCache):
         ]
 
         if operation.host_indices is None:
-            # prefetch has not been issued due to insufficient host memory
-            return True
+            if self.l1l3_only and not operation.is_terminated():
+                if getattr(operation, "need_l1_alloc", False):
+                    # L3 query returned enough hits: allocate the L1 slots now
+                    # (scheduler thread), then the read runs on the I/O thread.
+                    if not self._alloc_l1_for_prefetch(req_id, operation):
+                        return True
+                else:
+                    # Hit query is still running; report not-ready so the PP
+                    # prefetch gate keeps waiting within its budget.
+                    return False
+            else:
+                # Three-tier pre-allocated host slots, or a revoked operation.
+                return True
 
         if not self.can_terminate_prefetch(operation):
             return False
@@ -1555,6 +1570,10 @@ class HiRadixCache(RadixCache):
             completed_tokens_tensor, torch.distributed.ReduceOp.MIN
         )
         min_completed_tokens = completed_tokens_tensor.item()
+        if self.l1l3_only:
+            # Two-tier allocates L1 slots only after the hit query, so the
+            # tuple snapshot is None; use the operation's allocated slots.
+            host_indices = operation.host_indices
         if min_completed_tokens == 0:
             # No token prefix is common to every TP rank, so nothing can be
             # published and the scheduler will recompute the whole request
@@ -1643,8 +1662,9 @@ class HiRadixCache(RadixCache):
             return
 
         _, _, _, operation = self.ongoing_prefetch[req_id]
-        if operation.host_indices is None:
-            return
+        # Mark regardless of host_indices: two-tier deferred allocation keeps
+        # host_indices None until the hit query returns, and the abort must
+        # still stop a later alloc/read for this request.
         operation.mark_terminate()
 
     def pop_prefetch_loaded_tokens(self, req_id: str) -> int:
@@ -1763,32 +1783,15 @@ class HiRadixCache(RadixCache):
 
         last_host_node.protect_host()
         if self.l1l3_only:
-            # No L2: allocate the target pages in the L1 device pool so the
-            # prefetch scatters straight into them. Evict from L1 first if the
-            # pool is short; if even that is not enough, drop the prefetch.
-            host_indices = self.cache_controller.mem_pool_device_allocator.alloc(
-                prefetch_length
-            )
-            if host_indices is None:
-                self.evict(EvictParams(num_tokens=prefetch_length))
-                host_indices = self.cache_controller.mem_pool_device_allocator.alloc(
-                    prefetch_length
-                )
-            if host_indices is None:
-                last_host_node.release_host()
-                return
-            if _hicache_debug():
-                logger.info(
-                    "[hicache] prefetch L1 alloc: req=%s, need=%d, got=%d, occupied=%d/%d",
-                    req_id,
-                    prefetch_length,
-                    len(host_indices),
-                    self.cache_controller.prefetch_tokens_occupied,
-                    self.cache_controller.prefetch_capacity_limit,
-                )
+            # No L2 staging pool: prefetch lands in the L1 device pool, which is
+            # shared with prefill. Allocating the whole prefix up front would
+            # park up to 131k tokens there for the duration of the (slow) L3 hit
+            # query and then evict/release it again on a 0-hit miss. Queue the
+            # operation only; the slots are allocated after the query proves
+            # enough hits (_alloc_l1_for_prefetch, scheduler thread).
             operation = self.cache_controller.prefetch(
                 req_id,
-                host_indices,
+                None,
                 prefetch_key,
                 last_hash,
                 prefix_keys,
@@ -1797,10 +1800,19 @@ class HiRadixCache(RadixCache):
             self.ongoing_prefetch[req_id] = (
                 last_host_node,
                 prefetch_key,
-                host_indices,
+                None,
                 operation,
             )
             self.cache_controller.prefetch_tokens_occupied += len(prefetch_key)
+            if _hicache_debug():
+                logger.info(
+                    "[hicache] prefetch queued (L1 alloc deferred): req=%s, "
+                    "need=%d, occupied=%d/%d",
+                    req_id,
+                    prefetch_length,
+                    self.cache_controller.prefetch_tokens_occupied,
+                    self.cache_controller.prefetch_capacity_limit,
+                )
             return
 
         host_indices = self.cache_controller.mem_pool_host.alloc(prefetch_length)
@@ -1834,6 +1846,68 @@ class HiRadixCache(RadixCache):
             operation,
         )
         self.cache_controller.prefetch_tokens_occupied += len(prefetch_key)
+
+    def _alloc_l1_for_prefetch(
+        self, req_id: str, operation: PrefetchOperation
+    ) -> bool:
+        """Allocate a hit prefix in the shared L1 device pool (two-tier only).
+
+        Called only after the L3 hit query proved ``hit >= prefetch_threshold``.
+        Allocation/eviction touch the KV pool shared with prefill, so this runs
+        on the scheduler thread — never on the storage threads.
+        """
+        n = len(operation.hash_value) * self.page_size
+        if n <= 0:
+            operation.need_l1_alloc = False
+            operation.mark_terminate()
+            self.cache_controller.prefetch_revoke_queue.put(req_id)
+            return False
+
+        host_indices = self.cache_controller.mem_pool_device_allocator.alloc(n)
+        if host_indices is None:
+            self.evict(EvictParams(num_tokens=n))
+            host_indices = self.cache_controller.mem_pool_device_allocator.alloc(n)
+        if host_indices is None:
+            # Still short even after eviction: drop the prefetch and recompute.
+            operation.need_l1_alloc = False
+            operation.mark_terminate()
+            self.cache_controller.prefetch_revoke_queue.put(req_id)
+            return False
+
+        operation.host_indices = host_indices
+        operation.need_l1_alloc = False
+        # The transfer starts now, not when the operation was queued: reset the
+        # timeout budget so a slow (NFS) hit query does not expire the read.
+        operation.mark_transfer_start()
+        self.cache_controller.prefetch_buffer.put(operation)
+        if _hicache_debug():
+            logger.info(
+                "[hicache] prefetch L1 alloc (deferred): req=%s, need=%d, got=%d, "
+                "occupied=%d/%d",
+                req_id,
+                n,
+                len(host_indices),
+                self.cache_controller.prefetch_tokens_occupied,
+                self.cache_controller.prefetch_capacity_limit,
+            )
+        return True
+
+    def _promote_pending_prefetch_allocs(self):
+        """Start reads for hit prefetches whose L1 slots are not allocated yet.
+
+        Runs once per scheduler iteration so a hit request that is not the
+        current queue head still gets its slots and begins reading.
+        """
+        for req_id, (_, _, host_indices, operation) in list(
+            self.ongoing_prefetch.items()
+        ):
+            if (
+                host_indices is None
+                and operation.host_indices is None
+                and getattr(operation, "need_l1_alloc", False)
+                and not operation.is_terminated()
+            ):
+                self._alloc_l1_for_prefetch(req_id, operation)
 
     def _insert_helper_device(
         self, node: TreeNode, key: RadixKey, value, hash_value
@@ -2133,6 +2207,14 @@ class HiRadixCache(RadixCache):
             rid
         ]
         if operation.host_indices is None:
+            # Two-tier deferred allocation: nothing was read for this request
+            # (query pending or miss). Drop the entry, keeping the same TP
+            # barrier as the normal path so ranks stay in lockstep.
+            self.cache_controller.terminate_prefetch(operation)
+            self._barrier_attn_groups()
+            last_host_node.release_host()
+            del self.ongoing_prefetch[rid]
+            self.cache_controller.prefetch_tokens_occupied -= len(prefetch_key)
             return
 
         completed_tokens, _ = self.cache_controller.terminate_prefetch(operation)
