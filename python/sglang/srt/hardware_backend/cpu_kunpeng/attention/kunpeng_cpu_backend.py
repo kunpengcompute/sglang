@@ -1876,8 +1876,10 @@ class KunpengCpuBackend(AttentionBackend):
             # map would claim block-wise is active and then index the scorer's
             # page table with an empty DDR->HBM table.
             return
-        # SDMA event budget: block-wise swap consumes one event per page and
-        # two ping-pong mirrors stay in flight. Past the per-layer page cap the
+        # SDMA event budget: block-wise swap consumes one event per page (two
+        # with fp8 index-K, which also DMAs the ue8m0 scale bytes) and two
+        # ping-pong mirrors stay in flight. The cap from the swap manager
+        # already accounts for that multiplier. Past the per-layer page cap the
         # driver cannot serve that many events (kupl_memcpy_async -> -1), so
         # this step skips the block-wise map and falls back to a whole-layer
         # swap of the same full-pool-sized mirrors. The map was reset at forward

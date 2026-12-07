@@ -390,29 +390,33 @@ class KunpengGraphRunner:
             # Any full (non-skip-topk) layer has the same flat geometry; skip
             # layers carry None. Sized by the first runner (target/draft) like
             # the KV HBM buffer -- swap_index_k_layer fails loudly on a mismatch.
-            # dtype = index_k_dtype: uint8 e4m3 code rows with fp8 index-K (the
-            # ue8m0 scale bytes stay DDR-resident, no scale mirror).
+            # dtype = index_k_dtype: uint8 e4m3 code rows with fp8 index-K.
             full_index_k = next(b for b in nsa_pool.index_k_buffer if b is not None)
             # These are the ONLY two index-K HBM swap buffers. Block-wise mode
             # reuses them (page DMA into compacted ids 0..N-1) instead of
             # allocating a third buffer, so the swap footprint is always
             # exactly 2 layers on this decode rank regardless of the switch.
+            # A scaled pool (today fp8 e4m3 + ue8m0) carries a per-token scale
+            # row that the swap manager must mirror in block-wise mode; pass
+            # that fact as has_scale (format-agnostic) rather than the quant
+            # scheme, so another scaled dtype needs no manager change.
+            index_k_has_scale = bool(getattr(nsa_pool, "index_k_is_fp8", False))
             self.swap_mgr.init_index_k_buffer(
                 num_slots=full_index_k.shape[0],
                 index_head_dim=full_index_k.shape[1],
                 dtype=nsa_pool.index_k_dtype,
+                has_scale=index_k_has_scale,
             )
-            if self.swap_mgr.enable_swap_index_k_blockwise:
-                # Slot-compacted writes cannot update the DDR-only fp8 scale
-                # row alongside the code mirror with a single write loc.
-                if getattr(nsa_pool, "index_k_is_fp8", False):
-                    raise RuntimeError(
-                        "SGLANG_KUNPENG_SWAP_INDEX_K_BLOCKWISE=1 does not yet "
-                        "support fp8 index-K (SGLANG_KUNPENG_INDEXER_K_FP8=1): "
-                        "the ue8m0 scale row stays DDR-resident while the code "
-                        "mirror is slot-compacted, so the single-loc quantize "
-                        "store cannot update both. Disable one of the switches."
-                    )
+            if self.swap_mgr.enable_swap_index_k_blockwise and index_k_has_scale:
+                # Block-wise swap mirrors BOTH the e4m3 code pages and the
+                # per-token ue8m0 scale bytes into compacted HBM rows (one
+                # scale mirror per code mirror, allocated inside
+                # init_index_k_buffer). The scorer's remapped page table then
+                # addresses code and scale in the same compacted coordinate.
+                logger.info(
+                    "index-K block-wise swap enabled with a scaled (fp8) pool: "
+                    "code and ue8m0 scale pages are both mirrored into HBM."
+                )
 
     def _move_parameter_to_hbw(self, name, param, label=None):
         """Move a parameter while preserving its scale backing view and tail."""
@@ -2005,10 +2009,17 @@ class KunpengGraphRunner:
             ):
                 if buf is not None:
                     fixed.append(buf)
-        # No extra fixed storage for block-wise index-K swap: both mirrors and
-        # their SDMA event tables are already registered by the
-        # enable_swap_index_k_in block above, and the block swap-in op writes
-        # into those same mirrors.
+            # fp8 block-wise swap: the compacted ue8m0 scale mirrors are the
+            # fixed destinations of the per-page scale block swap-in and the
+            # scorer's HBM scale input, so they must be registered just like
+            # the code mirrors. Empty for bf16 / whole-layer-only fp8 runs.
+            for buf in self.swap_mgr._index_k_scale_hbm_buffers:
+                if buf is not None:
+                    fixed.append(buf)
+        # No extra fixed storage beyond the scale mirrors above: both code
+        # mirrors and their SDMA event tables are already registered by the
+        # enable_swap_index_k_in block, and the block swap-in op writes into
+        # those same buffers.
         if self.swap_mgr.enable_swap_kv_out:
             for buf in (
                 self.swap_mgr._kv_ddr_event_tensor,

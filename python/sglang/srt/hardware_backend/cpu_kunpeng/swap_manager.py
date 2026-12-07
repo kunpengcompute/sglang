@@ -47,6 +47,22 @@ Behavior (controlled by environment variables):
     automatically falls back to the whole-layer swap instead of overflowing
     the SDMA driver.
 
+    fp8 additionally needs a SCALE mirror in block-wise mode. The pool keeps
+    one ue8m0 scale byte per token in a separate ``[num_slots]`` uint8 row,
+    and the scorer indexes that row with the same flat slot id it resolves
+    through the page table for the code rows. Whole-layer swap keeps the DDR
+    flat slot space 1:1, so the code mirror and the DDR scale row stay in one
+    coordinate system and the scale row is read straight from DDR (never
+    mirrored). Block-wise swap compacts the code pages to HBM ids 0..N-1, so
+    an absolute-slot indexed DDR scale row would supply the WRONG token's
+    scale at every scored position. A scaled pool therefore allocates one
+    compacted uint8 scale mirror per code mirror, DMAs the page's scale bytes
+    with the same page ids over the same event table (one extra event per
+    page, hence the halved page cap), and double-writes this step's new-token
+    scale bytes onto it. The DDR scale row stays authoritative for PD /
+    shared-segment / HiCache. The swap layer keys off ``has_scale`` (a pool
+    with a per-token scale row) rather than a concrete quant format.
+
 Usage:
     mgr = KunpengSwapManager.get_instance()
 
@@ -187,6 +203,21 @@ class KunpengSwapManager:
         self._index_k_layer: Optional[int] = None
         # Legacy alias (buffer 0) for introspection / external callers.
         self._cur_index_k_hbm: Optional[torch.Tensor] = None
+        # Scaled index-K pools only (today the fp8 e4m3 + ue8m0 layout): one
+        # compacted scale-byte mirror per code mirror, allocated only when
+        # block-wise swap is on. Whole-layer mode keeps the scale row
+        # DDR-resident (the code mirror shares the DDR flat slot space, so the
+        # kernel indexes the DDR scale row directly); block-wise mode compacts
+        # the code pages to HBM ids 0..N-1 and needs a scale row in that SAME
+        # compacted coordinate, hence these mirrors. Both entries stay None for
+        # code-only (bf16) pools and whole-layer-only scaled runs.
+        self._index_k_scale_hbm_buffers = [None, None]
+        # Whether the index-K pool carries a per-token scale row that must be
+        # mirrored alongside the codes in block-wise mode. Today only fp8
+        # (e4m3 + ue8m0) sets it, but the swap layer keys off "has a scale row"
+        # rather than the concrete quant format so other scaled dtypes plug in
+        # without touching this manager.
+        self._index_k_has_scale: bool = False
 
         # Block-wise index-K swap (decode/verify): per-step DDR->HBM page map,
         # shared by all full layers (the index-K pool is one flat slot space).
@@ -833,6 +864,10 @@ class KunpengSwapManager:
             self._index_k_swap_in_event_tensors = [None, None]
         if not hasattr(self, "_index_k_swap_in_event_num_tensors"):
             self._index_k_swap_in_event_num_tensors = [None, None]
+        if not hasattr(self, "_index_k_scale_hbm_buffers"):
+            self._index_k_scale_hbm_buffers = [None, None]
+        if not hasattr(self, "_index_k_has_scale"):
+            self._index_k_has_scale = False
         # Block-wise state: object.__new__ test instances never ran __init__,
         # so default to "block-wise off" and lazily materialise the fields.
         if not hasattr(self, "enable_swap_index_k_blockwise"):
@@ -863,20 +898,30 @@ class KunpengSwapManager:
         num_slots: int,
         index_head_dim: int,
         dtype: torch.dtype = torch.bfloat16,
+        has_scale: bool = False,
     ) -> None:
         """Allocate the ONLY two HBM index-K mirrors. Idempotent.
 
         Shape: ``(num_slots, index_head_dim)`` each, ``dtype`` from the pool
-        (bf16 rows, or uint8 e4m3 codes with SGLANG_KUNPENG_INDEXER_K_FP8 --
-        the mirror covers ONLY the code rows; the per-token ue8m0 scale bytes
-        are never mirrored, scoring reads them straight from DDR). Recycled
-        in ping-pong order across full layers: while one is being scored by
-        the current full indexer, the other can already hold the next
-        layer's copy.
+        (bf16 rows, or uint8 e4m3 codes with SGLANG_KUNPENG_INDEXER_K_FP8).
+        Recycled in ping-pong order across full layers: while one is being
+        scored by the current full indexer, the other can already hold the
+        next layer's copy.
 
         Both whole-layer and block-wise swap share these mirrors: block-wise
         only changes the DMA granularity (pages actually scored, written at
-        compacted ids 0..N-1) and never allocates a third buffer.
+        compacted ids 0..N-1) and never allocates a third code buffer.
+
+        ``has_scale`` marks a pool that carries a per-token scale row beside
+        the codes (today only the fp8 e4m3 + ue8m0 layout). With block-wise
+        swap it additionally allocates one compacted scale-byte mirror
+        ``(num_slots,)`` uint8 per code mirror: the scale row cannot stay
+        DDR-resident in block-wise mode because the scorer's page table is
+        remapped to the compacted HBM ids, so a flat absolute-slot DDR scale
+        row would be read at the wrong token. The scale mirrors are DMAs over
+        the same page set / event table as the codes and double-written at the
+        compacted new-token slots. Whole-layer swap keeps the scale row
+        DDR-resident and allocates nothing extra here.
         Must be called before :meth:`swap_index_k_layer`.
         """
         self._ensure_index_k_state()
@@ -885,6 +930,7 @@ class KunpengSwapManager:
             or self._index_k_hbm_buffers[0] is not None
         ):
             return
+        self._index_k_has_scale = bool(has_scale)
         shape = (num_slots, index_head_dim)
         self._index_k_hbm_buffers = [
             self._hbw_pool.alloc(shape, dtype=dtype) for _ in range(2)
@@ -894,6 +940,34 @@ class KunpengSwapManager:
             "index-K HBM buffers allocated: 2 x shape=%s dtype=%s",
             shape,
             dtype,
+        )
+        if has_scale and self.enable_swap_index_k_blockwise:
+            # One scale byte per token, full-pool sized just like the code
+            # mirror so the same compacted page ids address both.
+            scale_shape = (num_slots,)
+            self._index_k_scale_hbm_buffers = [
+                self._hbw_pool.alloc(scale_shape, dtype=torch.uint8)
+                for _ in range(2)
+            ]
+            logger.info(
+                "index-K scale HBM mirrors allocated: 2 x shape=%s "
+                "dtype=uint8 (block-wise compacted per-token scale rows)",
+                scale_shape,
+            )
+
+    def index_k_blockwise_uses_scale_mirror(self) -> bool:
+        """Whether block-wise scoring must read a compacted HBM scale row.
+
+        True only for a scaled index-K pool while block-wise swap is active
+        this step. Whole-layer swap (compaction off / event-budget fallback)
+        and direct DDR indexers keep reading the authoritative DDR scale row
+        instead.
+        """
+        self._ensure_index_k_state()
+        return bool(
+            self._index_k_has_scale
+            and self._index_k_scale_hbm_buffers[0] is not None
+            and self.index_k_blockwise_active()
         )
 
     def index_k_hbm_capacity_pages(self, page_size: int) -> int:
@@ -945,15 +1019,29 @@ class KunpengSwapManager:
         self._index_k_blockwise_ddr_to_hbw = ddr_to_hbw
         self._index_k_blockwise_page_size = int(page_size)
 
+    def _index_k_events_per_page(self) -> int:
+        """SDMA events one swapped page consumes on a single mirror.
+
+        Code-only pools: one event (the code page only). A scaled pool in
+        block-wise mode also DMAs the page's scale bytes into its scale mirror,
+        so each page costs two events sharing the mirror's one event table.
+        """
+        self._ensure_index_k_state()
+        if self._index_k_has_scale and self._index_k_scale_hbm_buffers[0] is not None:
+            return 2
+        return 1
+
     def index_k_blockwise_max_blocks(self) -> int:
         """Max unique DDR pages one layer may block-wise swap this run.
 
-        One SDMA event is consumed per page and the two ping-pong mirrors keep
-        two layers in flight, so this is capped at half the driver's in-flight
-        event limit (default 512). Overridden via
-        ``SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS``.
+        The base cap (default 512, overridable via
+        ``SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS``) is the per-mirror SDMA
+        event budget sized for ONE event per page with two ping-pong mirrors in
+        flight. Block-wise fp8 consumes two events per page (code + scale), so
+        the page cap is halved to keep the same driver event ceiling.
         """
-        return _index_k_blockwise_max_blocks()
+        base = _index_k_blockwise_max_blocks()
+        return max(1, base // self._index_k_events_per_page())
 
     def index_k_blockwise_supported(self, num_blocks: int) -> bool:
         """Whether *num_blocks* unique pages fit the block-wise SDMA budget.
@@ -1042,8 +1130,26 @@ class KunpengSwapManager:
         """
         return layer_id in getattr(pool, "index_k_direct_layers", ())
 
+    @staticmethod
+    def _index_k_scale_ddr_for(pool, layer_id: int) -> Optional[torch.Tensor]:
+        """The layer's DDR ue8m0 scale row for fp8 pools, else None.
+
+        bf16 pools and skip-topk layers carry no scale buffer; returning None
+        keeps the block swap-in on the code-only path.
+        """
+        if not getattr(pool, "index_k_is_fp8", False):
+            return None
+        start = getattr(pool, "start_layer", 0)
+        scale_buffers = getattr(pool, "index_k_scale_buffer", None)
+        if not scale_buffers:
+            return None
+        return scale_buffers[layer_id - start]
+
     def swap_index_k_layer(
-        self, layer_id: int, index_k_ddr: torch.Tensor
+        self,
+        layer_id: int,
+        index_k_ddr: torch.Tensor,
+        index_k_scale_ddr: Optional[torch.Tensor] = None,
     ) -> None:
         """Copy one FULL layer's index-K DDR cache into an HBM mirror via SDMA.
 
@@ -1058,6 +1164,12 @@ class KunpengSwapManager:
         only this step's scored pages into pages 0..N-1 of the SAME mirror;
         the ping-pong pipeline and the two-buffer HBM footprint are identical
         in both modes.
+
+        ``index_k_scale_ddr`` is the layer's ue8m0 scale row (fp8 only). It is
+        ignored except in block-wise fp8 mode, where the matching compacted
+        scale pages are DMA'd into the scale mirror over the same event table
+        as the codes (one extra event per page), so scoring can index code and
+        scale through one remapped page table.
 
         Callers must skip layers in ``pool.index_k_direct_layers`` (the
         leading full indexers that stay in DDR); recording one of those here
@@ -1102,8 +1214,20 @@ class KunpengSwapManager:
             raise RuntimeError("index-K SDMA event tables not initialised.")
 
         if self.index_k_blockwise_active():
+            scale_hbm = self._index_k_scale_hbm_buffers[buf_idx]
+            if self._index_k_has_scale and scale_hbm is None:
+                raise RuntimeError(
+                    "index-K scaled block-wise swap active but no compacted "
+                    "HBM scale mirror was allocated; init_index_k_buffer must "
+                    "run with has_scale=True while block-wise swap is enabled."
+                )
             self._issue_index_k_block_swapin(
-                hbm, index_k_ddr, event_tensor, event_num_tensor
+                hbm,
+                index_k_ddr,
+                event_tensor,
+                event_num_tensor,
+                scale_hbm=scale_hbm,
+                scale_ddr=index_k_scale_ddr,
             )
         else:
             total_bytes = index_k_ddr.numel() * index_k_ddr.element_size()
@@ -1126,6 +1250,8 @@ class KunpengSwapManager:
         index_k_ddr: torch.Tensor,
         event_tensor: torch.Tensor,
         event_num_tensor: torch.Tensor,
+        scale_hbm: Optional[torch.Tensor] = None,
+        scale_ddr: Optional[torch.Tensor] = None,
     ) -> None:
         """DMA this step's scored DDR pages into one of the two HBM mirrors.
 
@@ -1135,6 +1261,12 @@ class KunpengSwapManager:
         :meth:`wait_index_k_swap_in` drains before the new-token HBM write.
         Pages land at compacted ids 0..N-1, matching the remapped scorer page
         table and write loc.
+
+        fp8 block-wise mode additionally DMAs each page's ue8m0 scale bytes
+        into the matching compacted scale mirror. The scale block is
+        ``page_size`` uint8 bytes (one byte per token) and reuses the same
+        block ids / event table, so one extra SDMA event is consumed per page
+        and the single wait drains both code and scale copies.
         """
         page_size = self._index_k_blockwise_page_size
         num_pages = self._index_k_blockwise_hbw_block_ids.shape[0]
@@ -1157,6 +1289,31 @@ class KunpengSwapManager:
             event_tensor,
             event_num_tensor,
         )
+        if scale_hbm is not None:
+            if scale_ddr is None:
+                raise RuntimeError(
+                    "index-K fp8 block-wise swap: a compacted scale mirror was "
+                    "allocated but no DDR ue8m0 scale row was supplied to "
+                    "swap_index_k_layer; pass the layer's index_k_scale_buffer."
+                )
+            if scale_ddr.shape[0] != index_k_ddr.shape[0]:
+                raise RuntimeError(
+                    "index-K fp8 block-wise swap: scale row length "
+                    f"{scale_ddr.shape[0]} != code slot count "
+                    f"{index_k_ddr.shape[0]}; the scale mirror shares the code "
+                    "pool's flat slot space."
+                )
+            # One ue8m0 byte per token: a page holds page_size scale bytes.
+            scale_block_bytes = page_size * scale_hbm.element_size()
+            kunpeng.kupl_sdma_kv_block_swapin(
+                scale_hbm,
+                scale_ddr,
+                self._index_k_blockwise_ddr_block_ids,
+                self._index_k_blockwise_hbw_block_ids,
+                scale_block_bytes,
+                event_tensor,
+                event_num_tensor,
+            )
 
     def _first_full_index_k_layers(
         self, forward_batch, count: int = 2
@@ -1217,7 +1374,9 @@ class KunpengSwapManager:
         start = getattr(pool, "start_layer", 0)
         for layer_id in self._first_full_index_k_layers(forward_batch, count):
             self.swap_index_k_layer(
-                layer_id, pool.index_k_buffer[layer_id - start]
+                layer_id,
+                pool.index_k_buffer[layer_id - start],
+                self._index_k_scale_ddr_for(pool, layer_id),
             )
 
     def swap_first_index_k_layer(self, forward_batch) -> None:
@@ -1254,7 +1413,9 @@ class KunpengSwapManager:
                 continue
             if layer_id in self._index_k_buffer_layers:
                 continue
-            self.swap_index_k_layer(layer_id, buf)
+            self.swap_index_k_layer(
+                layer_id, buf, self._index_k_scale_ddr_for(pool, layer_id)
+            )
             return
 
     def wait_index_k_swap_in(self, layer_id: Optional[int] = None) -> None:
@@ -1308,3 +1469,28 @@ class KunpengSwapManager:
                 raise RuntimeError("index-K HBM buffer not allocated.")
             return hbm
         return self._cur_index_k_ddr
+
+    def get_index_k_scale_cache(self, layer_id: Optional[int] = None):
+        """Return the per-token scale row the scorer must use for ``layer_id``.
+
+        Block-wise steps of a scaled pool return the layer's compacted HBM
+        scale mirror, which shares the remapped page table with the code
+        mirror. Every other case (whole-layer swap, an event-budget fallback
+        step, a code-only pool) returns ``None`` so the caller keeps indexing
+        the authoritative DDR scale row -- whole-layer mirrors reuse the DDR
+        flat slot space, so no compacted scale row exists or is needed.
+        """
+        self._ensure_index_k_state()
+        if not self.index_k_blockwise_uses_scale_mirror():
+            return None
+        buf_idx = self._index_k_buffer_for(layer_id)
+        if buf_idx is None:
+            buf_idx = self._index_k_next_buffer  # last issued
+        scale_hbm = self._index_k_scale_hbm_buffers[buf_idx]
+        if scale_hbm is None:
+            raise RuntimeError(
+                "index-K scaled block-wise swap: compacted scale mirror not "
+                "allocated (init_index_k_buffer must run with has_scale=True "
+                "and block-wise swap enabled)."
+            )
+        return scale_hbm

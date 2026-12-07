@@ -16,14 +16,16 @@ Two storage dtypes (``SGLANG_KUNPENG_INDEXER_K_FP8``):
   the exact power-of-two ceil of amax/448 (the DSA index head_dim D is fixed
   at 128). 129 B/token vs bf16's
   256 B/token: ~50% capacity AND scoring-read bandwidth saving. The ue8m0
-  scale row is deliberately DDR-resident and never mirrored into HBW: the
-  scoring kernel reads it straight from DDR (1 B/token, negligible), so
-  the pool's HBW residency budget (the swap-in HBM mirror) is spent only
-  on the code rows. The store path quantizes bf16 rows on write
-  (``set_index_k_fp8_buffer_kunpeng``); scoring dequantizes to bf16 inside
-  the kutacc kernel (exact conversion), so the compute semantics are
-  unchanged. The shared-pool header carries the dtype, so a group with mixed
-  flags fails loudly at attach.
+  scale row stays DDR-resident under WHOLE-LAYER index-K swap (the mirror keeps
+  the DDR flat slot space 1:1, so the scoring kernel reads the scale straight
+  from DDR -- 1 B/token, negligible -- and the HBW residency budget is spent
+  only on the code rows). Under BLOCK-WISE index-K swap the code pages are
+  compacted to HBM ids 0..N-1, so the scale bytes are mirrored into a compacted
+  HBM scale row as well; the DDR row stays authoritative. The store path
+  quantizes bf16 rows on write (``set_index_k_fp8_buffer_kunpeng``); scoring
+  dequantizes to bf16 inside the kutacc kernel (exact conversion), so the
+  compute semantics are unchanged. The shared-pool header carries the dtype, so
+  a group with mixed flags fails loudly at attach.
 
 Shared (skip_topk) layers never read their index-K cache (they reuse the
 carried top-k), so no buffer is allocated for them -- pass
@@ -104,10 +106,15 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
         if self.index_k_is_fp8:
             self.index_k_scale_dtype = torch.uint8
             # Composable with the index-K HBM swap (SGLANG_KUNPENG_SWAP_
-            # INDEX_K_IN): the mirror covers ONLY the uint8 e4m3 code rows
-            # (same shape as the bf16 pool, half the bytes); the per-token
-            # ue8m0 scale bytes are deliberately DDR-resident and read
-            # straight from DDR at scoring time, so no scale mirror exists.
+            # INDEX_K_IN). Whole-layer swap mirrors ONLY the uint8 e4m3 code
+            # rows (same shape as the bf16 pool, half the bytes); the
+            # per-token ue8m0 scale bytes stay DDR-resident and are read
+            # straight from DDR at scoring time, because the whole-layer mirror
+            # keeps the DDR flat slot space 1:1. Block-wise swap
+            # (SGLANG_KUNPENG_SWAP_INDEX_K_BLOCKWISE) compacts the code pages to
+            # HBM ids 0..N-1, so it additionally mirrors the scale bytes into a
+            # compacted HBM scale row in that same coordinate. The DDR scale
+            # row always stays the authoritative copy (PD / shared / HiCache).
 
         if skip_topk_layers is None:
             skip_topk_layers = [False] * layer_num
@@ -366,13 +373,23 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
             # way -- only the DMA granularity and page numbering change.
             hbm_loc = swap_mgr.get_index_k_hbm_write_loc(loc)
             if getattr(self, "index_k_is_fp8", False):
-                # fp8: quantize-on-write into the code mirror. The scale
-                # bytes go to the authoritative DDR scale row again --
-                # identical bytes, idempotent (scoring reads scale from DDR,
-                # the mirror has no scale region).
+                # fp8: quantize-on-write into the code mirror. Whole-layer mode
+                # reuses the DDR flat slot space, so the scale bytes go to the
+                # authoritative DDR scale row again (identical bytes,
+                # idempotent; no scale mirror exists). Block-wise mode compacts
+                # the codes to HBM pages 0..N-1, so the scale bytes must land at
+                # the SAME compacted slots of a dedicated HBM scale mirror --
+                # the scorer indexes code and scale through one remapped page
+                # table. The DDR scale row was already written authoritatively
+                # above and stays the PD / shared / HiCache source of truth.
+                hbm_scale = swap_mgr.get_index_k_scale_cache(layer_id)
+                scale_target = (
+                    hbm_scale if hbm_scale is not None
+                    else self._index_k_scale_buf(layer_id)
+                )
                 kunpeng.set_index_k_fp8_buffer_kunpeng(
                     swap_mgr.get_index_k_cache(layer_id),
-                    self._index_k_scale_buf(layer_id),
+                    scale_target,
                     hbm_loc,
                     index_k,
                     profile_name="set_index_k_fp8_buffer_kunpeng@index_k_hbm",
@@ -388,12 +405,13 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
     def get_index_k_buffer(self, layer_id: int) -> torch.Tensor:
         """[num_slots, index_head_dim] flat index-K buffer (bf16 or uint8).
 
-        Swap enabled: the current layer's HBM mirror. fp8 pools mirror ONLY
-        the e4m3 code rows; the ue8m0 scale row stays DDR-resident and is
-        fetched separately via :meth:`get_index_k_scale_buffer`.
-        Skip-topk (shared/S) layers never call this -- they have no buffer.
-        Layers in ``index_k_direct_layers`` always return their DDR buffer
-        (they are never mirrored into HBM).
+        Swap enabled: the current layer's HBM mirror. For fp8 pools this
+        returns only the e4m3 code rows; the ue8m0 scale row is fetched
+        separately via :meth:`get_index_k_scale_buffer` (DDR for whole-layer
+        swap / direct layers, a compacted HBM scale mirror for block-wise
+        swap). Skip-topk (shared/S) layers never call this -- they have no
+        buffer. Layers in ``index_k_direct_layers`` always return their DDR
+        buffer (they are never mirrored into HBM).
 
         The HBM mirror is already complete here: ``set_index_k_buffer`` drains
         this layer's pending DDR->HBM copy events before writing the new
@@ -417,9 +435,32 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
 
     def get_index_k_scale_buffer(self, layer_id: int) -> torch.Tensor:
         """[num_slots] uint8 ue8m0 scale bytes (scale = 2^(b-127)) of the
-        fp8 index-K buffer."""
+        fp8 index-K buffer.
+
+        The scorer indexes this row with the SAME flat slot id it resolves
+        through the page table for the code rows, so it must live in the same
+        coordinate system as the codes the scorer reads:
+
+        - whole-layer swap and direct-DDR indexers -> authoritative DDR row;
+        - block-wise fp8 swap -> the layer's compacted HBM scale mirror, since
+          the page table the scorer uses is remapped to compacted HBM ids.
+
+        The DDR row remains the source of truth for PD / shared / HiCache and
+        is still updated on every store.
+        """
         if self.layer_transfer_counter is not None:
             self.layer_transfer_counter.wait_until(layer_id - self.start_layer)
+        if layer_id in self.index_k_direct_layers:
+            return self._index_k_scale_buf(layer_id)
+        from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import (
+            KunpengSwapManager,
+        )
+
+        swap_mgr = KunpengSwapManager.get_instance()
+        if swap_mgr.enable_swap_index_k_in:
+            hbm_scale = swap_mgr.get_index_k_scale_cache(layer_id)
+            if hbm_scale is not None:
+                return hbm_scale
         return self._index_k_scale_buf(layer_id)
 
     def get_index_k_size_bytes(self) -> int:

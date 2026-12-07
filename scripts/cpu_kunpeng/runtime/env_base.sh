@@ -219,17 +219,21 @@ export SGLANG_KUNPENG_SWAP_INDEX_K_IN=0
 # indexer block table touches (plus the new-token pages) are DMA'd instead of
 # the whole index-K pool; the indexer page table and write locs are remapped
 # to compacted page ids 0..N-1. Both modes use the SAME two full-size
-# ping-pong HBM mirrors -- the swap footprint is always 2 layers, with no
-# extra buffer allocated. Not yet supported together with
-# SGLANG_KUNPENG_INDEXER_K_FP8=1.
+# ping-pong HBM code mirrors -- the swap footprint is always 2 layers. With
+# SGLANG_KUNPENG_INDEXER_K_FP8=1 this is fully supported: the fp8 ue8m0 scale
+# bytes are mirrored into a compacted HBM scale row too (one per code mirror,
+# +1 B/token per mirror), and the per-layer page cap halves because each page
+# costs two SDMA events (code + scale).
 export SGLANG_KUNPENG_SWAP_INDEX_K_BLOCKWISE=0
 # Mirrors are full-pool sized, so block-wise swap needs no capacity setting.
 # FP8 (e4m3 codes + 1 B/token ue8m0 scale) index-K storage: ~50% pool and
 # scoring-read bandwidth saving. Must be identical across every rank of a
 # shared index-K group and between PD prefill/decode sides (raw-byte
 # transfer, no conversion). Composable with SGLANG_KUNPENG_SWAP_INDEX_K_IN=1:
-# the HBM mirror covers only the uint8 code rows; the ue8m0 scale row stays
-# DDR-resident and is read straight from DDR at scoring time.
+# the HBM code mirror covers only the uint8 code rows. With whole-layer swap
+# the ue8m0 scale row stays DDR-resident and is read straight from DDR at
+# scoring time; with block-wise swap it is mirrored into a compacted HBM
+# scale row so code and scale share the remapped page ids.
 export SGLANG_KUNPENG_INDEXER_K_FP8=0
 
 
@@ -242,9 +246,10 @@ export SGLANG_KUNPENG_INDEXER_K_FP8=0
 # events per layer, 38 with the two ping-pong mirrors. Block-wise swap uses
 # one event per 64-token page, so with two mirrors in flight it is capped at
 # 512 pages per layer by the swap manager
-# (SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS, default 512); a step needing
-# more pages falls back to the whole-layer chunked copy instead of overflowing
-# this pool.
+# (SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS, default 512; halved to 256 when
+# fp8 index-K is on, because each page then also DMAs its scale bytes); a step
+# needing more pages falls back to the whole-layer chunked copy instead of
+# overflowing this pool.
 export SGLANG_KUNPENG_SDMA_MAX_EVENTS=1024
 export SGLANG_KUNPENG_SDMA_THRESHOLD=5
 # Kunpeng graph capture
