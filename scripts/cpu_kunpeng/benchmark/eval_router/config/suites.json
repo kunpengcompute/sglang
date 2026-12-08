@@ -1,0 +1,79 @@
+{
+  "_comment": [
+    "Single source of truth for eval_router/run_all.sh.",
+    "Precedence: CLI flag > env var > this file > script defaults.",
+    "num_questions: 0 = run the whole dataset (all suites except lbv2 here).",
+    "lbv2 uses 100 = sample 100 questions across domains; set 0 there to run all questions that fit context_max_tokens.",
+    "max_tokens = per-request generation cap; workers = per-suite concurrency.",
+    "data_dir: relative to this eval_router/ dir, or absolute, or an env-var path such as \"$DATASET_PATH/eval_router\".",
+    "datasets are NOT shipped with the repo: download them and put them under data_dir.",
+    "(run_all.sh only falls back to copying a missing file from a local legacy eval_results/data, if present.)",
+    "input_max_tokens (global): drop questions whose prompt exceeds this many tokens; 0 = no cap."
+  ],
+  "data_dir": "$DATASET_PATH/eval_router",
+  "input_max_tokens": 0,
+  "suites": {
+    "gsm8k": {
+      "dataset": "gsm8k_test.parquet",
+      "num_questions": 0,
+      "max_tokens": 2048,
+      "workers": 32
+    },
+    "arc": {
+      "dataset": "arc_challenge_test.parquet",
+      "num_questions": 0,
+      "max_tokens": 2048,
+      "workers": 32
+    },
+    "aime24": {
+      "dataset": "aime_2024.parquet",
+      "num_questions": 0,
+      "max_tokens": 65536,
+      "workers": 4
+    },
+    "mmlu": {
+      "dataset": "mmlu_test.parquet",
+      "num_questions": 0,
+      "max_tokens": 2048,
+      "workers": 32
+    },
+    "mmlu_pro": {
+      "dataset": "mmlu_pro_test.parquet",
+      "num_questions": 0,
+      "max_tokens": 2048,
+      "workers": 32
+    },
+    "hellaswag": {
+      "dataset": "hellaswag_val.parquet",
+      "num_questions": 0,
+      "max_tokens": 2048,
+      "workers": 32
+    },
+    "bbh": {
+      "dataset": "bbh_*.parquet",
+      "num_questions": 0,
+      "max_tokens": 2048,
+      "workers": 32
+    },
+    "lcb": {
+      "dataset": "lcb_test.jsonl",
+      "num_questions": 0,
+      "max_tokens": 24576,
+      "workers": 8
+    },
+    "lbv2": {
+      "dataset": "longbench_v2.json",
+      "num_questions": 100,
+      "max_tokens": 32768,
+      "workers": 8,
+      "context_max_tokens": 262144,
+      "_note": "num_questions 100 = sample 100 items across domains; 0 = all items under context_max_tokens"
+    },
+    "gpqa": {
+      "dataset": "gpqa_diamond.csv",
+      "num_questions": 0,
+      "max_tokens": 32768,
+      "workers": 8
+    }
+  }
+}

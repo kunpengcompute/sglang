@@ -1,14 +1,17 @@
 #!/bin/bash
 # ==============================================================================
-# stress_test/run_all.sh - one-click 9-suite stress/eval against the router.
+# benchmark/eval_router/run_all.sh - one-click multi-suite stress/eval.
 #
 # All requests go to the ROUTER on this machine (http://<local-ip>:30000,
 # OpenAI /v1/chat/completions). Set ROUTER_IP only if the router is elsewhere.
 # Do NOT point this at prefill/decode instance ports: their
 # DataParallelController asserts when bootstrap_room is missing.
 #
+# Suite settings (dataset / num_questions / max_tokens / workers / input cap)
+# live in config/suites.json and can still be overridden on the command line.
+#
 # Usage (run it on the node that hosts the router):
-#   bash run_all.sh                       # all 9 suites
+#   bash run_all.sh                       # every suite in config/suites.json
 #   bash run_all.sh --suites gsm8k,arc    # subset
 #   bash run_all.sh --workers 8           # override per-suite workers
 #   bash run_all.sh --limit 100           # quick smoke test
@@ -28,22 +31,25 @@ usage() {
   stop                停掉后台正在跑的这次（按 latest/pid 发 SIGTERM）
   continue            续跑上一次（logs/latest）尚未完成的请求（复用原 run 目录）
   -f, --foreground    前台运行（默认后台，输出到 logs/<YYYYMMDD>/<HHMMSS>/console.log）
-  --suites a,b,...    只跑指定套件（默认全部 10 个）
+  --suites a,b,...    只跑指定套件（默认取 config/suites.json 里的全部）
   --workers N         覆盖所有套件的并发数
-  --limit N           每个套件只取前 N 题（0 = 全量）
+  --limit N           覆盖所有套件的题量（0 = 用 config 里的 num_questions）
+  --input-max-tokens N  丢弃 prompt 超过 N token 的题目（0 = 不限）
   --snapshot-secs N   progress.tsv 快照 + 后台 console.log 进度表间隔秒数（默认 600）
   --refresh-secs N    前台终端进度表刷新间隔秒数（默认 5）
 
 环境变量:
   ROUTER_IP           router 不在本机时指定其 IP（默认本机网卡 IP:30000）
   MODEL               模型名（默认 glm-5.3）
-  DATA_DIR            数据集目录（默认 eval_results/data）
+  CONFIG_FILE         套件配置（默认 config/suites.json）
+  DATA_DIR            数据集目录（默认取 config 里的 data_dir）
   HEALTH_TRIES        启动前等待 router 的次数（默认 30，每次 10s）
 
 示例:
-  sh run_all.sh                                  # 全量 10 套件（后台 + tail -f）
+  sh run_all.sh                                  # 全量（后台 + tail -f）
   sh run_all.sh --limit 100                      # 冒烟
   sh run_all.sh -f --suites gsm8k,arc            # 前台 + 实时进度表
+  sh run_all.sh --input-max-tokens 32768         # 只跑 32k 以内的题
   sh run_all.sh stop                             # 停掉后台这次
   sh run_all.sh continue                         # 续跑上一次未完成的请求
   ROUTER_IP=10.36.173.2 sh run_all.sh
@@ -55,7 +61,8 @@ CONTINUE=0
 PASS_ARGS=()
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+CONFIG_FILE="${CONFIG_FILE:-$SCRIPT_DIR/config/suites.json}"
 
 CONDA_ENV_PATH="${CONDA_ENV_PATH:-/home/share/eapp_data/260107_ds/DS/miniconda3/envs/sgl-ljp-0.5.11}"
 PY="${PY:-$CONDA_ENV_PATH/bin/python}"
@@ -71,7 +78,20 @@ _CURL_LOCAL_IP="$(ifconfig "$_CURL_IF" 2>/dev/null |
 ROUTER_HOST="${ROUTER_IP:-${_CURL_LOCAL_IP:-127.0.0.1}}"
 BASE="http://$ROUTER_HOST:30000"
 MODEL="${MODEL:-glm-5.3}"
-DATA_DIR="${DATA_DIR:-$REPO_ROOT/eval_results/data}"
+# data_dir comes from config/suites.json unless DATA_DIR overrides it.
+# Supports absolute paths and env vars such as "$DATASET_PATH/eval_router";
+# plain relative paths resolve next to this script.
+_CFG_DATA_DIR="$("$PY" - "$CONFIG_FILE" "$SCRIPT_DIR" <<'PYEOF' 2>/dev/null || true
+import json, os, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+d = os.path.expandvars(os.path.expanduser(cfg.get("data_dir", "") or ""))
+if d and not os.path.isabs(d):
+    d = os.path.join(sys.argv[2], d)
+print(d)
+PYEOF
+)"
+DATA_DIR="${DATA_DIR:-${_CFG_DATA_DIR:-$SCRIPT_DIR/data}}"
+LEGACY_DATA_DIR="$REPO_ROOT/eval_results/data"
 LOGS_DIR="${LOGS_DIR:-$SCRIPT_DIR/logs}"
 
 for arg in "$@"; do
@@ -79,18 +99,18 @@ for arg in "$@"; do
         -h|--help) usage; exit 0 ;;
         show|--show)
             if [ ! -e "$LOGS_DIR/latest" ]; then
-                echo "[stress_test] no run found under $LOGS_DIR"
+                echo "[eval_router] no run found under $LOGS_DIR"
                 exit 0
             fi
             run_dir=$(readlink -f "$LOGS_DIR/latest")
             pid=""
             [ -f "$run_dir/pid" ] && pid=$(cat "$run_dir/pid")
             if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-                echo "[stress_test] status: running (pid=$pid)"
+                echo "[eval_router] status: running (pid=$pid)"
                 ps -o pid=,etime=,%cpu=,%mem=,cmd= -p "$pid" 2>/dev/null |
                     sed 's/^/  /'
             else
-                echo "[stress_test] status: not running${pid:+ (last pid=$pid)}"
+                echo "[eval_router] status: not running${pid:+ (last pid=$pid)}"
             fi
             echo "  run dir : $run_dir"
             echo "  console : $run_dir/console.log"
@@ -111,7 +131,7 @@ for arg in "$@"; do
         stop|--stop)
             PIDFILE="$LOGS_DIR/latest/pid"
             if [ ! -f "$PIDFILE" ]; then
-                echo "[stress_test] no running job (missing $PIDFILE)"
+                echo "[eval_router] no running job (missing $PIDFILE)"
                 exit 0
             fi
             pid=$(cat "$PIDFILE")
@@ -124,12 +144,12 @@ for arg in "$@"; do
                 if kill -0 "$pid" 2>/dev/null; then
                     pkill -9 -P "$pid" 2>/dev/null
                     kill -9 "$pid" 2>/dev/null
-                    echo "[stress_test] force-killed pid=$pid (SIGKILL)"
+                    echo "[eval_router] force-killed pid=$pid (SIGKILL)"
                 else
-                    echo "[stress_test] stopped pid=$pid (final snapshot written)"
+                    echo "[eval_router] stopped pid=$pid (final snapshot written)"
                 fi
             else
-                echo "[stress_test] pid=$pid not running"
+                echo "[eval_router] pid=$pid not running"
             fi
             rm -f "$PIDFILE"
             exit 0
@@ -150,7 +170,7 @@ done
 CONTINUE_SUITES=""
 if [ "$CONTINUE" = "1" ]; then
     if [ ! -e "$LOGS_DIR/latest" ]; then
-        echo "[stress_test] ERROR: continue: no previous run under $LOGS_DIR" >&2
+        echo "[eval_router] ERROR: continue: no previous run under $LOGS_DIR" >&2
         exit 1
     fi
     RUN_DIR=$(readlink -f "$LOGS_DIR/latest")
@@ -172,7 +192,7 @@ if [ "$CONTINUE" = "1" ]; then
     [ -n "$_model" ] && MODEL="$_model"
     [ -n "$_data" ] && DATA_DIR="$_data"
     CONTINUE_SUITES="$_suites"
-    echo "[stress_test] continue: run dir $RUN_DIR"
+    echo "[eval_router] continue: run dir $RUN_DIR"
 else
     RUN_DIR="$LOGS_DIR/$(date +%Y%m%d)/$(date +%H%M%S)"
 fi
@@ -199,7 +219,7 @@ if [ "$CONTINUE" = "1" ]; then
     fi
     if [ "$PRIOR_ELAPSED" -gt 0 ]; then
         START_EPOCH=$(( $(date +%s) - PRIOR_ELAPSED ))
-        echo "[stress_test] continue: elapsed resumes at $(printf '%02d:%02d:%02d' \
+        echo "[eval_router] continue: elapsed resumes at $(printf '%02d:%02d:%02d' \
             $((PRIOR_ELAPSED / 3600)) $((PRIOR_ELAPSED % 3600 / 60)) $((PRIOR_ELAPSED % 60)))"
     else
         _rd="$(basename "$(dirname "$RUN_DIR")")"
@@ -216,33 +236,57 @@ if [ ! -x "$PY" ]; then
     PY="$(command -v python3)"
 fi
 if ! "$PY" -c 'import pandas, pyarrow, requests' >/dev/null 2>&1; then
-    echo "[stress_test] ERROR: $PY cannot import pandas/pyarrow/requests." >&2
-    echo "[stress_test] set PY=/path/to/conda/env/bin/python or CONDA_ENV_PATH." >&2
+    echo "[eval_router] ERROR: $PY cannot import pandas/pyarrow/requests." >&2
+    echo "[eval_router] set PY=/path/to/conda/env/bin/python or CONDA_ENV_PATH." >&2
     exit 1
 fi
 
 # ---- datasets (reuse eval_results/data; copy over if missing) ----------------
-need_files=(
-    gsm8k_test.parquet arc_challenge_test.parquet aime_2024.parquet
-    mmlu_test.parquet mmlu_pro_test.parquet hellaswag_val.parquet
-    lcb_test.jsonl longbench_v2.json
+need_files=()
+while IFS= read -r f; do
+    [ -n "$f" ] && need_files+=("$f")
+done < <("$PY" - "$CONFIG_FILE" <<'PYEOF' 2>/dev/null
+import json, sys
+cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+for sc in (cfg.get("suites") or {}).values():
+    ds = (sc or {}).get("dataset")
+    if ds:
+        print(ds)
+PYEOF
 )
+if [ ${#need_files[@]} -eq 0 ]; then
+    need_files=(
+        gsm8k_test.parquet arc_challenge_test.parquet aime_2024.parquet
+        mmlu_test.parquet mmlu_pro_test.parquet hellaswag_val.parquet
+        lcb_test.jsonl longbench_v2.json bbh_*.parquet gpqa_diamond.csv
+    )
+fi
 mkdir -p "$DATA_DIR"
 missing=0
+if [ ${#need_files[@]} -gt 0 ]; then
 for f in "${need_files[@]}"; do
-    if [ ! -f "$DATA_DIR/$f" ]; then
-        alt="$REPO_ROOT/eval_results/data/$f"
-        if [ -f "$alt" ]; then
-            cp -n "$alt" "$DATA_DIR/$f" && echo "[stress_test] copied $f from eval_results/data"
-        else
-            echo "[stress_test] MISSING dataset: $DATA_DIR/$f" >&2
-            missing=1
-        fi
-    fi
+    case "$f" in
+        *"*"*)
+            if [ -z "$(ls "$DATA_DIR"/$f 2>/dev/null)" ] &&
+               [ -z "$(ls "$LEGACY_DATA_DIR"/$f 2>/dev/null)" ]; then
+                echo "[eval_router] MISSING dataset: $DATA_DIR/$f" >&2
+                missing=1
+            fi
+            ;;
+        *)
+            if [ ! -f "$DATA_DIR/$f" ]; then
+                alt="$LEGACY_DATA_DIR/$f"
+                if [ -f "$alt" ]; then
+                    cp -n "$alt" "$DATA_DIR/$f" &&
+                        echo "[eval_router] copied $f from $LEGACY_DATA_DIR"
+                else
+                    echo "[eval_router] MISSING dataset: $DATA_DIR/$f" >&2
+                    missing=1
+                fi
+            fi
+            ;;
+    esac
 done
-if [ -z "$(ls "$DATA_DIR"/bbh_*.parquet 2>/dev/null)" ]; then
-    echo "[stress_test] MISSING dataset: $DATA_DIR/bbh_*.parquet" >&2
-    missing=1
 fi
 # GPQA: the repo copy may be a failed HF download (a one-line error), so prefer
 # the ais_bench gpqa_diamond.csv under DATASET_PATH when the local one is
@@ -252,15 +296,15 @@ GPQA_DST="$DATA_DIR/gpqa_diamond.csv"
 if [ -f "$GPQA_SRC" ] &&
     { [ ! -f "$GPQA_DST" ] || [ "$(wc -c < "$GPQA_DST")" -lt 100000 ]; }; then
     cp -f "$GPQA_SRC" "$GPQA_DST" &&
-        echo "[stress_test] copied gpqa_diamond.csv from $GPQA_SRC"
+        echo "[eval_router] copied gpqa_diamond.csv from $GPQA_SRC"
 fi
 if [ ! -f "$GPQA_DST" ] || [ "$(wc -c < "$GPQA_DST")" -lt 100000 ]; then
-    echo "[stress_test] MISSING dataset: $GPQA_DST (set DATASET_PATH)" >&2
+    echo "[eval_router] MISSING dataset: $GPQA_DST (set DATASET_PATH)" >&2
     missing=1
 fi
 if [ "$missing" != "0" ]; then
-    echo "[stress_test] put the missing files under $DATA_DIR (or set DATA_DIR)" >&2
-    echo "[stress_test] they usually already exist at $REPO_ROOT/eval_results/data" >&2
+    echo "[eval_router] put the missing files under $DATA_DIR (or set DATA_DIR)" >&2
+    echo "[eval_router] a legacy copy usually exists at $LEGACY_DATA_DIR" >&2
     exit 1
 fi
 
@@ -272,16 +316,16 @@ for i in $(seq 1 "$HEALTH_TRIES"); do
         break
     fi
     if [ "$i" = "1" ]; then
-        echo "[stress_test] waiting for router $BASE ..."
+        echo "[eval_router] waiting for router $BASE ..."
     fi
     sleep 10
 done
 if [ "$code" != "200" ]; then
-    echo "[stress_test] ERROR: router $BASE/v1/models is not reachable (last=$code)" >&2
-    echo "[stress_test] check the service, or set ROUTER_IP=<router ip>" >&2
+    echo "[eval_router] ERROR: router $BASE/v1/models is not reachable (last=$code)" >&2
+    echo "[eval_router] check the service, or set ROUTER_IP=<router ip>" >&2
     exit 1
 fi
-echo "[stress_test] router ok: $BASE   model=$MODEL   python=$PY"
+echo "[eval_router] router ok: $BASE   model=$MODEL   python=$PY"
 
 # ---- run ---------------------------------------------------------------------
 mkdir -p "$RUN_DIR"
@@ -292,7 +336,8 @@ if [ "$CONTINUE" = "1" ]; then
         # Replay the exact original flags (suites/limit/workers/...).
         mapfile -t PY_ARGS < "$RUN_DIR/args.txt"
     else
-        PY_ARGS=(--base "$BASE" --model "$MODEL" --data-dir "$DATA_DIR" --run-dir "$RUN_DIR")
+        PY_ARGS=(--config "$CONFIG_FILE" --base "$BASE" --model "$MODEL"
+                 --data-dir "$DATA_DIR" --run-dir "$RUN_DIR")
         [ -n "$CONTINUE_SUITES" ] && PY_ARGS+=(--suites "$CONTINUE_SUITES")
         if [ ${#PASS_ARGS[@]} -gt 0 ]; then
             PY_ARGS+=("${PASS_ARGS[@]}")
@@ -300,7 +345,8 @@ if [ "$CONTINUE" = "1" ]; then
     fi
     PY_ARGS+=(--start-epoch "$START_EPOCH")
 else
-    PY_ARGS=(--base "$BASE" --model "$MODEL" --data-dir "$DATA_DIR" --run-dir "$RUN_DIR")
+    PY_ARGS=(--config "$CONFIG_FILE" --base "$BASE" --model "$MODEL"
+             --data-dir "$DATA_DIR" --run-dir "$RUN_DIR")
     if [ ${#PASS_ARGS[@]} -gt 0 ]; then
         PY_ARGS+=("${PASS_ARGS[@]}")
     fi
@@ -320,24 +366,24 @@ if [ "$BACKGROUND" = "1" ]; then
         > "$CONSOLE_LOG" 2>&1 &
     pid=$!
     echo "$pid" > "$RUN_DIR/pid"
-    echo "[stress_test] running in background: pid=$pid"
+    echo "[eval_router] running in background: pid=$pid"
     echo "  run dir : $RUN_DIR"
     echo "  console : tail -n 20 -f $CONSOLE_LOG   (实时进度表)"
     echo "  progress: tail -f $RUN_DIR/progress.tsv   (每 10 分钟快照)"
     echo "  stop    : kill $pid"
     if [ -t 1 ]; then
-        echo "[stress_test] following console.log; Ctrl-C detaches (job keeps running)"
+        echo "[eval_router] following console.log; Ctrl-C detaches (job keeps running)"
         echo
         exec tail -n +1 --pid="$pid" -f "$CONSOLE_LOG"
     fi
     exit 0
 fi
 
-echo "[stress_test] run dir: $RUN_DIR"
-echo "[stress_test]   run.log       events (start/finish/errors)"
-echo "[stress_test]   progress.tsv  progress snapshot every 10 min"
-echo "[stress_test]   results/      per-suite jsonl (this run only)"
-echo "[stress_test]   err/          per-suite error rows"
+echo "[eval_router] run dir: $RUN_DIR"
+echo "[eval_router]   run.log       events (start/finish/errors)"
+echo "[eval_router]   progress.tsv  progress snapshot every 10 min"
+echo "[eval_router]   results/      per-suite jsonl (this run only)"
+echo "[eval_router]   err/          per-suite error rows"
 if [ -t 1 ]; then
     export FORCE_TTY=1
 fi

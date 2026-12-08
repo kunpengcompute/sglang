@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""9-suite stress/eval runner for the sglang router (OpenAI-compatible API).
+"""Multi-suite stress/eval runner for the sglang router (OpenAI-compatible API).
 
 Sends every request to the router (default http://10.36.173.2:30000,
 POST /v1/chat/completions, stream=True), NOT to prefill/decode instances
 directly (they assert in DataParallelController if bootstrap_room is missing).
 
-Suites: gsm8k arc aime24 mmlu mmlu_pro hellaswag bbh lcb lbv2
+Suites: gsm8k arc aime24 mmlu mmlu_pro hellaswag bbh lcb lbv2 gpqa
+Per-suite dataset / num_questions / max_tokens / workers come from
+config/suites.json (override path with --config). Precedence:
+CLI flag > environment variable > suites.json > built-in default.
 Features:
   * all suites run concurrently, each with its own worker pool
   * lcb is judged by executing the generated code against public test cases
@@ -16,8 +19,10 @@ Features:
   * per-suite error log under <run-dir>/err/<suite>.err.log
 
 Examples:
-  python eval_router.py --base http://10.36.173.2:30000 --model glm-5.3
-  python eval_router.py --suites gsm8k,arc --workers 8 --limit 100
+  python eval_router.py --base http://10.36.173.2:30000 --model glm-5.3 \
+      --run-dir /tmp/run
+  python eval_router.py --suites gsm8k,arc --workers 8 --limit 100 --run-dir /tmp/run
+  python eval_router.py --config config/suites.json --input-max-tokens 8192 ...
 """
 import argparse
 import json
@@ -33,6 +38,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import requests
+
+# scripts/cpu_kunpeng/benchmark/eval_router/eval_router.py -> repo root
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.abspath(os.path.join(SCRIPT_DIR, "..", "..", "..", ".."))
 
 SUITES = ["gsm8k", "arc", "aime24", "mmlu", "mmlu_pro",
           "hellaswag", "bbh", "lcb", "lbv2", "gpqa"]
@@ -254,6 +263,24 @@ def judge_lcb(raw, tests):
 # ---------------------------------------------------------------- loaders
 DATA = ""
 
+# Dataset file names; overridable from config/suites.json ("dataset").
+SUITE_FILES = {
+    "gsm8k": "gsm8k_test.parquet",
+    "arc": "arc_challenge_test.parquet",
+    "aime24": "aime_2024.parquet",
+    "mmlu": "mmlu_test.parquet",
+    "mmlu_pro": "mmlu_pro_test.parquet",
+    "hellaswag": "hellaswag_val.parquet",
+    "bbh": "bbh_*.parquet",
+    "lcb": "lcb_test.jsonl",
+    "lbv2": "longbench_v2.json",
+    "gpqa": "gpqa_diamond.csv",
+}
+
+
+def _file(suite):
+    return SUITE_FILES.get(suite, "")
+
 
 def _pq(name):
     import pandas as pd
@@ -262,7 +289,7 @@ def _pq(name):
 
 
 def load_gsm8k(limit):
-    df = _pq("gsm8k_test.parquet")
+    df = _pq(_file("gsm8k"))
     items = []
     for i, row in df.iterrows():
         m = re.search(r"####\s*(.+)", row["answer"])
@@ -272,7 +299,7 @@ def load_gsm8k(limit):
 
 
 def load_arc(limit):
-    df = _pq("arc_challenge_test.parquet")
+    df = _pq(_file("arc"))
     items = []
     for i, row in df.iterrows():
         ch = row["choices"]
@@ -283,14 +310,14 @@ def load_arc(limit):
 
 
 def load_aime24(limit):
-    df = _pq("aime_2024.parquet")
+    df = _pq(_file("aime24"))
     items = [{"qid": str(row["id"]), "question": row["problem"], "gold": str(row["answer"])}
              for _, row in df.iterrows()]
     return items[:limit] if limit else items
 
 
 def load_mmlu(limit):
-    df = _pq("mmlu_test.parquet")
+    df = _pq(_file("mmlu"))
     items = []
     for i, row in df.iterrows():
         opts = list(row["choices"])
@@ -301,7 +328,7 @@ def load_mmlu(limit):
 
 
 def load_mmlu_pro(limit):
-    df = _pq("mmlu_pro_test.parquet")
+    df = _pq(_file("mmlu_pro"))
     items = []
     for _, row in df.iterrows():
         opts = list(row["options"])
@@ -312,7 +339,7 @@ def load_mmlu_pro(limit):
 
 
 def load_hellaswag(limit):
-    df = _pq("hellaswag_val.parquet")
+    df = _pq(_file("hellaswag"))
     items = []
     for i, row in df.iterrows():
         endings = list(row["endings"])
@@ -326,7 +353,7 @@ def load_bbh(limit):
     import glob
 
     items = []
-    for f in sorted(glob.glob(os.path.join(DATA, "bbh_*.parquet"))):
+    for f in sorted(glob.glob(os.path.join(DATA, _file("bbh")))):
         task = os.path.basename(f)[4:-8]
         df = _pq(os.path.basename(f))
         for i, row in df.iterrows():
@@ -337,7 +364,7 @@ def load_bbh(limit):
 
 def load_lcb(limit):
     rows = []
-    with open(os.path.join(DATA, "lcb_test.jsonl"), encoding="utf-8") as f:
+    with open(os.path.join(DATA, _file("lcb")), encoding="utf-8") as f:
         for line in f:
             try:
                 rows.append(json.loads(line))
@@ -349,7 +376,7 @@ def load_lcb(limit):
     return items[:limit] if limit else items
 
 
-LBV2_MAX_TOKENS = 256 * 1024   # user cap: context must stay under 256k tokens
+LBV2_MAX_TOKENS = 256 * 1024   # user cap: context must stay under this many tokens
 LBV2_TARGET = 100              # how many questions to draw when enough fit
 
 
@@ -357,7 +384,7 @@ def load_gpqa(limit):
     """GPQA-diamond (198 questions), same 0-shot CoT prompt as ais_bench."""
     import pandas as pd
 
-    df = pd.read_csv(os.path.join(DATA, "gpqa_diamond.csv"))
+    df = pd.read_csv(os.path.join(DATA, _file("gpqa")))
     rng = random.Random(0)
     items = []
     for i, row in df.iterrows():
@@ -380,9 +407,9 @@ def load_gpqa(limit):
 
 
 def load_lbv2(limit):
-    d = json.load(open(os.path.join(DATA, "longbench_v2.json"), encoding="utf-8"))
+    d = json.load(open(os.path.join(DATA, _file("lbv2")), encoding="utf-8"))
     # Pre-computed tokenizer lengths (longbench_v2_token_len.json, keyed by _id)
-    # so the 256k-token cap is exact. Without the index, fall back to a
+    # so the context cap is exact. Without the index, fall back to a
     # conservative ~4 chars/token approximation.
     idx_path = os.path.join(DATA, "longbench_v2_token_len.json")
     toklen = {}
@@ -400,7 +427,9 @@ def load_lbv2(limit):
 
     pool = [x for x in d if fits(x)]
     doms = sorted(set(x["domain"] for x in pool))
-    target = min(LBV2_TARGET, len(pool))
+    # LBV2_TARGET <= 0 means "every question that fits the context cap"; a
+    # positive value keeps the domain-balanced sampling of that many items.
+    target = len(pool) if LBV2_TARGET <= 0 else min(LBV2_TARGET, len(pool))
     picked, picked_ids, i = [], set(), 0
     while len(picked) < target:
         progressed = False
@@ -780,27 +809,63 @@ def load_items(suite, limit):
 
 
 def main():
-    global DATA
+    global DATA, LBV2_MAX_TOKENS, LBV2_TARGET
     ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default=os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "config", "suites.json"),
+        help="suite config (dataset / num_questions / max_tokens / workers)")
     ap.add_argument("--base", default="http://127.0.0.1:30000")
     ap.add_argument("--model", default="glm-5.3")
     ap.add_argument("--key", default=os.environ.get("API_KEY", ""))
-    ap.add_argument("--data-dir", required=True)
+    ap.add_argument("--data-dir", default="",
+                    help="dataset dir (default: data_dir from --config)")
     ap.add_argument("--run-dir", required=True,
                     help="this run's output dir (results/, err/, run.log, progress.tsv)")
     ap.add_argument("--snapshot-secs", type=int, default=600,
                     help="append a progress.tsv snapshot every N seconds (default 600 = 10min)")
     ap.add_argument("--refresh-secs", type=int, default=5,
                     help="on-screen table refresh interval in a terminal (default 5s)")
-    ap.add_argument("--suites", default=",".join(SUITES))
+    ap.add_argument("--suites", default="",
+                    help="comma list (default: every suite in --config)")
     ap.add_argument("--workers", type=int, default=0,
                     help="override every suite's worker count")
-    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--limit", type=int, default=0,
+                    help="override every suite's num_questions (0 = config)")
+    ap.add_argument("--input-max-tokens", type=int, default=-1,
+                    help="drop questions whose prompt exceeds this many tokens "
+                         "(-1 = config, 0 = no cap)")
     ap.add_argument("--start-epoch", type=float, default=0,
                     help="resume: original run start (epoch seconds) so the "
                          "elapsed column continues instead of restarting at 0")
     ap.add_argument("--temperature", type=float, default=0.0)
     args = ap.parse_args()
+
+    # Config precedence: CLI > env > suites.json > built-in defaults.
+    cfg = {}
+    if args.config and os.path.isfile(args.config):
+        with open(args.config, encoding="utf-8") as f:
+            cfg = json.load(f)
+        for name, sc in (cfg.get("suites") or {}).items():
+            if isinstance(sc, dict) and sc.get("dataset"):
+                SUITE_FILES[name] = sc["dataset"]
+    else:
+        cfg = {}
+    cfg_suites = cfg.get("suites") or {}
+
+    def cfg_num(suite, key, default):
+        val = (cfg_suites.get(suite) or {}).get(key, default)
+        return default if val is None else val
+
+    if not args.data_dir:
+        args.data_dir = os.environ.get("DATA_DIR") or cfg.get("data_dir") or ""
+    if args.data_dir:
+        # Support "$DATASET_PATH/..." and absolute paths from suites.json;
+        # plain relative paths resolve next to this script.
+        args.data_dir = os.path.expandvars(os.path.expanduser(args.data_dir))
+        if not os.path.isabs(args.data_dir):
+            args.data_dir = os.path.join(SCRIPT_DIR, args.data_dir)
+    if not args.data_dir:
+        sys.exit("eval_router.py: no dataset dir; set --data-dir, DATA_DIR or data_dir in --config")
 
     def _on_sigterm(signum, frame):
         STOP.set()
@@ -811,21 +876,41 @@ def main():
     DATA = args.data_dir
     runfiles = RunFiles(args.run_dir, args.snapshot_secs)
 
-    args.suites = [s.strip() for s in args.suites.split(",") if s.strip()]
+    args.suites = [s.strip() for s in args.suites.split(",") if s.strip()] \
+        or [s for s in SUITES if s in cfg_suites] or list(SUITES)
     bad = [s for s in args.suites if s not in SUITES]
     if bad:
         sys.exit(f"unknown suites: {bad}; choose from {SUITES}")
-    args.workers = {s: (args.workers or DEFAULT_WORKERS[s]) for s in args.suites}
-    args.max_tokens = {s: DEFAULT_MAX_TOKENS[s] for s in args.suites}
+    args.workers = {s: (args.workers or cfg_num(s, "workers", DEFAULT_WORKERS[s]))
+                    for s in args.suites}
+    args.max_tokens = {s: cfg_num(s, "max_tokens", DEFAULT_MAX_TOKENS[s])
+                       for s in args.suites}
+    args.num_questions = {s: (args.limit or cfg_num(s, "num_questions", 0))
+                          for s in args.suites}
+    input_cap = (args.input_max_tokens if args.input_max_tokens >= 0
+                 else cfg.get("input_max_tokens", 0) or 0)
     args.workers_tag = ",".join(f"{s}:{args.workers[s]}" for s in args.suites)
     runfiles.event(f"run start base={args.base} model={args.model} "
                    f"suites={','.join(args.suites)} workers={args.workers_tag} "
-                   f"data={args.data_dir}")
+                   f"data={args.data_dir} config={args.config}")
+
+    # lbv2 samples num_questions items from a context-capped pool; 0 = all.
+    LBV2_TARGET = args.num_questions.get("lbv2", LBV2_TARGET)
+    lbv2_cap = cfg_num("lbv2", "context_max_tokens", LBV2_MAX_TOKENS)
+    LBV2_MAX_TOKENS = int(lbv2_cap) if lbv2_cap else LBV2_MAX_TOKENS
 
     print(f"loading datasets from {args.data_dir} ...", flush=True)
     items = {}
     for s in args.suites:
-        items[s] = load_items(s, args.limit)
+        loaded = load_items(s, args.num_questions.get(s, 0))
+        before = len(loaded)
+        if input_cap and s != "lbv2":
+            loaded = [it for it in loaded
+                      if len(build_prompt(s, it)) // 4 <= input_cap]
+            if len(loaded) != before:
+                runfiles.event(f"[{s}] input cap {input_cap} tokens: dropped "
+                               f"{before - len(loaded)}/{before} question(s)")
+        items[s] = loaded
         print(f"  {s}: {len(items[s])} questions", flush=True)
 
     states = [SuiteState(s, len(items[s])) for s in args.suites]
