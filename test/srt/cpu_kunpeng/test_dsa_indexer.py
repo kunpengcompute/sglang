@@ -48,7 +48,10 @@ Covers (see doc/GLM-5.3_Kunpeng_Indexer实现计划.md §9.4):
       scan starting at the first non-direct full indexer; the fp8 (e4m3 +
       ue8m0) pool paths (decode golden, store op, buffers, PD wire format)
       including the fp8 + HBM-swap double-write (code mirror only, scale
-      row stays DDR).
+      row stays DDR); the per-step block-wise map of a multi-step draft
+      chain (each chain step must publish ITS OWN page map / write loc --
+      building all steps up front left the swap-manager singleton holding
+      the last step's map) and the empty-page-set no-op guard.
 """
 
 import os
@@ -800,9 +803,12 @@ def test_index_k_swap_skips_direct_layers():
     )
     fb = SimpleNamespace(token_to_kv_pool=pool)
 
-    # Record swap_index_k_layer calls without touching the real SDMA op.
+    # Record swap_index_k_layer calls without touching the real SDMA op. The
+    # third positional argument is the layer's DDR per-token scale row (scaled
+    # pools only; None for these bf16 pools), forwarded by the prefetch
+    # helpers -- keep it optional so this stub still records the call.
     calls = []
-    mgr.swap_index_k_layer = lambda layer_id, buf: calls.append(layer_id)
+    mgr.swap_index_k_layer = lambda layer_id, buf, scale=None: calls.append(layer_id)
 
     assert mgr._first_full_index_k_layer(fb) == 6
     mgr.swap_first_index_k_layer(fb)
@@ -1176,6 +1182,284 @@ def test_index_k_blockwise_event_budget_fallback():
             os.environ.pop("SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS", None)
         else:
             os.environ["SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS"] = saved_limit
+
+
+def test_draft_chain_step_metadata_is_per_step():
+    """Each draft-chain step must publish ITS OWN index-K page map.
+
+    The kunpeng CPU backend publishes the block-wise index-K page map and the
+    remapped write loc to the process-wide `KunpengSwapManager` singleton,
+    while the scoring kernel reads the per-step `forward_metadata`. Building
+    every step's metadata before the chain started therefore left the
+    singleton holding only the LAST step's map: the swap-in DMA and the
+    index-K write used `map_last` while the scorer used `map_i` (a page shift
+    whenever the per-step page sets differed, and write slots computed from
+    step 0's `out_cache_loc` for every step).
+
+    The chain now builds each step lazily, right before its forward, so the
+    singleton always matches the step being forwarded. This test drives the
+    wrapper's two entry points and checks:
+      - `init_forward_metadata` builds no step metadata at all,
+      - `prepare_step_metadata(i)` builds exactly step `i`, with that step's
+        context (+i+1) and that step's out_cache_loc,
+      - the batch is restored afterwards, and
+      - only the last prepared step's map is live when the chain returns.
+    """
+    try:
+        from sglang.srt.hardware_backend.cpu_kunpeng.attention.kunpeng_multi_step_draft_backend import (
+            KunpengCpuMultiStepDraftBackend,
+        )
+        from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import (
+            KunpengSwapManager,
+        )
+    except Exception:
+        print("  [skip] draft backend / swap manager not importable")
+        return
+
+    from types import SimpleNamespace
+
+    num_steps = 3
+    page_size = 64
+    bs = 2
+    base = torch.tensor([100, 200], dtype=torch.int64)
+    # One slot per (step, sequence). Each step sits on a DIFFERENT DDR page AND
+    # at a DISTINCT offset inside it, so a wrong step's loc is detectable even
+    # after compaction (page ids compact to 0..N-1, so two steps on distinct
+    # pages could otherwise still land on the same HBM slot).
+    pool = torch.tensor(
+        [
+            [3, 5],  # step 0 -> DDR page 0, offsets 3/5
+            [page_size + 7, page_size + 9],  # step 1 -> page 1, offsets 7/9
+            [2 * page_size + 11, 2 * page_size + 13],  # step 2 -> page 2, 11/13
+        ],
+        dtype=torch.int64,
+    )
+
+    mgr = object.__new__(KunpengSwapManager)
+    mgr.enable_swap_index_k_in = True
+    mgr.enable_swap_index_k_blockwise = True
+    mgr._idle_forward = False
+    mgr._ensure_index_k_state()
+
+    seen = []
+
+    def make_backend(step):
+        backend = SimpleNamespace()
+
+        def init_forward_metadata(fb):
+            # Mirror what KunpengCpuBackend._init_index_k_blockwise_map does:
+            # derive the step's DDR page set from the loc it is handed and
+            # publish it to the singleton.
+            loc = fb.out_cache_loc
+            blocks = torch.unique(loc // page_size).to(torch.int32)
+            ddr_to_hbw = torch.full(
+                (int(blocks.max()) + 1,), -1, dtype=torch.int32
+            )
+            ddr_to_hbw[blocks] = torch.arange(
+                blocks.shape[0], dtype=torch.int32
+            )
+            mgr.set_index_k_blockwise_map(
+                blocks,
+                torch.arange(blocks.shape[0], dtype=torch.int32),
+                ddr_to_hbw,
+                page_size,
+            )
+            mgr.set_index_k_blockwise_cache_loc(
+                mgr.remap_index_k_slots(loc.to(torch.int64))
+            )
+            seen.append(
+                (
+                    step,
+                    fb.seq_lens.clone(),
+                    loc.clone(),
+                )
+            )
+
+        backend.init_forward_metadata = init_forward_metadata
+        return backend
+
+    wrapper = object.__new__(KunpengCpuMultiStepDraftBackend)
+    wrapper.topk = 1
+    wrapper.speculative_num_steps = num_steps
+    wrapper.model_runner = SimpleNamespace()
+    wrapper.attn_backends = [make_backend(i) for i in range(num_steps - 1)]
+
+    fb = SimpleNamespace(
+        input_ids=torch.zeros(bs, dtype=torch.int64),
+        out_cache_loc=pool,
+        seq_lens=base,
+        seq_lens_cpu=base,
+        req_pool_indices=torch.arange(bs),
+        positions=base.clone(),
+        batch_size=bs,
+        seq_lens_sum=int(base.sum()),
+        forward_mode=SimpleNamespace(is_idle=lambda: False),
+        global_num_tokens_cpu=None,  # no mlp sync -> no padding pass
+        spec_info=None,
+    )
+
+    # --- chain entry: snapshot only, no step metadata yet.
+    wrapper.init_forward_metadata(fb)
+    assert seen == [], f"init_forward_metadata must not build step metadata: {seen}"
+    assert not mgr.index_k_blockwise_active(), (
+        "no step has run yet, so no block-wise map may be live"
+    )
+
+    # --- per-step: each step publishes its own map right before its forward.
+    step_locs = [pool[i] for i in range(num_steps - 1)]
+    for step in range(num_steps - 1):
+        # draft_forward assigns the step's loc / backend before preparing.
+        fb.out_cache_loc = step_locs[step]
+        fb.attn_backend = wrapper.attn_backends[step]
+        wrapper.prepare_step_metadata(step, fb)
+
+        seen_step, seq_lens_at_init, loc_at_init = seen[-1]
+        assert seen_step == step, (seen_step, step)
+        # Step i's context is seq_lens + i + 1.
+        assert seq_lens_at_init.tolist() == (base + step + 1).tolist(), (
+            f"step {step} metadata built for {seq_lens_at_init.tolist()}, "
+            f"expected {(base + step + 1).tolist()}"
+        )
+        assert loc_at_init.tolist() == step_locs[step].tolist(), (
+            f"step {step} metadata built from loc {loc_at_init.tolist()}, "
+            f"expected {step_locs[step].tolist()}"
+        )
+        # The singleton must now hold THIS step's map, not an earlier one.
+        assert mgr.index_k_blockwise_active()
+        expect_blocks = torch.unique(step_locs[step] // page_size).to(torch.int32)
+        assert mgr._index_k_blockwise_ddr_block_ids.tolist() == expect_blocks.tolist()
+        expect_write = mgr.remap_index_k_slots(step_locs[step].to(torch.int64))
+        assert (
+            mgr.get_index_k_hbm_write_loc(step_locs[step]).tolist()
+            == expect_write.tolist()
+        )
+        # Invariant: this step's new-token pages must all resolve to a real
+        # HBM slot. A -1 here means the store kernel silently skips the row,
+        # so the step's index-K never reaches the mirror.
+        write_loc = mgr.get_index_k_hbm_write_loc(step_locs[step])
+        assert bool((write_loc >= 0).all()), (
+            f"step {step}: write loc {write_loc.tolist()} has -1 entries -- "
+            f"the live map {mgr._index_k_blockwise_ddr_block_ids.tolist()} "
+            f"does not cover this step's pages {expect_blocks.tolist()}"
+        )
+
+        # The batch is restored to its real state for the next step.
+        assert fb.out_cache_loc.tolist() == step_locs[step].tolist()
+        assert fb.seq_lens.tolist() == base.tolist(), (
+            f"step {step} left seq_lens at {fb.seq_lens.tolist()}, "
+            f"expected the chain base {base.tolist()}"
+        )
+        assert fb.seq_lens_cpu.tolist() == base.tolist()
+
+    assert len(seen) == num_steps - 1, seen
+
+    # --- the map live when the chain returns is the LAST prepared step's.
+    last_loc = step_locs[-1]
+    assert mgr.get_index_k_hbm_write_loc(last_loc).tolist() == (
+        mgr.remap_index_k_slots(last_loc.to(torch.int64)).tolist()
+    )
+    # ...and NOT step 0's map (the bug: the last init won while step 0's map
+    # was the one every earlier step needed). The page sets here are distinct
+    # by construction, so this is a real witness, not a coincidence.
+    assert mgr._index_k_blockwise_ddr_block_ids.tolist() != (
+        torch.unique(step_locs[0] // page_size).to(torch.int32).tolist()
+    ), "the singleton still holds step 0's map after the chain"
+
+    # --- preparing an EARLIER step again re-publishes THAT step (not a no-op),
+    # so a chain that revisits a step never inherits a later step's map.
+    fb.out_cache_loc = step_locs[0]
+    wrapper.prepare_step_metadata(0, fb)
+    assert seen[-1][0] == 0
+    assert seen[-1][1].tolist() == (base + 1).tolist()
+    assert mgr._index_k_blockwise_ddr_block_ids.tolist() == (
+        torch.unique(step_locs[0] // page_size).to(torch.int32).tolist()
+    )
+
+    # --- reproduce the OLD (buggy) ordering to prove the defect is real:
+    # build EVERY step's metadata up front, the way the removed eager
+    # `_init_step_backends` did, then let step 0 forward. The singleton keeps
+    # the LAST step's map and the LAST step's write loc, so step 0 writes its
+    # index-K to the LAST step's HBM slots -- the mirror rows the scorer reads
+    # for step 0 stay stale, and step 0's own slots are never written.
+    #
+    # First pin down step 0's CORRECT write loc under the fixed ordering.
+    mgr.reset_index_k_blockwise_map()
+    fb.out_cache_loc = step_locs[0]
+    wrapper.prepare_step_metadata(0, fb)
+    step0_correct = mgr.get_index_k_hbm_write_loc(step_locs[0]).clone()
+    assert bool((step0_correct >= 0).all())
+    # Now the old up-front ordering: step 0's forward would consume the LAST
+    # step's map / write loc instead.
+    mgr.reset_index_k_blockwise_map()
+    for s in range(num_steps - 1):
+        fb.out_cache_loc = step_locs[s]
+        wrapper.attn_backends[s].init_forward_metadata(fb)
+    fb.out_cache_loc = step_locs[0]
+    stale_write = mgr.get_index_k_hbm_write_loc(step_locs[0])
+    assert stale_write.tolist() != step0_correct.tolist(), (
+        "expected the up-front ordering to hand step 0 a WRONG write loc; got "
+        f"{stale_write.tolist()} == step 0's own {step0_correct.tolist()} -- "
+        "the reproduction no longer holds, so this test no longer guards the "
+        "ordering contract"
+    )
+    # ...whereas preparing step 0 right before its forward is correct again.
+    wrapper.prepare_step_metadata(0, fb)
+    fixed_write = mgr.get_index_k_hbm_write_loc(step_locs[0])
+    assert bool((fixed_write >= 0).all()), (
+        f"step 0's write loc still has -1 rows: {fixed_write.tolist()}"
+    )
+    assert fixed_write.tolist() == step0_correct.tolist()
+
+    mgr.reset_index_k_blockwise_map()
+    assert not mgr.index_k_blockwise_active()
+
+
+def test_index_k_blockwise_empty_page_set_is_a_no_op():
+    """An empty index-K page set must skip the map, not crash on max().
+
+    A DP padding mirror / an all-(-1) out_cache_loc step has nothing to score
+    and nothing to write, so block-wise swap must be skipped for that step.
+    `unique_blocks.max()` raises on an empty tensor, and a published empty map
+    would make `index_k_blockwise_active()` claim block-wise is on while the
+    remap table is empty.
+    """
+    try:
+        from sglang.srt.hardware_backend.cpu_kunpeng.attention.kunpeng_cpu_backend import (
+            KunpengCpuBackend,
+        )
+    except Exception:
+        print("  [skip] kunpeng backend not importable")
+        return
+
+    from types import SimpleNamespace
+
+    page_size = 64
+    backend = object.__new__(KunpengCpuBackend)
+    mgr = SimpleNamespace()
+    mgr.enable_swap_index_k_blockwise = True
+    mgr.index_k_blockwise_max_blocks = lambda: 512
+    mgr.index_k_blockwise_supported = lambda n: int(n) <= 512
+    mgr.index_k_hbm_capacity_pages = lambda ps: 1 << 20
+    published = []
+    mgr.set_index_k_blockwise_map = lambda *a, **k: published.append(a)
+    mgr.set_index_k_blockwise_cache_loc = lambda *a, **k: published.append(a)
+    mgr.remap_index_k_slots = lambda loc: loc
+    backend.swap_mgr = mgr
+
+    metadata = SimpleNamespace(
+        page_size=page_size,
+        # All-zero block table of width 0 == "no sequence in this batch".
+        indexer_block_table=torch.zeros((2, 0), dtype=torch.int32),
+        indexer_block_table_hbm=None,
+    )
+    # Every new-token slot is -1 (DP padding mirror).
+    fb = SimpleNamespace(out_cache_loc=torch.full((4,), -1, dtype=torch.int64))
+
+    backend._init_index_k_blockwise_map(metadata, fb)
+    assert published == [], (
+        f"an empty page set must not publish a block-wise map: {published}"
+    )
+    assert metadata.indexer_block_table_hbm is None
 
 
 def test_skip_topk_chain():
@@ -2469,6 +2753,11 @@ def test_m_fp8_swap_double_write():
         def get_index_k_cache(self, layer_id=None):
             return hbm_mirror
 
+        def get_index_k_scale_cache(self, layer_id=None):
+            # Whole-layer swap: no compacted HBM scale row, so the mirror
+            # write keeps targeting the authoritative DDR scale row.
+            return None
+
     stub = _StubSwapMgr()
     orig_get_instance = KunpengSwapManager.__dict__["get_instance"]
     orig_fp8 = kunpeng_ops.set_index_k_fp8_buffer_kunpeng
@@ -2531,6 +2820,332 @@ def test_m_fp8_swap_double_write():
         KunpengSwapManager.get_instance = orig_get_instance
         kunpeng_ops.set_index_k_fp8_buffer_kunpeng = orig_fp8
         kunpeng_ops.set_kv_buffer_kunpeng = orig_bf16
+
+
+def test_index_k_blockwise_fp8_scale_swap():
+    """Block-wise index-K swap with a scaled (fp8) pool, manager side.
+
+    The code mirror is slot-compacted to HBM ids 0..N-1, so the scorer must
+    read a scale row in that SAME compacted coordinate. Pins:
+
+      * ``init_index_k_buffer(has_scale=True)`` allocates one compacted uint8
+        scale mirror per code mirror, and NOTHING for a code-only (bf16) pool
+        or a whole-layer-only run;
+      * each swapped page DMAs the code block AND its scale block over the same
+        page ids / same per-mirror event table (one extra event per page), so
+        the page cap halves;
+      * ``get_index_k_scale_cache`` returns the scale mirror of the SAME
+        ping-pong buffer as the codes, and None once the per-step map is gone.
+
+    The SDMA ops are replaced by recorders, so no sgl_kernel is needed.
+    """
+    try:
+        from sglang.srt.graph import ops as kunpeng
+        from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import (
+            KunpengSwapManager,
+        )
+    except Exception:
+        print("  [skip] swap_manager not importable")
+        return
+
+    from types import SimpleNamespace
+
+    page_size = 64
+    head_dim = 128
+    ddr_slots = 512
+    saved_limit = os.environ.get("SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS")
+    os.environ.pop("SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS", None)
+    try:
+        # --- allocation behaviour: only a scaled pool in block-wise mode pays.
+        class _FakeHbwPool:
+            def __init__(self):
+                self.allocs = []
+
+            def alloc(self, shape, dtype):
+                tensor = torch.zeros(shape, dtype=dtype)
+                self.allocs.append((tuple(shape), dtype))
+                return tensor
+
+        def make_mgr(blockwise=True, has_scale=True, dtype=torch.uint8):
+            mgr = object.__new__(KunpengSwapManager)
+            mgr.enable_swap_index_k_in = True
+            mgr.enable_swap_index_k_blockwise = blockwise
+            mgr._idle_forward = False
+            mgr._kv_end_layer = 8
+            mgr._hbw_pool = _FakeHbwPool()
+            mgr._ensure_index_k_state()
+            mgr.init_index_k_buffer(
+                ddr_slots, head_dim, dtype=dtype, has_scale=has_scale
+            )
+            return mgr
+
+        scaled_mgr = make_mgr()
+        assert scaled_mgr._index_k_has_scale is True
+        assert all(
+            b is not None for b in scaled_mgr._index_k_scale_hbm_buffers
+        ), "a scaled pool in block-wise mode must allocate the scale mirrors"
+        assert [
+            tuple(b.shape) for b in scaled_mgr._index_k_scale_hbm_buffers
+        ] == [(ddr_slots,), (ddr_slots,)]
+        assert all(
+            b.dtype == torch.uint8
+            for b in scaled_mgr._index_k_scale_hbm_buffers
+        )
+
+        code_only_mgr = make_mgr(has_scale=False, dtype=torch.bfloat16)
+        assert code_only_mgr._index_k_scale_hbm_buffers == [None, None], (
+            "a code-only (bf16) pool must not allocate a scale mirror"
+        )
+
+        whole_mgr = make_mgr(blockwise=False)
+        assert whole_mgr._index_k_scale_hbm_buffers == [None, None], (
+            "whole-layer swap keeps the scale row DDR-resident"
+        )
+
+        # --- per-page event cost doubles, so the page cap halves.
+        assert code_only_mgr._index_k_events_per_page() == 1
+        assert scaled_mgr._index_k_events_per_page() == 2
+        base_cap = code_only_mgr.index_k_blockwise_max_blocks()
+        assert base_cap == 512, base_cap
+        assert scaled_mgr.index_k_blockwise_max_blocks() == 256, (
+            scaled_mgr.index_k_blockwise_max_blocks()
+        )
+        assert scaled_mgr.index_k_blockwise_max_blocks() == max(1, base_cap // 2)
+
+        # --- the block swap-in issues the code DMA and then the scale DMA.
+        mgr = scaled_mgr
+        ddr_block_ids = torch.tensor([0, 2, 5], dtype=torch.int32)
+        hbw_block_ids = torch.tensor([0, 1, 2], dtype=torch.int32)
+        ddr_to_hbw = torch.full((6,), -1, dtype=torch.int32)
+        ddr_to_hbw[ddr_block_ids] = hbw_block_ids
+        mgr.set_index_k_blockwise_map(
+            ddr_block_ids, hbw_block_ids, ddr_to_hbw, page_size
+        )
+        assert mgr.index_k_blockwise_active()
+        assert mgr.index_k_blockwise_uses_scale_mirror()
+
+        code_ddr = {
+            i: torch.zeros((ddr_slots, head_dim), dtype=torch.uint8)
+            for i in (6, 10)
+        }
+        scale_ddr = {
+            i: torch.zeros((ddr_slots,), dtype=torch.uint8) for i in (6, 10)
+        }
+        pool = SimpleNamespace(
+            start_layer=0,
+            index_k_is_fp8=True,
+            index_k_buffer=[code_ddr.get(i) for i in range(24)],
+            index_k_scale_buffer=[scale_ddr.get(i) for i in range(24)],
+            index_k_direct_layers=frozenset({0, 1, 2}),
+        )
+        fb = SimpleNamespace(token_to_kv_pool=pool)
+        mgr._index_k_swap_in_event_tensors = [
+            torch.zeros(16, dtype=torch.int32) for _ in range(2)
+        ]
+        mgr._index_k_swap_in_event_num_tensors = [
+            torch.tensor([0], dtype=torch.int32) for _ in range(2)
+        ]
+
+        orig_block_swapin = kunpeng.kupl_sdma_kv_block_swapin
+        orig_wait = kunpeng.kupl_sdma_wait_all
+        issued = []
+        code_block_bytes = page_size * head_dim  # uint8 codes -> 8192
+        scale_block_bytes = page_size  # one scale byte per token -> 64
+
+        def fake_block_swapin(dst, src, ddr_ids, hbw_ids, block_bytes, events, num):
+            issued.append(
+                (dst is not None, src.data_ptr(), block_bytes, ddr_ids, hbw_ids,
+                 events)
+            )
+            num[0] = int(num[0]) + ddr_ids.shape[0]
+
+        def fake_wait(events, num, profile_name=""):
+            num[0] = 0
+
+        kunpeng.kupl_sdma_kv_block_swapin = fake_block_swapin
+        kunpeng.kupl_sdma_wait_all = fake_wait
+        try:
+            mgr.swap_first_index_k_layers(fb, count=2)
+            # Two layers x (code page set + scale page set) == 4 DMA groups.
+            assert len(issued) == 4, issued
+            l0_code, l0_scale, l1_code, l1_scale = issued
+            assert l0_code[2] == code_block_bytes
+            assert l0_scale[2] == scale_block_bytes
+            assert l0_code[3] is ddr_block_ids and l0_code[4] is hbw_block_ids
+            assert l0_scale[3] is ddr_block_ids and l0_scale[4] is hbw_block_ids
+            assert l1_code[2] == code_block_bytes
+            assert l1_scale[2] == scale_block_bytes
+            # Code and scale for one mirror share that mirror's event table.
+            assert l0_code[5] is l0_scale[5]
+            assert l1_code[5] is l1_scale[5]
+            assert l0_code[5] is not l1_code[5]
+
+            # The scale row must come from the SAME ping-pong mirror as the
+            # codes, else a layer could score codes from one copy and scales
+            # from another.
+            mgr.wait_index_k_swap_in(6)
+            assert mgr.get_index_k_cache(6) is mgr._index_k_hbm_buffers[0]
+            assert mgr.get_index_k_scale_cache(6) is (
+                mgr._index_k_scale_hbm_buffers[0]
+            )
+            mgr.wait_index_k_swap_in(10)
+            assert mgr.get_index_k_cache(10) is mgr._index_k_hbm_buffers[1]
+            assert mgr.get_index_k_scale_cache(10) is (
+                mgr._index_k_scale_hbm_buffers[1]
+            ), "scale mirror index must follow the code mirror index"
+        finally:
+            kunpeng.kupl_sdma_kv_block_swapin = orig_block_swapin
+            kunpeng.kupl_sdma_wait_all = orig_wait
+
+        # --- a scaled pool that never allocated a scale mirror fails loudly.
+        bare_mgr = object.__new__(KunpengSwapManager)
+        bare_mgr.enable_swap_index_k_in = True
+        bare_mgr.enable_swap_index_k_blockwise = True
+        bare_mgr._idle_forward = False
+        bare_mgr._kv_end_layer = 8
+        bare_mgr._ensure_index_k_state()
+        bare_mgr._index_k_has_scale = True
+        bare_mgr._index_k_hbm_buffers = [
+            torch.zeros((ddr_slots, head_dim), dtype=torch.uint8)
+            for _ in range(2)
+        ]
+        bare_mgr._index_k_swap_in_event_tensors = [
+            torch.zeros(16, dtype=torch.int32) for _ in range(2)
+        ]
+        bare_mgr._index_k_swap_in_event_num_tensors = [
+            torch.tensor([0], dtype=torch.int32) for _ in range(2)
+        ]
+        bare_mgr.set_index_k_blockwise_map(
+            ddr_block_ids, hbw_block_ids, ddr_to_hbw, page_size
+        )
+        # No scale mirror -> the read path degrades to the DDR row instead of
+        # handing the scorer a half-mirrored coordinate.
+        assert not bare_mgr.index_k_blockwise_uses_scale_mirror()
+        assert bare_mgr.get_index_k_scale_cache(6) is None
+        try:
+            bare_mgr.swap_index_k_layer(6, code_ddr[6], scale_ddr[6])
+            raise AssertionError(
+                "issuing a scaled block swap without a scale mirror must fail"
+            )
+        except RuntimeError as exc:
+            assert "has_scale=True" in str(exc), str(exc)
+
+        # Per-step reset (prefill / idle / fallback) restores the DDR path.
+        mgr.reset_index_k_blockwise_map()
+        assert not mgr.index_k_blockwise_active()
+        assert not mgr.index_k_blockwise_uses_scale_mirror()
+        assert mgr.get_index_k_scale_cache(6) is None
+    finally:
+        if saved_limit is None:
+            os.environ.pop("SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS", None)
+        else:
+            os.environ["SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS"] = saved_limit
+
+
+def test_m_fp8_blockwise_swap_double_write():
+    """fp8 index-K + BLOCK-WISE HBM swap, pool side.
+
+    The authoritative DDR store keeps the absolute loc, but the HBM
+    double-write targets the compacted code mirror AND a compacted ue8m0 scale
+    mirror at the remapped hbm_loc; ``get_index_k_scale_buffer`` then hands the
+    scorer that compacted HBM row. Whole-layer (no compacted scale row) and
+    direct-DDR layers still use their DDR scale row.
+    """
+    if not _HAVE_POOL:
+        print("  [skip] memory_pool_kunpeng not importable")
+        return
+    try:
+        from sglang.srt.graph import ops as kunpeng_ops
+        from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import (
+            KunpengSwapManager,
+        )
+    except Exception:
+        print("  [skip] graph ops / swap manager not importable")
+        return
+
+    D = 128
+    slots = 8
+
+    ddr_code = torch.zeros(slots, D, dtype=torch.uint8)
+    ddr_scale = torch.zeros(slots, dtype=torch.uint8)
+    pool = object.__new__(KunpengNSATokenToKVPool)
+    pool.index_k_buffer = [ddr_code]
+    pool.index_k_scale_buffer = [ddr_scale]
+    pool.layer_transfer_counter = None
+    pool.start_layer = 0
+    pool.index_k_is_fp8 = True
+    pool.index_k_dtype = torch.uint8
+    pool.index_k_scale_dtype = torch.uint8
+    pool.index_k_direct_layers = frozenset()
+
+    hbm_mirror = torch.zeros(slots, D, dtype=torch.uint8)
+    hbm_scale = torch.zeros(slots, dtype=torch.uint8)
+    hbm_loc = torch.tensor([2, 0, 1])
+
+    class _StubSwapMgr:
+        enable_swap_index_k_in = True
+        blockwise = True
+
+        def wait_index_k_swap_in(self, layer_id=None):
+            pass
+
+        def get_index_k_cache(self, layer_id=None):
+            return hbm_mirror
+
+        def get_index_k_hbm_write_loc(self, loc):
+            return hbm_loc
+
+        def get_index_k_scale_cache(self, layer_id=None):
+            return hbm_scale if self.blockwise else None
+
+    stub = _StubSwapMgr()
+    orig_get_instance = KunpengSwapManager.__dict__["get_instance"]
+    orig_fp8 = kunpeng_ops.set_index_k_fp8_buffer_kunpeng
+    fp8_calls = []
+
+    def fake_fp8(buf, scale_buf, loc, cache_k, profile_name=""):
+        fp8_calls.append((buf, scale_buf, loc, profile_name))
+
+    KunpengSwapManager.get_instance = classmethod(lambda cls: stub)
+    kunpeng_ops.set_index_k_fp8_buffer_kunpeng = fake_fp8
+    try:
+        k = torch.randn(3, D, dtype=torch.bfloat16)
+        loc = torch.tensor([7, 0, 3])
+        pool.set_index_k_buffer(0, loc, k)
+        assert len(fp8_calls) == 2, fp8_calls
+        # DDR authoritative store: absolute loc, DDR code + DDR scale.
+        d_buf, d_scale, d_loc, d_prof = fp8_calls[0]
+        assert d_buf is ddr_code and d_scale is ddr_scale
+        assert d_loc.data_ptr() == loc.data_ptr()
+        assert d_prof == "set_index_k_fp8_buffer_kunpeng@index_k_ddr"
+        # HBM compacted double-write: remapped loc, HBM code + HBM scale.
+        h_buf, h_scale, h_loc, h_prof = fp8_calls[1]
+        assert h_buf is hbm_mirror and h_scale is hbm_scale, (
+            "block-wise fp8 must mirror the scale bytes at the compacted slots"
+        )
+        assert h_loc.data_ptr() == hbm_loc.data_ptr()
+        assert h_prof == "set_index_k_fp8_buffer_kunpeng@index_k_hbm"
+
+        # Scorer scale source follows the active swap mode.
+        assert pool.get_index_k_scale_buffer(0) is hbm_scale
+        stub.blockwise = False
+        assert pool.get_index_k_scale_buffer(0) is ddr_scale, (
+            "whole-layer / fallback must read the authoritative DDR scale row"
+        )
+
+        # Direct-DDR layer: dereferences neither the code nor the scale mirror.
+        stub.blockwise = True
+        pool.index_k_direct_layers = frozenset({0})
+        assert pool.get_index_k_scale_buffer(0) is ddr_scale
+        fp8_calls.clear()
+        pool.set_index_k_buffer(0, loc, k)
+        assert len(fp8_calls) == 1, (
+            "direct layers store to DDR only, no HBM double-write"
+        )
+        assert fp8_calls[0][1] is ddr_scale
+    finally:
+        KunpengSwapManager.get_instance = orig_get_instance
+        kunpeng_ops.set_index_k_fp8_buffer_kunpeng = orig_fp8
 
 
 def test_m_fp8_pool_allocates_uint8():
@@ -2721,6 +3336,8 @@ def main():
         ("M. test_index_k_swap_skips_direct_layers", test_index_k_swap_skips_direct_layers),
         ("M. test_index_k_blockwise_swap", test_index_k_blockwise_swap),
         ("M. test_index_k_blockwise_event_budget_fallback", test_index_k_blockwise_event_budget_fallback),
+        ("M. test_draft_chain_step_metadata_is_per_step", test_draft_chain_step_metadata_is_per_step),
+        ("M. test_index_k_blockwise_empty_page_set_is_a_no_op", test_index_k_blockwise_empty_page_set_is_a_no_op),
         ("D. test_skip_topk_chain", test_skip_topk_chain),
         ("E. test_index_topk_share", test_index_topk_share),
         ("E. test_index_topk_share_seed_capture", test_index_topk_share_seed_capture),
@@ -2748,6 +3365,8 @@ def main():
         ("M. test_m_fp8_quantized_overlap", test_m_fp8_quantized_overlap),
         ("M. test_m_fp8_pool_buffers", test_m_fp8_pool_buffers),
         ("M. test_m_fp8_swap_double_write", test_m_fp8_swap_double_write),
+        ("M. test_index_k_blockwise_fp8_scale_swap", test_index_k_blockwise_fp8_scale_swap),
+        ("M. test_m_fp8_blockwise_swap_double_write", test_m_fp8_blockwise_swap_double_write),
         ("M. test_m_fp8_pool_allocates_uint8", test_m_fp8_pool_allocates_uint8),
         ("M. test_m_fp8_state_buf_infos", test_m_fp8_state_buf_infos),
         ("M. test_m_fp8_pd_register_frames", test_m_fp8_pd_register_frames),

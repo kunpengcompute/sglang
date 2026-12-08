@@ -1098,6 +1098,14 @@ class EAGLEWorker(TpModelWorker):
             forward_batch.attn_backend = self.draft_attn_backend.attn_backends[i]
             spec_info.hidden_states = hidden_states
 
+            # Kunpeng CPU: build THIS step's decode metadata right before its
+            # forward. The backend publishes the step's block-wise index-K page
+            # map to the process-wide swap-manager singleton, so it must be
+            # refreshed per step here rather than once for the whole chain
+            # (see KunpengCpuMultiStepDraftBackend.prepare_step_metadata).
+            if hasattr(self.draft_attn_backend, "prepare_step_metadata"):
+                self.draft_attn_backend.prepare_step_metadata(i, forward_batch)
+
             # Run forward
             logits_output = self.draft_model_runner.forward(
                 forward_batch, skip_attn_backend_init=True
