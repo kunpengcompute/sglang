@@ -218,6 +218,9 @@ void flash_attention_with_workspace(at::Tensor q, at::Tensor k, at::Tensor v, at
                                     at::Tensor key_start_loc, int64_t chunked_prefill_size,
                                     std::vector<int64_t> seq_lens, std::vector<int64_t> cur_lens);
 
+void vision_rope_pad_kunpeng(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor cos, at::Tensor sin,
+                             at::Tensor padded_q, at::Tensor padded_k, at::Tensor padded_v);
+
 void gather_split_latent_paged_kunpeng(
     at::Tensor latent_cache, at::Tensor block_table, at::Tensor extend_seq_lens,
     at::Tensor prefix_lens,
@@ -909,6 +912,13 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m)
         "int chunked_prefill_size, "
         "int[] seq_lens, int[] cur_lens) -> ()");
     m.impl("flash_attention_with_workspace", flash_attention_with_workspace);
+
+    m.def(
+        "vision_rope_pad_kunpeng("
+        "Tensor q, Tensor k, Tensor v, "
+        "Tensor cos, Tensor sin, "
+        "Tensor padded_q, Tensor padded_k, Tensor padded_v) -> ()");
+    m.impl("vision_rope_pad_kunpeng", vision_rope_pad_kunpeng);
 
     m.def(
         "gather_split_latent_paged_kunpeng("
