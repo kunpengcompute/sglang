@@ -1197,7 +1197,15 @@ class KunpengSwapManager:
         fewer pages into each.
         """
         self._ensure_index_k_state()
-        if not self.enable_swap_index_k_in or self._idle_forward:
+        # Pure-idle forwards (batch_size == 0) never run init_forward_metadata,
+        # so _idle_forward may still hold the previous step's value. Read the
+        # mode directly: idle attention is a no-op and never drains the
+        # prefetch events, so swapping here would leak SDMA events every step.
+        if (
+            not self.enable_swap_index_k_in
+            or self._idle_forward
+            or forward_batch.forward_mode.is_idle()
+        ):
             return
         # New forward: mirrors' events were drained by their consumers. Reset
         # bookkeeping; event counters are left untouched (appending to an
@@ -1228,7 +1236,11 @@ class KunpengSwapManager:
         whole-layer and block-wise mode use this same ping-pong refill.
         """
         self._ensure_index_k_state()
-        if not self.enable_swap_index_k_in or self._idle_forward:
+        if (
+            not self.enable_swap_index_k_in
+            or self._idle_forward
+            or forward_batch.forward_mode.is_idle()
+        ):
             return
         if not any(self._index_k_buffer_free):
             return
