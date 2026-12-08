@@ -2422,13 +2422,24 @@ class KunpengGraphRunner:
 
             if use_hbw and _is_kunpeng_hbw_pool and _hbw_resident_graph:
                 if KunpengGraphRunner._graph_hbw_tensor is None:
-                    remaining = self.weight_hbw_pool.largest_free_bytes
+                    # Claim the largest block the allocator can ACTUALLY serve,
+                    # i.e. with the alignment padding already subtracted.
+                    # Requesting the raw largest free block silently fails once
+                    # its start sits off an alignment boundary (requested ==
+                    # largest_free yet alloc() returns None), which is how an
+                    # odd-sized sibling allocation -- e.g. the fp8 index-K
+                    # scale row of num_slots uint8 bytes -- turned the next
+                    # graph capture into "HBW pool exhausted".
+                    remaining = self.weight_hbw_pool.largest_allocatable_bytes
                     if remaining < 4 * 1024 * 1024:
                         pool = self.weight_hbw_pool
                         raise RuntimeError(
                             f"HBW pool has only {remaining / 1024 / 1024:.1f} MB "
-                            f"largest free block left for graph capture "
-                            f"(min 4 MB). pool used={pool.used_bytes / 1024 / 1024:.1f} MB "
+                            f"allocatable for graph capture (min 4 MB; raw "
+                            f"largest free block is "
+                            f"{pool.largest_free_bytes / 1024 / 1024:.1f} MB "
+                            f"before alignment padding). pool used="
+                            f"{pool.used_bytes / 1024 / 1024:.1f} MB "
                             f"free={(pool.pool_size - pool.used_bytes) / 1024 / 1024:.1f} MB. "
                             f"Enlarge SGLANG_KUNPENG_WEIGHTS_HBW_POOL_SIZE_MB, or free "
                             f"HBW via SGLANG_KUNPENG_HBW_RESIDENT_NON_EXPERT_WEIGHTS=0 / "

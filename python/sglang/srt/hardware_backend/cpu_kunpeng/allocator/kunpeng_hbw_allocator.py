@@ -510,6 +510,40 @@ class KunpengHBWPool:
         """Return size of the largest contiguous free block."""
         return max((s for _, s in self._free_blocks), default=0)
 
+    def allocatable_bytes(self, block_start: int, block_size: int) -> int:
+        """Bytes ``_find_and_alloc`` can actually hand out from one free block.
+
+        The allocator rounds every block start UP to ``self.alignment`` and
+        charges the rounding delta as padding against the block, so a block of
+        ``block_size`` at an unaligned offset yields ``block_size - padding``.
+        """
+        aligned_start = (block_start + self.alignment - 1) & ~(self.alignment - 1)
+        return max(0, block_size - (aligned_start - block_start))
+
+    @property
+    def largest_allocatable_bytes(self) -> int:
+        """Largest single allocation this pool can still serve right now.
+
+        Unlike :attr:`largest_free_bytes` this subtracts the alignment padding
+        that ``_find_and_alloc`` charges against an unaligned block start.
+        Callers that size a request FROM the free list (the graph capture
+        arena reserves exactly the largest free block) must use this: asking
+        for the raw ``largest_free_bytes`` can never succeed once the block
+        starts off an alignment boundary, which is exactly how an
+        odd-sized allocation (e.g. an fp8 index-K scale row of ``num_slots``
+        uint8 bytes) turns the next graph capture into a spurious
+        "HBW pool exhausted" with requested == largest free.
+
+        Pending auto-free handles are flushed first, so the answer reflects
+        blocks that are already free but not yet merged back into the list.
+        """
+        with self._lock:
+            self._process_pending_free()
+            best = 0
+            for start, size in self._free_blocks:
+                best = max(best, self.allocatable_bytes(start, size))
+            return best
+
     @property
     def num_allocated(self) -> int:
         """Return number of currently allocated tensors."""

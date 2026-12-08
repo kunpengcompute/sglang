@@ -235,6 +235,62 @@ def test_weight_simulation():
     else:
         raise RuntimeError("Some tensor construction methods failed F.linear test")
 
+def test_largest_allocatable_bytes():
+    """largest_allocatable_bytes must subtract the alignment padding.
+
+    The allocator rounds each block start UP to ``alignment`` and charges the
+    delta as padding, so a free block that begins off an alignment boundary
+    cannot serve its full size. The graph runner sizes its capture arena FROM
+    the free list, so it must ask for the allocatable (padding-subtracted)
+    size: asking for the raw largest free block fails with
+    "requested N bytes ... largest free=N bytes" whenever the block start is
+    unaligned.
+
+    This reproduces the real trigger: an odd-sized sibling allocation (the fp8
+    index-K scale row is exactly ``num_slots`` uint8 bytes) leaves the tail
+    block off-boundary and the next graph capture then reports the pool as
+    exhausted.
+    """
+    pool = KunpengHBWPool.get_instance()
+    pool.reset()
+    align = pool.alignment
+
+    # A block whose start is deliberately off the alignment boundary, the way
+    # an odd-sized allocation (e.g. a uint8 row of num_slots bytes) leaves it.
+    odd = 1024 * 64 + align // 2
+    assert odd % align != 0, "need an unaligned tail block start"
+    first = pool.alloc((odd,), torch.uint8, auto_free=False)
+    assert first.numel() == odd
+
+    raw = pool.largest_free_bytes
+    usable = pool.largest_allocatable_bytes
+    padding = align - odd % align
+    assert usable <= raw, (usable, raw)
+    assert usable == raw - padding, (
+        f"expected {raw - padding} (raw {raw} minus {padding} padding), "
+        f"got {usable}"
+    )
+    assert usable < raw, "this test needs an unaligned block start to be meaningful"
+
+    # The raw size can never be served (this is the bug the fix routes around).
+    try:
+        pool.alloc((raw,), torch.uint8, auto_free=False)
+        raise AssertionError(
+            "allocating the raw largest_free_bytes should not succeed from an "
+            "unaligned block start"
+        )
+    except RuntimeError as exc:
+        assert "exhausted" in str(exc), str(exc)
+
+    # The allocatable size always can.
+    got = pool.alloc((usable,), torch.uint8, auto_free=False)
+    assert got.numel() == usable
+    pool.free(got)
+    pool.free(first)
+    assert pool.used_bytes == 0
+    pool.reset()
+
+
 def test_free_invalid_tensor():
     """Freeing a tensor not from this pool raises KeyError."""
     pool = KunpengHBWPool.get_instance()
@@ -257,6 +313,7 @@ if __name__ == "__main__":
         ("reset", test_reset),
         ("OOM", test_oom),
         ("utilization stats", test_utilization_stats),
+        ("largest allocatable bytes", test_largest_allocatable_bytes),
         ("concurrent alloc", test_concurrent_alloc),
         ("invalid tensor", test_free_invalid_tensor),
         ("stress", test_stress),
