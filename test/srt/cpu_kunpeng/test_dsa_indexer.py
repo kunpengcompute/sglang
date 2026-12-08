@@ -1008,6 +1008,119 @@ def test_index_k_deferred_schedule():
         kunpeng.kupl_sdma_wait_all = orig_wait
 
 
+def test_index_k_cp_layout():
+    """M: CP gather plan splits runs at owner boundaries and compacts dst."""
+    try:
+        from sglang.srt.hardware_backend.cpu_kunpeng.index_k_cp import (
+            build_cp_layout,
+            index_k_shard_blocks,
+        )
+    except Exception:
+        print("  [skip] index_k_cp not importable")
+        return
+
+    assert index_k_shard_blocks(100, 8) == 13
+    # shard_blocks=4: blocks 0-3 owner0, 4-7 owner1.
+    layout = build_cp_layout(
+        torch.tensor([0, 1, 2, 4, 5, 9], dtype=torch.int32),
+        num_blocks=12,
+        group_size=3,
+        max_runs=8,
+        table_extent=16,
+    )
+    assert layout.ok, layout.rejected_reason
+    assert layout.shard_blocks == 4
+    assert layout.num_blocks == 6
+    assert [(r.owner, r.src_block, r.dst_block, r.num_blocks) for r in layout.runs] == [
+        (0, 0, 0, 3),
+        (1, 0, 3, 2),
+        (2, 1, 5, 1),
+    ]
+    assert layout.ddr_to_local.tolist()[:3] == [0, 1, 2]
+    assert layout.ddr_to_local[3].item() == -1
+    assert layout.ddr_to_local[4].item() == 3
+    assert layout.ddr_to_local[9].item() == 5
+
+    # A run cap tighter than the owner splits must reject.
+    assert not build_cp_layout(
+        torch.tensor([0, 1, 4], dtype=torch.int32), 12, 3, 1
+    ).ok
+    # Empty window is a valid no-op.
+    empty = build_cp_layout(torch.empty(0, dtype=torch.int32), 12, 3, 8)
+    assert empty.ok and empty.num_blocks == 0
+
+
+def test_index_k_cp_plan_metadata():
+    """M: CP plan publication fills the fixed-shape gather metadata tensors."""
+    try:
+        from sglang.srt.hardware_backend.cpu_kunpeng.index_k_cp import (
+            CpLayout,
+            CpRun,
+        )
+        from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import (
+            KunpengSwapManager,
+        )
+    except Exception:
+        print("  [skip] swap_manager not importable")
+        return
+
+    mgr = object.__new__(KunpengSwapManager)
+    mgr.enable_swap_index_k_in = True
+    mgr.enable_swap_index_k_cp = True
+    mgr._idle_forward = False
+    mgr._cp_group_size = 2
+    mgr._cp_shard = torch.zeros(1, dtype=torch.uint8)
+    mgr._ensure_index_k_state()
+
+    pool = object()
+    layout = CpLayout(
+        runs=(
+            CpRun(0, 0, 0, 2),
+            CpRun(1, 3, 2, 1),
+        ),
+        ddr_to_local=torch.tensor([0, 1, 2], dtype=torch.int32),
+        num_blocks=3,
+        shard_blocks=4,
+    )
+    mgr.set_index_k_cp_plan(pool, layout, page_size=2)
+    assert mgr.index_k_cp_active_for(pool)
+    assert mgr._cp_plan_run_num.tolist() == [2]
+    assert mgr._cp_plan_owners.tolist()[:3] == [0, 1, 0]
+    assert mgr._cp_plan_src.tolist()[:3] == [0, 3, 0]
+    assert mgr._cp_plan_dst.tolist()[:3] == [0, 2, 0]
+    assert mgr._cp_plan_blocks.tolist()[:3] == [2, 1, 0]
+    assert not mgr.index_k_cp_active_for(object())
+
+    mgr.clear_index_k_cp_plan()
+    assert not mgr.index_k_cp_active_for(pool)
+    assert mgr._cp_plan_run_num.tolist() == [0]
+
+
+def test_index_k_cp_owner_write_mask():
+    """M: owner-only write masks slots whose block belongs to another rank."""
+    try:
+        from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import (
+            KunpengSwapManager,
+        )
+    except Exception:
+        print("  [skip] swap_manager not importable")
+        return
+
+    mgr = object.__new__(KunpengSwapManager)
+    mgr._cp_shard_blocks = 4
+    mgr._cp_group_rank = 1
+    page_size = 64
+    # blocks: 0,0,1,1,4,-1 -> owners 0,0,0,0,1,-1 (only owner 1 survives).
+    loc = torch.tensor([0, 63, 64, 100, 256, -1], dtype=torch.int32)
+    masked = mgr.build_cp_owner_write_loc(loc, page_size)
+    assert masked.tolist() == [-1, -1, -1, -1, 256, -1], masked.tolist()
+
+    mgr.set_index_k_cp_write_loc(masked)
+    assert mgr.get_index_k_cp_write_loc(loc) is masked
+    mgr.set_index_k_cp_write_loc(None)
+    assert mgr.get_index_k_cp_write_loc(loc) is loc
+
+
 def test_index_k_blockwise_swap():
     """M: block-wise index-K swap reuses the two ping-pong mirrors + remapping.
 
@@ -2809,6 +2922,9 @@ def main():
         ("M. test_leading_full_indexer_layers", test_leading_full_indexer_layers),
         ("M. test_index_k_swap_skips_direct_layers", test_index_k_swap_skips_direct_layers),
         ("M. test_index_k_deferred_schedule", test_index_k_deferred_schedule),
+        ("M. test_index_k_cp_layout", test_index_k_cp_layout),
+        ("M. test_index_k_cp_plan_metadata", test_index_k_cp_plan_metadata),
+        ("M. test_index_k_cp_owner_write_mask", test_index_k_cp_owner_write_mask),
         ("M. test_index_k_blockwise_swap", test_index_k_blockwise_swap),
         ("M. test_index_k_blockwise_event_budget_fallback", test_index_k_blockwise_event_budget_fallback),
         ("D. test_skip_topk_chain", test_skip_topk_chain),

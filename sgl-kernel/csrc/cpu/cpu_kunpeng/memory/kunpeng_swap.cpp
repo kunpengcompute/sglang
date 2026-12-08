@@ -17,12 +17,16 @@
 #include <torch/all.h>
 #include <torch/library.h>
 
+#include <kutacc.h>
+
 #include <cstdlib>
 #include <cstring>
 #include <algorithm>
+#include <array>
 #include <vector>
 
 #include "cpu_kunpeng/adapters/register_graph_kernels.h"
+#include "cpu_kunpeng/memory/kunpeng_shm.h"
 #include "cpu_kunpeng/utils/sdma_util.h"
 #include "cpu_kunpeng/utils/sdma_thres_util.h"
 
@@ -492,6 +496,120 @@ void kupl_sdma_kv_block_swapin(at::Tensor dst_hbm, at::Tensor src_ddr, at::Tenso
 }
 
 // ==========================================================================
+// Cross-rank index-K gather (NOT SDMA)
+// ==========================================================================
+//
+// Gathers the local window's blocks from the 8 socket shards into a local
+// contiguous buffer with plain memcpy (parallel over pages). Group sync is the
+// caller's kupl_win_intra_socket fence; unused runs are zero-block runs.
+void shm_index_k_gather_kunpeng(
+    at::Tensor shard,
+    at::Tensor dst,
+    at::Tensor run_num,
+    at::Tensor owners,
+    at::Tensor src_offsets,
+    at::Tensor dst_offsets,
+    at::Tensor run_blocks,
+    int64_t block_bytes,
+    int64_t phase,
+    int64_t group_rank,
+    int64_t group_size)
+{
+    TORCH_CHECK(shard.is_contiguous(), "shm_index_k_gather_kunpeng: shard must be contiguous");
+    TORCH_CHECK(shard.dim() == 3 && shard.size(0) == 2,
+                "shm_index_k_gather_kunpeng: shard must be [2, tokens, dim]");
+    TORCH_CHECK(dst.is_contiguous(), "shm_index_k_gather_kunpeng: dst must be contiguous");
+    TORCH_CHECK(is_shm(shard.data_ptr()), "shm_index_k_gather_kunpeng: shard must be SHM");
+    TORCH_CHECK(block_bytes > 0, "shm_index_k_gather_kunpeng: block_bytes must be positive");
+    TORCH_CHECK(phase == 0 || phase == 1, "shm_index_k_gather_kunpeng: phase must be 0 or 1");
+    TORCH_CHECK(group_size == 8 && group_rank >= 0 && group_rank < 8,
+                "shm_index_k_gather_kunpeng: CP gather is socket-group only (8 ranks)");
+    TORCH_CHECK(run_num.numel() >= 1, "shm_index_k_gather_kunpeng: run_num must have one element");
+    const int64_t max_runs = owners.size(0);
+    TORCH_CHECK(owners.dim() == 1 && src_offsets.dim() == 1 && dst_offsets.dim() == 1 &&
+                    run_blocks.dim() == 1 && src_offsets.size(0) == max_runs &&
+                    dst_offsets.size(0) == max_runs && run_blocks.size(0) == max_runs,
+                "shm_index_k_gather_kunpeng: run metadata shape mismatch");
+    TORCH_CHECK(owners.scalar_type() == at::kInt && src_offsets.scalar_type() == at::kInt &&
+                    dst_offsets.scalar_type() == at::kInt && run_blocks.scalar_type() == at::kInt,
+                "shm_index_k_gather_kunpeng: run metadata must be int32");
+
+    int64_t n_runs = run_num.scalar_type() == at::kInt
+                         ? static_cast<int64_t>(run_num.data_ptr<int32_t>()[0])
+                         : static_cast<int64_t>(run_num.data_ptr<int64_t>()[0]);
+    TORCH_CHECK(n_runs >= 0 && n_runs <= max_runs, "shm_index_k_gather_kunpeng: run_num ",
+                n_runs, " outside [0, ", max_runs, "]");
+    if (n_runs == 0) return;
+
+    const int G = 8;
+    const int intra_rank = get_intra_node_rank();
+    const int group_start = intra_rank - static_cast<int>(group_rank);
+    TORCH_CHECK(group_start >= 0 && group_start % G == 0,
+                "shm_index_k_gather_kunpeng: CP group is not a socket-aligned "
+                "8-rank group (intra_rank=", intra_rank,
+                ", group_rank=", group_rank, ")");
+    const int64_t shard_phase_bytes = shard.numel() * shard.element_size() / 2;
+    const int64_t dst_capacity = dst.numel() * dst.element_size();
+    uint8_t *dst_base = static_cast<uint8_t *>(dst.data_ptr());
+    const int32_t *owner_ids = owners.data_ptr<int32_t>();
+    const int32_t *src_ids = src_offsets.data_ptr<int32_t>();
+    const int32_t *dst_ids = dst_offsets.data_ptr<int32_t>();
+    const int32_t *blocks = run_blocks.data_ptr<int32_t>();
+
+    std::vector<int64_t> prefix(n_runs + 1, 0);
+    int64_t total_pages = 0;
+    for (int64_t r = 0; r < n_runs; ++r) {
+        const int64_t n_blocks = blocks[r];
+        TORCH_CHECK(n_blocks >= 0, "shm_index_k_gather_kunpeng: run ", r,
+                    " has negative block count");
+        if (n_blocks == 0) {
+            prefix[r + 1] = total_pages;
+            continue;
+        }
+        TORCH_CHECK(owner_ids[r] >= 0 && owner_ids[r] < G,
+                    "shm_index_k_gather_kunpeng: run ", r, " has invalid owner");
+        TORCH_CHECK(src_ids[r] >= 0 && dst_ids[r] >= 0,
+                    "shm_index_k_gather_kunpeng: run ", r, " has negative offset");
+        const int64_t run_bytes = n_blocks * block_bytes;
+        TORCH_CHECK(static_cast<int64_t>(src_ids[r]) * block_bytes + run_bytes <= shard_phase_bytes,
+                    "shm_index_k_gather_kunpeng: run ", r, " exceeds shard capacity");
+        TORCH_CHECK(static_cast<int64_t>(dst_ids[r]) * block_bytes + run_bytes <= dst_capacity,
+                    "shm_index_k_gather_kunpeng: run ", r, " exceeds dst capacity");
+        total_pages += n_blocks;
+        prefix[r + 1] = total_pages;
+    }
+    if (total_pages == 0) return;
+
+    std::array<const uint8_t *, 8> peer_phase{};
+    for (int p = 0; p < G; ++p) {
+        void *peer_shard = nullptr;
+        get_peer_shm_baseptr(group_start + p, shard.data_ptr(), &peer_shard);
+        peer_phase[p] = static_cast<const uint8_t *>(peer_shard) +
+                        static_cast<int64_t>(phase) * shard_phase_bytes;
+    }
+
+    kutacc::parallel_for(0, total_pages, 1, [&](int64_t begin, int64_t end) {
+        int64_t run = static_cast<int64_t>(
+                          std::upper_bound(prefix.begin(), prefix.end(), begin) -
+                          prefix.begin()) -
+                      1;
+        for (int64_t page = begin; page < end; ++page) {
+            while (run + 1 < n_runs && prefix[run + 1] <= page) {
+                ++run;
+            }
+            const int64_t local_page = page - prefix[run];
+            const uint8_t *src = peer_phase[owner_ids[run]] +
+                                 static_cast<int64_t>(src_ids[run]) * block_bytes +
+                                 local_page * block_bytes;
+            uint8_t *out = dst_base +
+                           static_cast<int64_t>(dst_ids[run]) * block_bytes +
+                           local_page * block_bytes;
+            std::memcpy(out, src, static_cast<size_t>(block_bytes));
+        }
+    });
+}
+
+// ==========================================================================
 // Torch library registration (eager mode)
 // ==========================================================================
 
@@ -549,6 +667,12 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m)
     m.impl("kupl_sdma_kv_block_swapin", kupl_sdma_kv_block_swapin);
 
     m.def(
+        "shm_index_k_gather_kunpeng(Tensor shard, Tensor(a!) dst, "
+        "Tensor run_num, Tensor owners, Tensor src_offsets, Tensor dst_offsets, "
+        "Tensor run_blocks, int block_bytes, int phase, int group_rank, int group_size) -> ()");
+    m.impl("shm_index_k_gather_kunpeng", shm_index_k_gather_kunpeng);
+
+    m.def(
         "kupl_sdma_set_kv_buffer(Tensor kv_buffer, Tensor loc, Tensor cache_k, "
         "Tensor(a!) event_tensor, Tensor(b!) event_num_tensor) -> ()");
     m.impl("kupl_sdma_set_kv_buffer", kupl_sdma_set_kv_buffer);
@@ -577,6 +701,10 @@ static KernelRegistrar _r_sdma_kv_swapin("kupl_sdma_kv_swapin",
 
 static KernelRegistrar _r_sdma_kv_block_swapin(
     "kupl_sdma_kv_block_swapin", make_dispatch_v<decltype(&kupl_sdma_kv_block_swapin), &kupl_sdma_kv_block_swapin>);
+
+static KernelRegistrar _r_shm_index_k_gather(
+    "shm_index_k_gather_kunpeng",
+    make_dispatch_v<decltype(&shm_index_k_gather_kunpeng), &shm_index_k_gather_kunpeng>);
 
 static KernelRegistrar _r_sdma_set_kv_buffer(
     "kupl_sdma_set_kv_buffer", make_dispatch_v<decltype(&kupl_sdma_set_kv_buffer), &kupl_sdma_set_kv_buffer>);

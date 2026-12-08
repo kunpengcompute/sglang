@@ -317,6 +317,14 @@ def is_kunpeng_swap_index_k_blockwise() -> bool:
     )
 
 
+def is_kunpeng_index_k_cp() -> bool:
+    """Whether the DSA index-K cache uses the cross-rank shard + gather path."""
+    return (
+        is_kunpeng_swap_index_k_in()
+        and os.environ.get("SGLANG_KUNPENG_INDEX_K_CP") == "1"
+    )
+
+
 def is_kunpeng_graph_capture() -> bool:
     return is_cpu_920f() and os.environ.get("SGLANG_ENABLE_GRAPH_CAPTURE") == "1"
 

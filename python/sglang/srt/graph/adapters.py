@@ -582,6 +582,21 @@ def _setup_shm_fence_kunpeng():
     register_op('shm_fence_kunpeng', shape_infer, eager_fn)
 
 
+def _setup_shm_index_k_gather_kunpeng():
+    def shape_infer(shard, dst, run_num, owners, src_offsets, dst_offsets,
+                    run_blocks, block_bytes, phase, group_rank, group_size):
+        return []
+
+    def eager_fn(shard, dst, run_num, owners, src_offsets, dst_offsets,
+                 run_blocks, block_bytes, phase, group_rank, group_size):
+        torch.ops.sgl_kernel.shm_index_k_gather_kunpeng(
+            shard, dst, run_num, owners, src_offsets, dst_offsets,
+            run_blocks, block_bytes, phase, group_rank, group_size)
+        return None
+
+    register_op('shm_index_k_gather_kunpeng', shape_infer, eager_fn)
+
+
 def _setup_shm_reduce_scatter_kunpeng():
     def shape_infer(input):
         return []
@@ -1895,6 +1910,7 @@ def setup():
     _setup_shm_mla_o_alltoall_kunpeng()
     _setup_shm_allreduce_kunpeng()
     _setup_shm_fence_kunpeng()
+    _setup_shm_index_k_gather_kunpeng()
     _setup_shm_reduce_scatter_kunpeng()
     _setup_shm_dual_allgather_kunpeng()
     _setup_shm_allgather_kunpeng()

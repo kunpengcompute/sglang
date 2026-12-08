@@ -33,6 +33,7 @@ from sglang.srt.graph import ops as kunpeng
 from sglang.srt.graph._capture import is_capturing
 from sglang.srt.hardware_backend.cpu_kunpeng.pp_perf import pp_span
 from sglang.srt.hardware_backend.cpu_kunpeng.allocator.kunpeng_hbw_allocator import *
+from sglang.srt.hardware_backend.cpu_kunpeng.index_k_cp import build_cp_layout
 from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import KunpengSwapManager
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.dp_attention import get_attention_tp_size
@@ -1130,6 +1131,9 @@ class KunpengCpuBackend(AttentionBackend):
 
         metadata.seq_lens = seq_lens
         metadata.req_pool_indices = req_pool_indices
+        # Cross-rank CP gather plan needs the all2all slice (token_slice_start
+        # / batchsize_per_tp) computed above. No-op unless INDEX_K_CP=1.
+        self._init_index_k_cp_plan(metadata, forward_batch)
 
         # Real-indexer TP-sharded SCORING window: each attn-TP rank scores
         # only its own rows of the full-batch view (rows outside the
@@ -1851,6 +1855,10 @@ class KunpengCpuBackend(AttentionBackend):
         the compacted map to the swap manager.
         """
         swap_mgr = self.swap_mgr
+        if swap_mgr.enable_swap_index_k_cp:
+            # CP publishes its own per-rank gather plan; the whole-batch
+            # block-wise map must not overwrite it.
+            return
         if not swap_mgr.enable_swap_index_k_blockwise:
             return
         page_size = metadata.page_size
@@ -1920,6 +1928,88 @@ class KunpengCpuBackend(AttentionBackend):
         # Persistent remapped table: the SAME object is consumed by the
         # scoring kernel and registered as a graph input.
         metadata.indexer_block_table_hbm = ddr_to_hbw[metadata.indexer_block_table]
+
+    def _init_index_k_cp_plan(
+        self,
+        metadata: KunpengCpuMetadata,
+        forward_batch: ForwardBatch,
+    ) -> None:
+        """Build this step's cross-rank gather plan.
+
+        Prefill, fp8, full-stream scoring and LC CP keep the legacy path by
+        returning without a plan. An unserviceable plan raises: a silent
+        per-rank fallback would deadlock the socket barrier.
+        """
+        swap_mgr = self.swap_mgr
+        table = metadata.indexer_block_table
+        pool = forward_batch.token_to_kv_pool
+        if (
+            not swap_mgr.enable_swap_index_k_cp
+            or self._lc_enabled
+            or _DISABLE_INDEXER_SCORE_TP_SPLIT
+            or table is None
+            or table.numel() == 0
+            or forward_batch.forward_mode.is_extend_without_speculative()
+            or getattr(pool, "index_k_is_fp8", False)
+        ):
+            return
+
+        page_size = metadata.page_size
+        cp_blocks = swap_mgr.cp_num_blocks()
+        first_buf = next(
+            (buf for buf in getattr(pool, "index_k_buffer", ()) if buf is not None),
+            None,
+        )
+        if (
+            first_buf is None
+            or cp_blocks <= 0
+            or int(first_buf.shape[0]) != cp_blocks * page_size
+        ):
+            return
+
+        batch = int(getattr(metadata, "batchsize_per_tp", 0) or 0)
+        seq_lo = int(getattr(metadata, "token_slice_start", 0) or 0)
+        seq_hi = min(seq_lo + batch, table.shape[0])
+        if batch <= 0 or seq_hi <= seq_lo:
+            return
+        out_loc = forward_batch.out_cache_loc
+        seqlen_q = max(1, out_loc.numel() // int(table.shape[0]))
+        loc_hi = min(seq_hi * seqlen_q, out_loc.numel())
+        local_loc = out_loc[seq_lo * seqlen_q : loc_hi]
+        local_loc = local_loc[local_loc >= 0]
+
+        local_blocks = torch.unique(table[seq_lo:seq_hi].to(torch.int32))
+        if local_loc.numel():
+            local_blocks = torch.unique(
+                torch.cat([local_blocks, (local_loc // page_size).to(torch.int32)])
+            )
+        if local_blocks.numel() == 0:
+            swap_mgr.clear_index_k_cp_plan()
+            return
+
+        extent = int(table.max().item()) + 1
+        if out_loc.numel():
+            extent = max(extent, int(out_loc.max().item()) // page_size + 1)
+        layout = build_cp_layout(
+            local_blocks,
+            num_blocks=cp_blocks,
+            group_size=swap_mgr.cp_group_size(),
+            max_runs=swap_mgr.index_k_cp_max_runs(),
+            table_extent=extent,
+        )
+        if not layout.ok:
+            raise RuntimeError(f"index-K CP gather plan: {layout.rejected_reason}")
+
+        swap_mgr.set_index_k_cp_plan(pool, layout, page_size)
+        metadata.indexer_block_table_hbm = layout.ddr_to_local[table]
+        write_loc = (
+            swap_mgr.build_cp_owner_write_loc(
+                forward_batch.out_cache_loc, page_size
+            )
+            if swap_mgr.enable_index_k_cp_owner_write
+            else None
+        )
+        swap_mgr.set_index_k_cp_write_loc(write_loc)
 
     def _init_block_table(
         self,

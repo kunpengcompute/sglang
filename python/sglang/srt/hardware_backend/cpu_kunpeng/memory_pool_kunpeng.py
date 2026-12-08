@@ -336,6 +336,14 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
             KunpengSwapManager,
         )
 
+        is_direct = layer_id in self.index_k_direct_layers
+        swap_mgr = KunpengSwapManager.get_instance()
+        if not is_direct and swap_mgr.index_k_cp_owner_write_active_for(self):
+            # CP layers: write only this rank's block shard. The masked loc was
+            # built outside graph capture (foreign rows are -1). Direct layers
+            # keep the full write because their scorer reads DDR directly.
+            loc = swap_mgr.get_index_k_cp_write_loc(loc)
+
         # Authoritative DDR copy: always updated regardless of swap. The fp8
         # pool stores e4m3 codes + one ue8m0 scale byte per token here
         # (quantize on write); bf16 stores the rows directly.
@@ -361,7 +369,11 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
         if layer_id in self.index_k_direct_layers:
             return
 
-        swap_mgr = KunpengSwapManager.get_instance()
+        if swap_mgr.enable_swap_index_k_cp and swap_mgr.index_k_cp_active_for(self):
+            # CP: the shard prefetch runs AFTER this DDR write (so it includes
+            # this step's new tokens); no HBM double-write here.
+            swap_mgr.prepare_index_k_cp(layer_id, ddr_buf)
+            return
         if swap_mgr.enable_swap_index_k_in:
             # Drain the layer's pending DDR->HBM copy before writing this
             # step's new tokens into the HBM mirror: the swap-in is an async
@@ -421,6 +433,10 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
         )
 
         swap_mgr = KunpengSwapManager.get_instance()
+        if swap_mgr.enable_swap_index_k_cp and swap_mgr.index_k_cp_active_for(self):
+            # CP: the local contiguous buffer was filled by the per-layer
+            # gather (cross-rank memcpy, not SDMA).
+            return swap_mgr.get_index_k_cp_buffer()
         if swap_mgr.enable_swap_index_k_in:
             return swap_mgr.get_index_k_cache(layer_id)
         return self._index_k_buf(layer_id)
