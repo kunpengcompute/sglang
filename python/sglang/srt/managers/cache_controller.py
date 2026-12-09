@@ -391,10 +391,6 @@ class PrefetchOperation(StorageOperation):
         self._lock = threading.Lock()
         self._terminated_flag = False
         self.start_time = time.monotonic()
-        # Two-tier (L1+L3) mode: the L1 slots are allocated only after the L3
-        # hit query proves enough pages exist, so the storage thread sets this
-        # flag instead of pre-allocating in the scheduler.
-        self.need_l1_alloc = False
 
         super().__init__(host_indices, token_ids, last_hash, prefix_keys=prefix_keys)
 
@@ -2915,10 +2911,7 @@ class HiCacheController:
                         # query grace window, which costs 5s per PP stage.
                         operation.mark_terminate()
                     self.prefetch_revoke_queue.put(operation.request_id)
-                    # Two-tier defers the L1 allocation, so there may be no
-                    # slots to release here (0-hit requests never allocated).
-                    if operation.host_indices is not None:
-                        self.append_host_mem_release(operation.host_indices)
+                    self.append_host_mem_release(operation.host_indices)
                     logger.debug(
                         f"Revoking prefetch for request {operation.request_id} due to insufficient hits ({storage_hit_count})."
                     )
@@ -2926,26 +2919,15 @@ class HiCacheController:
                     operation.hash_value = hash_value[
                         : (storage_hit_count // self.page_size)
                     ]
-                    if self.l1l3_only:
-                        # Defer the L1 allocation to the scheduler thread: the
-                        # device KV pool is shared with prefill, so slots must be
-                        # taken only for pages that actually hit.
-                        operation.need_l1_alloc = True
-                        logger.debug(
-                            f"Prefetching {len(operation.hash_value)} pages for request {operation.request_id}."
-                        )
-                    else:
-                        # free the pre-allocated memory for pages that are not hit
-                        self.append_host_mem_release(
-                            operation.host_indices[storage_hit_count:]
-                        )
-                        operation.host_indices = operation.host_indices[
-                            :storage_hit_count
-                        ]
-                        logger.debug(
-                            f"Prefetching {len(operation.hash_value)} pages for request {operation.request_id}."
-                        )
-                        self.prefetch_buffer.put(operation)
+                    # free the pre-allocated memory for pages that are not hit
+                    self.append_host_mem_release(
+                        operation.host_indices[storage_hit_count:]
+                    )
+                    operation.host_indices = operation.host_indices[:storage_hit_count]
+                    logger.debug(
+                        f"Prefetching {len(operation.hash_value)} pages for request {operation.request_id}."
+                    )
+                    self.prefetch_buffer.put(operation)
 
             except Empty:
                 continue

@@ -229,10 +229,6 @@ class _TreeHarness:
         operation = self.tree.ongoing_prefetch[req_id][3]
         deadline = time.time() + timeout
         while time.time() < deadline and operation.completed_tokens < expected_tokens:
-            # Two-tier allocates the L1 slots only after the L3 hit query; keep
-            # driving the scheduler-side hook (promote + read) as the scheduler
-            # would, otherwise the operation never leaves the queued state.
-            self.tree.check_hicache_events()
             time.sleep(0.02)
         return self.tree.check_prefetch_progress(req_id)
 
