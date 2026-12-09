@@ -570,25 +570,6 @@ class HiCacheFile(HiCacheStorage):
         )
         return filled, need
 
-    def _drop_stage_marks(self, path: str, need: int) -> None:
-        """Delete the sentinels and the count file once ``.done`` exists.
-
-        Readers only trust ``.done``, so these records are dead weight after
-        the page is elected; removing them keeps the directory at three entries
-        per page. Missing files are fine (a concurrent writer may have won).
-        """
-        for p in [self._stage_path(path, k) for k in range(need)] + [
-            self._stages_path(path)
-        ]:
-            try:
-                os.unlink(p)
-            except FileNotFoundError:
-                pass
-            except OSError as e:
-                # Another writer may be removing the same file right now.
-                if os.path.exists(p):
-                    logger.warning("[hicache] marker unlink failed for %s: %s", p, e)
-
     def _page_ready(self, path: str, layout: FlatPageLayout) -> bool:
         """Whole page present: ``.done`` exists, or the slow full check passes.
 
@@ -748,10 +729,12 @@ class HiCacheFile(HiCacheStorage):
                 ok = self._mark_stage(path, layout.writer, layout.writers)
                 filled, need = self._stage_state(path) if ok else (0, 0)
                 if need and filled >= need:
-                    # Last writer elects the page for O(1) reader checks, then
-                    # drops the per-stage records nothing reads any more.
-                    if self._create_file(self._done_path(path)):
-                        self._drop_stage_marks(path, need)
+                    # Last writer elects the page for O(1) reader checks. The
+                    # per-stage records are left on disk: deleting 16 sentinels
+                    # plus .stages inline made the last PP stage pay 17 extra
+                    # metadata RPCs per page (~4x slower write-back), and
+                    # readers never look at them once .done exists.
+                    self._create_file(self._done_path(path))
             if not ok:
                 return False
         return True
