@@ -584,17 +584,36 @@ class ModelRunnerKVCacheMixin:
                 # use the compacted remapped one (see nsa_indexer.py and
                 # kunpeng_graph_runner._build_graph_inputs).
                 if is_kunpeng_swap_index_k_in():
+                    leading_count = leading_full_indexer_layers(
+                        self.model_config.hf_config
+                    )
+                    # Opt-in: extend the direct-DDR run by the next full
+                    # indexers so the first swap-in stall moves off the
+                    # forward head. Degenerate models (no leading run) must
+                    # keep their legacy all-swap behaviour rather than
+                    # silently turning layer 0 into a direct layer.
+                    extra_count = (
+                        int(envs.SGLANG_KUNPENG_INDEX_K_EXTRA_DIRECT.get())
+                        if leading_count > 0
+                        else 0
+                    )
+                    extra_count = max(extra_count, 0)
+                    leading_ids = leading_indexer_layer_ids(
+                        self.model_config.hf_config, leading_count
+                    )
                     direct_ids = leading_indexer_layer_ids(
                         self.model_config.hf_config,
-                        leading_full_indexer_layers(self.model_config.hf_config),
+                        leading_count + extra_count,
                     )
                     kunpeng_kwargs["index_k_direct_layers"] = direct_ids
+                    kunpeng_kwargs["index_k_leading_direct_layers"] = leading_ids
                     logger.info(
-                        "Kunpeng index-K swap: %d leading full indexer(s) %s "
-                        "stay in DDR (direct read/write); swap starts at the "
-                        "next full indexer",
-                        len(direct_ids),
+                        "Kunpeng index-K swap: direct-DDR layers %s "
+                        "(leading run %s + extra %d); swap starts at the next "
+                        "full indexer",
                         sorted(direct_ids),
+                        sorted(leading_ids),
+                        extra_count,
                     )
 
                 # --- shared pools (920F GLM-5) ---------------------------

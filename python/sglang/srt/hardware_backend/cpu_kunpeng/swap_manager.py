@@ -46,6 +46,11 @@ Behavior (controlled by environment variables):
     overridable via SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS) the step
     automatically falls back to the whole-layer swap instead of overflowing
     the SDMA driver.
+    SGLANG_KUNPENG_INDEX_K_EXTRA_DIRECT=N keeps the next N FULL indexers after
+    the config-derived leading run in DDR too (GLM-5.3 with N=1: layer 6) and
+    defers the first two swap-in issues until that run ends (L10 after the
+    leading run, L14 after the first extra direct layer), so no index-K DMA
+    competes with the direct layers' DDR reads at the forward head.
 
     fp8 additionally needs a SCALE mirror in block-wise mode. The pool keeps
     one ue8m0 scale byte per token in a separate ``[num_slots]`` uint8 row,
@@ -94,6 +99,7 @@ from sglang.srt.hardware_backend.cpu_kunpeng.allocator.kunpeng_hbw_allocator imp
 )
 from sglang.srt.utils.common import (
     is_kunpeng_hbw_pool,
+    is_kunpeng_index_k_cp,
     is_kunpeng_swap_expert,
     is_kunpeng_swap_index_k_blockwise,
     is_kunpeng_swap_index_k_in,
@@ -115,6 +121,36 @@ _is_kunpeng_hbw_pool = is_kunpeng_hbw_pool()
 # kupl_memcpy_async returns -1; the step then falls back to a whole-layer swap,
 # which copies the pool in 14 MiB chunks (~19 events per layer) instead.
 DEFAULT_INDEX_K_BLOCKWISE_MAX_BLOCKS = 512
+DEFAULT_INDEX_K_CP_MAX_RUNS = 4096
+# The CP shard/gather group is exactly one socket (8 ranks), matching the
+# kupl_win_intra_socket collective barrier used by the other comm kernels.
+INDEX_K_CP_GROUP_SIZE = 8
+
+
+def _index_k_cp_owner_write_enabled() -> bool:
+    """Whether CP layers write only the blocks this rank owns.
+
+    Direct layers always write the whole layer (their scorer reads DDR
+    directly); prefill/fallback steps also keep the full write. This only
+    changes the steady-state decode write for the CP-swapped layers.
+    """
+    return os.environ.get("SGLANG_KUNPENG_INDEX_K_CP_OWNER_WRITE") == "1"
+
+
+def _index_k_cp_max_runs() -> int:
+    raw = os.environ.get("SGLANG_KUNPENG_INDEX_K_CP_MAX_RUNS")
+    if raw is None or raw == "":
+        return DEFAULT_INDEX_K_CP_MAX_RUNS
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning(
+            "Invalid SGLANG_KUNPENG_INDEX_K_CP_MAX_RUNS=%r; falling back to %d",
+            raw,
+            DEFAULT_INDEX_K_CP_MAX_RUNS,
+        )
+        return DEFAULT_INDEX_K_CP_MAX_RUNS
+    return max(1, value)
 
 
 def _index_k_blockwise_max_blocks() -> int:
@@ -176,6 +212,13 @@ class KunpengSwapManager:
         # same two HBM mirrors -- no third buffer is allocated, so the swap
         # footprint is exactly 2 layers whether or not this is enabled.
         self.enable_swap_index_k_blockwise = is_kunpeng_swap_index_k_blockwise()
+        # Cross-rank CP-style shard + gather. The shard copy still uses SDMA
+        # (DDR->HBM); the gather is a plain-memcpy cross-rank kernel and never
+        # consumes SDMA events.
+        self.enable_swap_index_k_cp = is_kunpeng_index_k_cp()
+        # Owner-only DDR write for CP-swapped layers (direct layers keep the
+        # full write because their scorer reads DDR directly).
+        self.enable_index_k_cp_owner_write = _index_k_cp_owner_write_enabled()
 
         # Expert: HBM buffer for expert weights.
         self._expert_buffer_w13: Optional[torch.Tensor] = None
@@ -201,6 +244,34 @@ class KunpengSwapManager:
         self._index_k_buffer_free = [True, True]
         self._index_k_next_buffer = 0
         self._index_k_layer: Optional[int] = None
+        # Forward-level schedule. The leading direct run scores from DDR with
+        # no DMA pending, so issuing its copies at forward entry only competes
+        # for DDR bandwidth with that compute and stalls the first swapped
+        # layer. Instead the first copy is issued after the leading run ends
+        # and the second after the first extra direct layer (or the same point
+        # when there is no extra direct layer).
+        self._index_k_warmup_after_layer: Optional[int] = None
+        self._index_k_second_after_layer: Optional[int] = None
+        self._index_k_armed: bool = False
+        self._index_k_second_pending: bool = False
+        # Cross-rank CP shard + gather state. Allocated once (SHM window +
+        # barrier state); the per-step plan only rewrites fixed-shape metadata.
+        self._cp_group_size = 0
+        self._cp_group_rank = 0
+        self._cp_shard: Optional[torch.Tensor] = None
+        self._cp_event_tensors = [None, None]
+        self._cp_event_num_tensors = [None, None]
+        self._cp_plan_run_num: Optional[torch.Tensor] = None
+        self._cp_plan_owners: Optional[torch.Tensor] = None
+        self._cp_plan_src: Optional[torch.Tensor] = None
+        self._cp_plan_dst: Optional[torch.Tensor] = None
+        self._cp_plan_blocks: Optional[torch.Tensor] = None
+        self._cp_page_size = 0
+        self._cp_pool = None
+        self._cp_active_step = False
+        self._cp_write_loc: Optional[torch.Tensor] = None
+        self._cp_shard_blocks = 0
+        self._cp_num_blocks = 0
         # Legacy alias (buffer 0) for introspection / external callers.
         self._cur_index_k_hbm: Optional[torch.Tensor] = None
         # Scaled index-K pools only (today the fp8 e4m3 + ue8m0 layout): one
@@ -860,6 +931,14 @@ class KunpengSwapManager:
             self._index_k_next_buffer = 0
         if not hasattr(self, "_index_k_layer"):
             self._index_k_layer = None
+        if not hasattr(self, "_index_k_warmup_after_layer"):
+            self._index_k_warmup_after_layer = None
+        if not hasattr(self, "_index_k_second_after_layer"):
+            self._index_k_second_after_layer = None
+        if not hasattr(self, "_index_k_armed"):
+            self._index_k_armed = False
+        if not hasattr(self, "_index_k_second_pending"):
+            self._index_k_second_pending = False
         if not hasattr(self, "_index_k_swap_in_event_tensors"):
             self._index_k_swap_in_event_tensors = [None, None]
         if not hasattr(self, "_index_k_swap_in_event_num_tensors"):
@@ -872,6 +951,42 @@ class KunpengSwapManager:
         # so default to "block-wise off" and lazily materialise the fields.
         if not hasattr(self, "enable_swap_index_k_blockwise"):
             self.enable_swap_index_k_blockwise = False
+        if not hasattr(self, "enable_swap_index_k_cp"):
+            self.enable_swap_index_k_cp = is_kunpeng_index_k_cp()
+        if not hasattr(self, "enable_index_k_cp_owner_write"):
+            self.enable_index_k_cp_owner_write = _index_k_cp_owner_write_enabled()
+        if not hasattr(self, "_cp_group_size"):
+            self._cp_group_size = 0
+        if not hasattr(self, "_cp_group_rank"):
+            self._cp_group_rank = 0
+        if not hasattr(self, "_cp_shard"):
+            self._cp_shard = None
+        if not hasattr(self, "_cp_event_tensors"):
+            self._cp_event_tensors = [None, None]
+        if not hasattr(self, "_cp_event_num_tensors"):
+            self._cp_event_num_tensors = [None, None]
+        if not hasattr(self, "_cp_plan_run_num"):
+            self._cp_plan_run_num = None
+        if not hasattr(self, "_cp_plan_owners"):
+            self._cp_plan_owners = None
+        if not hasattr(self, "_cp_plan_src"):
+            self._cp_plan_src = None
+        if not hasattr(self, "_cp_plan_dst"):
+            self._cp_plan_dst = None
+        if not hasattr(self, "_cp_plan_blocks"):
+            self._cp_plan_blocks = None
+        if not hasattr(self, "_cp_page_size"):
+            self._cp_page_size = 0
+        if not hasattr(self, "_cp_pool"):
+            self._cp_pool = None
+        if not hasattr(self, "_cp_active_step"):
+            self._cp_active_step = False
+        if not hasattr(self, "_cp_write_loc"):
+            self._cp_write_loc = None
+        if not hasattr(self, "_cp_shard_blocks"):
+            self._cp_shard_blocks = 0
+        if not hasattr(self, "_cp_num_blocks"):
+            self._cp_num_blocks = 0
         if not hasattr(self, "_index_k_blockwise_ddr_block_ids"):
             self._index_k_blockwise_ddr_block_ids = None
         if not hasattr(self, "_index_k_blockwise_hbw_block_ids"):
@@ -898,6 +1013,8 @@ class KunpengSwapManager:
         num_slots: int,
         index_head_dim: int,
         dtype: torch.dtype = torch.bfloat16,
+        page_size: Optional[int] = None,
+        cp_eligible: bool = True,
         has_scale: bool = False,
     ) -> None:
         """Allocate the ONLY two HBM index-K mirrors. Idempotent.
@@ -922,26 +1039,32 @@ class KunpengSwapManager:
         the same page set / event table as the codes and double-written at the
         compacted new-token slots. Whole-layer swap keeps the scale row
         DDR-resident and allocates nothing extra here.
+
+        ``page_size`` / ``cp_eligible`` size the cross-rank CP shard window from
+        the TARGET pool: a draft/MTP runner shares this singleton and must
+        neither re-size nor re-shard it, so it passes ``cp_eligible=False``.
         Must be called before :meth:`swap_index_k_layer`.
         """
         self._ensure_index_k_state()
-        if (
-            not self.enable_swap_index_k_in
-            or self._index_k_hbm_buffers[0] is not None
-        ):
+        if not self.enable_swap_index_k_in:
             return
+        if self._index_k_hbm_buffers[0] is None:
+            shape = (num_slots, index_head_dim)
+            self._index_k_hbm_buffers = [
+                self._hbw_pool.alloc(shape, dtype=dtype) for _ in range(2)
+            ]
+            self._cur_index_k_hbm = self._index_k_hbm_buffers[0]
+            logger.info(
+                "index-K HBM buffers allocated: 2 x shape=%s dtype=%s",
+                shape,
+                dtype,
+            )
         self._index_k_has_scale = bool(has_scale)
-        shape = (num_slots, index_head_dim)
-        self._index_k_hbm_buffers = [
-            self._hbw_pool.alloc(shape, dtype=dtype) for _ in range(2)
-        ]
-        self._cur_index_k_hbm = self._index_k_hbm_buffers[0]
-        logger.info(
-            "index-K HBM buffers allocated: 2 x shape=%s dtype=%s",
-            shape,
-            dtype,
-        )
-        if has_scale and self.enable_swap_index_k_blockwise:
+        if (
+            has_scale
+            and self.enable_swap_index_k_blockwise
+            and self._index_k_scale_hbm_buffers[0] is None
+        ):
             # One scale byte per token, full-pool sized just like the code
             # mirror so the same compacted page ids address both.
             scale_shape = (num_slots,)
@@ -954,6 +1077,252 @@ class KunpengSwapManager:
                 "dtype=uint8 (block-wise compacted per-token scale rows)",
                 scale_shape,
             )
+        # CP state is sized from the TARGET pool. A draft/MTP runner shares the
+        # singleton but must not re-size or re-shard it, so it opts out.
+        if (
+            cp_eligible
+            and self.enable_swap_index_k_cp
+            and self._cp_shard is None
+        ):
+            self._init_index_k_cp(num_slots, index_head_dim, dtype, page_size)
+
+    def _disable_index_k_cp(self, reason: str, *args) -> None:
+        logger.warning("index-K CP disabled: " + reason, *args)
+        self.enable_swap_index_k_cp = False
+
+    def _init_index_k_cp(
+        self,
+        num_slots: int,
+        index_head_dim: int,
+        dtype: torch.dtype,
+        page_size: Optional[int],
+    ) -> None:
+        """Allocate the CP shard window; every rank must allocate it in the
+        same order so ``get_peer_shm_baseptr`` maps the same offset."""
+        if not self.enable_swap_index_k_cp:
+            return
+        if page_size is None or page_size <= 0:
+            self._disable_index_k_cp("page_size missing in init_index_k_buffer")
+            return
+        gather_buf = self._index_k_hbm_buffers[0]
+        if (
+            gather_buf is None
+            or gather_buf.shape[0] < int(num_slots)
+            or gather_buf.shape[1] != int(index_head_dim)
+        ):
+            raise RuntimeError(
+                "index-K CP needs the target pool's full-size gather buffer; "
+                "initialize the target runner's index-K buffers first."
+            )
+        if dtype == torch.uint8:
+            self._disable_index_k_cp(
+                "fp8 scale rows are not sharded/gathered yet"
+            )
+            return
+        try:
+            from sglang.srt.layers.dp_attention import (
+                get_attention_tp_rank,
+                get_attention_tp_size,
+            )
+
+            group_rank = int(get_attention_tp_rank()) % INDEX_K_CP_GROUP_SIZE
+            attn_tp_size = int(get_attention_tp_size())
+        except Exception:
+            self._disable_index_k_cp("attention TP group unavailable")
+            return
+        if attn_tp_size not in (8, 16):
+            self._disable_index_k_cp(
+                "shm_fence_kunpeng supports attn_tp 8/16, got %d", attn_tp_size
+            )
+            return
+        try:
+            remaining = int(torch.ops.sgl_kernel.shm_remaining_bytes_kunpeng())
+        except Exception:
+            remaining = 0
+        if remaining <= 0:
+            self._disable_index_k_cp("KuPL shared window is not initialized")
+            return
+
+        num_blocks = int(num_slots) // int(page_size)
+        shard_blocks = (num_blocks + INDEX_K_CP_GROUP_SIZE - 1) // (
+            INDEX_K_CP_GROUP_SIZE
+        )
+        shard_tokens = shard_blocks * int(page_size)
+        shard_bytes = shard_tokens * index_head_dim * 2
+        try:
+            self._cp_shard = torch.ops.sgl_kernel.create_shm_tensor_kunpeng(
+                dtype, [2, shard_tokens, index_head_dim]
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                "index-K CP is enabled but the SHM shard allocation failed "
+                f"({exc}); requested {shard_bytes / (1024 * 1024):.1f} MiB x2."
+            ) from exc
+        max_events = max(8, shard_bytes // (14 * 1024 * 1024) + 2)
+        self._cp_event_tensors = [
+            torch.zeros(max_events, dtype=torch.int32) for _ in range(2)
+        ]
+        self._cp_event_num_tensors = [
+            torch.zeros(1, dtype=torch.int32) for _ in range(2)
+        ]
+        self._cp_group_size = INDEX_K_CP_GROUP_SIZE
+        self._cp_group_rank = group_rank
+        self._cp_shard_blocks = shard_blocks
+        self._cp_num_blocks = num_blocks
+        self._cp_page_size = int(page_size)
+        self._ensure_index_k_cp_plan_tensors()
+        logger.info(
+            "index-K CP: group=%d rank=%d blocks=%d shard_blocks=%d "
+            "shard=%.1f MiB x2",
+            INDEX_K_CP_GROUP_SIZE,
+            group_rank,
+            num_blocks,
+            shard_blocks,
+            shard_bytes / (1024 * 1024),
+        )
+
+    def _ensure_index_k_cp_plan_tensors(self) -> None:
+        self._ensure_index_k_state()
+        max_runs = _index_k_cp_max_runs()
+        if (
+            getattr(self, "_cp_plan_run_num", None) is not None
+            and self._cp_plan_run_num.numel() == 1
+            and getattr(self, "_cp_plan_owners", None) is not None
+            and self._cp_plan_owners.numel() == max_runs
+        ):
+            return
+        self._cp_plan_run_num = torch.zeros(1, dtype=torch.int32)
+        self._cp_plan_owners = torch.zeros(max_runs, dtype=torch.int32)
+        self._cp_plan_src = torch.zeros(max_runs, dtype=torch.int32)
+        self._cp_plan_dst = torch.zeros(max_runs, dtype=torch.int32)
+        self._cp_plan_blocks = torch.zeros(max_runs, dtype=torch.int32)
+
+    def cp_group_size(self) -> int:
+        return int(self._cp_group_size)
+
+    def cp_num_blocks(self) -> int:
+        return int(getattr(self, "_cp_num_blocks", 0))
+
+    def index_k_cp_max_runs(self) -> int:
+        return _index_k_cp_max_runs()
+
+    def index_k_cp_active_for(self, pool) -> bool:
+        return bool(
+            self.enable_swap_index_k_cp
+            and self._cp_active_step
+            and self._cp_shard is not None
+            and self._cp_pool is pool
+        )
+
+    def clear_index_k_cp_plan(self) -> None:
+        self._cp_active_step = False
+        self._cp_pool = None
+        self._cp_write_loc = None
+        if self._cp_plan_run_num is not None:
+            self._cp_plan_run_num.zero_()
+
+    def set_index_k_cp_plan(self, pool, layout, page_size: int) -> None:
+        """Publish this step's owner/src/dst runs into the graph-input tensors."""
+        self._ensure_index_k_state()
+        self._ensure_index_k_cp_plan_tensors()
+        max_runs = int(self._cp_plan_owners.numel())
+        n_runs = len(layout.runs)
+        if not layout.ok or n_runs > max_runs:
+            self.clear_index_k_cp_plan()
+            return
+        for i, run in enumerate(layout.runs):
+            self._cp_plan_owners[i] = int(run.owner)
+            self._cp_plan_src[i] = int(run.src_block)
+            self._cp_plan_dst[i] = int(run.dst_block)
+            self._cp_plan_blocks[i] = int(run.num_blocks)
+        for col in (
+            self._cp_plan_owners,
+            self._cp_plan_src,
+            self._cp_plan_dst,
+            self._cp_plan_blocks,
+        ):
+            col[n_runs:].zero_()
+        self._cp_plan_run_num[0] = n_runs
+        self._cp_page_size = int(page_size)
+        self._cp_pool = pool
+        self._cp_active_step = True
+
+    def index_k_cp_owner_write_active_for(self, pool) -> bool:
+        return bool(
+            self.enable_index_k_cp_owner_write
+            and self.index_k_cp_active_for(pool)
+        )
+
+    def build_cp_owner_write_loc(
+        self, loc: torch.Tensor, page_size: int
+    ) -> torch.Tensor:
+        """Mask ``loc`` to the global blocks owned by this rank (others -> -1)."""
+        shard_blocks = int(getattr(self, "_cp_shard_blocks", 0))
+        if shard_blocks <= 0 or loc.numel() == 0:
+            return loc
+        block = loc.clamp(min=0) // int(page_size)
+        keep = (loc >= 0) & (block // shard_blocks == int(self._cp_group_rank))
+        return torch.where(keep, loc, torch.full_like(loc, -1))
+
+    def set_index_k_cp_write_loc(self, loc: Optional[torch.Tensor]) -> None:
+        self._cp_write_loc = loc
+
+    def get_index_k_cp_write_loc(self, loc: torch.Tensor) -> torch.Tensor:
+        return loc if self._cp_write_loc is None else self._cp_write_loc
+
+    def get_index_k_cp_buffer(self) -> torch.Tensor:
+        buf = self._index_k_hbm_buffers[0]
+        if buf is None:
+            raise RuntimeError("index-K CP buffer not allocated.")
+        return buf
+
+    def prepare_index_k_cp(self, layer_id: int, ddr_buf: torch.Tensor) -> None:
+        """Copy this rank's shard, then gather the local window from all shards."""
+        self._ensure_index_k_state()
+        if not self.enable_swap_index_k_cp or self._cp_shard is None:
+            return
+        phase = (int(layer_id) // 4) % 2
+        shard_tokens = int(self._cp_shard.shape[1])
+        start = int(self._cp_group_rank) * shard_tokens
+        avail = max(0, min(shard_tokens, int(ddr_buf.shape[0]) - start))
+        row_bytes = ddr_buf.shape[1] * ddr_buf.element_size()
+        # New tokens may live in a peer's shard, so all DDR writes must land first.
+        kunpeng.shm_fence_kunpeng(INDEX_K_CP_GROUP_SIZE)
+        if avail > 0:
+            phase_bytes = (
+                self._cp_shard.numel() * self._cp_shard.element_size() // 2
+            )
+            kunpeng.kupl_sdma_memcpy_chunked(
+                self._cp_shard,
+                ddr_buf,
+                self._cp_event_tensors[phase],
+                self._cp_event_num_tensors[phase],
+                int(phase) * phase_bytes,
+                int(start) * row_bytes,
+                int(avail) * row_bytes,
+                14 * 1024 * 1024,
+                max(1, int(self._cp_event_tensors[phase].numel())),
+            )
+            kunpeng.kupl_sdma_wait_all(
+                self._cp_event_tensors[phase],
+                self._cp_event_num_tensors[phase],
+                profile_name="kupl_sdma_wait_all@index_k_cp_shard",
+            )
+        # Every rank enters the second fence, even with an empty tail shard.
+        kunpeng.shm_fence_kunpeng(INDEX_K_CP_GROUP_SIZE)
+        kunpeng.shm_index_k_gather_kunpeng(
+            self._cp_shard,
+            self.get_index_k_cp_buffer(),
+            self._cp_plan_run_num,
+            self._cp_plan_owners,
+            self._cp_plan_src,
+            self._cp_plan_dst,
+            self._cp_plan_blocks,
+            int(self._cp_page_size) * row_bytes,
+            phase,
+            int(self._cp_group_rank),
+            int(self._cp_group_size),
+        )
 
     def index_k_blockwise_uses_scale_mirror(self) -> bool:
         """Whether block-wise scoring must read a compacted HBM scale row.
@@ -998,6 +1367,9 @@ class KunpengSwapManager:
         self._index_k_blockwise_hbw_block_ids = None
         self._index_k_blockwise_ddr_to_hbw = None
         self._index_k_blockwise_hbm_cache_loc = None
+        # Drop the per-step CP gather plan with the block-wise map so a
+        # prefill / idle / fallback step cannot reuse last step's runs.
+        self.clear_index_k_cp_plan()
 
     def set_index_k_blockwise_map(
         self,
@@ -1315,14 +1687,102 @@ class KunpengSwapManager:
                 event_num_tensor,
             )
 
+    def _reset_index_k_pipeline(self) -> None:
+        """Drop the ping-pong bookkeeping for a new forward.
+
+        Both mirrors are free again; their SDMA events were drained by the
+        layers that consumed them. Event counters are intentionally left
+        alone: appending to an already-empty table is a no-op.
+        """
+        self._ensure_index_k_state()
+        self._index_k_buffer_layers = [None, None]
+        self._index_k_buffer_free = [True, True]
+        self._index_k_next_buffer = 0
+
+    def _index_k_layer_ids(self, pool) -> list:
+        """This rank's FULL indexers in layer order (skip-topk has no buffer)."""
+        start = getattr(pool, "start_layer", 0)
+        return [
+            start + offset
+            for offset, buf in enumerate(pool.index_k_buffer)
+            if buf is not None
+        ]
+
+    def _compute_index_k_schedule(self, forward_batch) -> None:
+        """Derive the two deferred issue points from this rank's direct set.
+
+        ``index_k_leading_direct_layers`` is the config-derived leading run
+        (a prefix of the full-layer sequence); ``index_k_direct_layers`` is a
+        superset holding the opt-in extra direct layers after it. The first
+        copy is issued once the WHOLE leading run has finished scoring, and
+        the second once the FIRST extra direct layer has finished. When there
+        is no extra direct layer both copies are issued at the end of the
+        leading run, which keeps the old two-ahead head start but moves it off
+        the forward head. A rank without any leading direct layer gets
+        ``None`` and keeps issuing both copies at forward entry.
+        """
+        self._ensure_index_k_state()
+        pool = forward_batch.token_to_kv_pool
+        direct = getattr(pool, "index_k_direct_layers", ())
+        full_layers = self._index_k_layer_ids(pool)
+        # The leading run is the model's config-derived prefix of full
+        # indexers. Prefer the explicit set (a superset of `direct` may be
+        # opt-in); fall back to a topology walk for bare test pools.
+        leading_ids = getattr(pool, "index_k_leading_direct_layers", None)
+        if leading_ids is not None:
+            leading = [lid for lid in full_layers if lid in leading_ids]
+            extra = [
+                lid
+                for lid in full_layers
+                if lid in direct and lid not in leading_ids
+            ]
+        else:
+            leading, extra = [], []
+            prev = None
+            leading_open = bool(full_layers) and full_layers[0] == 0
+            for lid in full_layers:
+                if (
+                    leading_open
+                    and lid in direct
+                    and (prev is None or lid == prev + 1)
+                ):
+                    leading.append(lid)
+                else:
+                    leading_open = False
+                    if lid in direct:
+                        extra.append(lid)
+                prev = lid
+        # Defer only when an extra direct layer actually follows the leading
+        # run; with no extra layer the legacy entry prefetch is strictly
+        # better (it copies the first swapped layer earlier), so keep it.
+        if leading and extra:
+            self._index_k_warmup_after_layer = leading[-1]
+            self._index_k_second_after_layer = extra[0]
+        else:
+            self._index_k_warmup_after_layer = None
+            self._index_k_second_after_layer = None
+        # Layer topology is constant per rank; log the derived schedule once
+        # instead of once per decode step.
+        key = (tuple(full_layers), tuple(sorted(direct)))
+        if key != getattr(self, "_index_k_schedule_key", None):
+            self._index_k_schedule_key = key
+            logger.info(
+                "index-K schedule: direct leading=%s extra=%s "
+                "warmup_after=%s second_after=%s",
+                leading,
+                extra,
+                self._index_k_warmup_after_layer,
+                self._index_k_second_after_layer,
+            )
+
     def _first_full_index_k_layers(
         self, forward_batch, count: int = 2
     ) -> list:
         """First ``count`` swapped full layers of this rank, in layer order.
 
-        Leading full indexers that stay in DDR (``index_k_direct_layers``)
-        are skipped: the HBM mirrors must start at the first full layer that
-        follows a shared gap, so their DMAs overlap the intervening compute
+        Full indexers that stay in DDR (``index_k_direct_layers``) are
+        skipped: the HBM mirrors must start at the first full layer that is
+        actually swapped, so their DMAs overlap the intervening compute
         instead of stalling back-to-back full layers.
         """
         pool = forward_batch.token_to_kv_pool
@@ -1345,13 +1805,15 @@ class KunpengSwapManager:
     def swap_first_index_k_layers(
         self, forward_batch, count: int = 2
     ) -> None:
-        """Prefetch the first ``count`` swapped full layers at forward entry.
+        """Prefetch the first ``count`` swapped full layers of a forward.
 
-        Both mirrors are free here, so issuing two copies gives the pipeline a
-        two-full-layer head start; per-layer calls then refill whichever mirror
-        has been consumed. This is identical for whole-layer and block-wise
-        mode -- the latter still has two independent mirrors, it just DMAs
-        fewer pages into each.
+        Called at forward entry when no deferred schedule is active, or with
+        ``count=1`` at the end of a leading direct run (see
+        :meth:`on_layer_attention_end`). Both mirrors are free at that point,
+        so issuing ``count`` copies gives the pipeline a head start; per-layer
+        calls then refill whichever mirror has been consumed. This is identical
+        for whole-layer and block-wise mode -- the latter still has two
+        independent mirrors, it just DMAs fewer pages into each.
         """
         self._ensure_index_k_state()
         # Pure-idle forwards (batch_size == 0) never run init_forward_metadata,
@@ -1364,13 +1826,15 @@ class KunpengSwapManager:
             or forward_batch.forward_mode.is_idle()
         ):
             return
+        pool = forward_batch.token_to_kv_pool
+        if self.index_k_cp_active_for(pool):
+            # CP does its own per-layer shard copy + gather; the ping-pong
+            # whole-layer prefetch must stay out of the way.
+            return
         # New forward: mirrors' events were drained by their consumers. Reset
         # bookkeeping; event counters are left untouched (appending to an
         # already-empty table is a no-op).
-        self._index_k_buffer_layers = [None, None]
-        self._index_k_buffer_free = [True, True]
-        self._index_k_next_buffer = 0
-        pool = forward_batch.token_to_kv_pool
+        self._reset_index_k_pipeline()
         start = getattr(pool, "start_layer", 0)
         for layer_id in self._first_full_index_k_layers(forward_batch, count):
             self.swap_index_k_layer(
@@ -1401,9 +1865,11 @@ class KunpengSwapManager:
             or forward_batch.forward_mode.is_idle()
         ):
             return
+        pool = forward_batch.token_to_kv_pool
+        if self.index_k_cp_active_for(pool):
+            return
         if not any(self._index_k_buffer_free):
             return
-        pool = forward_batch.token_to_kv_pool
         start = getattr(pool, "start_layer", 0)
         for layer_id in range(current_layer_id + 1, self._kv_end_layer):
             buf = pool.index_k_buffer[layer_id - start]
@@ -1417,6 +1883,71 @@ class KunpengSwapManager:
                 layer_id, buf, self._index_k_scale_ddr_for(pool, layer_id)
             )
             return
+
+    def on_forward_entry(self, forward_batch) -> None:
+        """Forward entry: reset the ping-pong state and issue (or defer) the
+        first copies.
+
+        A rank that owns the leading direct run defers every index-K DMA until
+        that run has been scored: issuing them at entry would put eight ranks
+        of whole-layer copies on the DDR fabric while those direct layers are
+        reading the same DDR pool, which is exactly the stall this schedule
+        removes. Ranks without a leading direct run keep the legacy entry
+        prefetch of two layers.
+        """
+        self._ensure_index_k_state()
+        if not self.enable_swap_index_k_in or self._idle_forward:
+            return
+        if self.index_k_cp_active_for(forward_batch.token_to_kv_pool):
+            # CP gathers per layer; no whole-layer prefetch schedule at all.
+            self._reset_index_k_pipeline()
+            self._index_k_armed = False
+            self._index_k_second_pending = False
+            return
+        self._compute_index_k_schedule(forward_batch)
+        if self._index_k_warmup_after_layer is None:
+            self.swap_first_index_k_layers(forward_batch, count=2)
+            self._index_k_armed = True
+            self._index_k_second_pending = False
+            return
+        self._reset_index_k_pipeline()
+        self._index_k_armed = False
+        self._index_k_second_pending = False
+
+    def on_layer_attention_end(
+        self, layer_id: int, forward_batch
+    ) -> None:
+        """Per-layer index-K prefetch driver, called after attention.
+
+        Deferred mode timeline (GLM-5.3, extra direct = layer 6):
+
+            L2 end -> mirror A = L10, arm, hold the second copy
+            L3..L5 -> nothing (the hold keeps L14 from racing L10)
+            L6 end -> release the hold, mirror B = L14
+            L10 .. -> normal two-ahead refill
+
+        Without a leading direct run this is just the legacy per-layer refill.
+        """
+        self._ensure_index_k_state()
+        if not self.enable_swap_index_k_in or self._idle_forward:
+            return
+        if self.index_k_cp_active_for(forward_batch.token_to_kv_pool):
+            return
+        warmup = self._index_k_warmup_after_layer
+        if warmup is None:
+            self.swap_next_index_k_layer(layer_id, forward_batch)
+            return
+        if layer_id == warmup:
+            self.swap_first_index_k_layers(forward_batch, count=1)
+            self._index_k_armed = True
+            self._index_k_second_pending = True
+        if (
+            self._index_k_second_pending
+            and layer_id >= self._index_k_second_after_layer
+        ):
+            self._index_k_second_pending = False
+        if self._index_k_armed and not self._index_k_second_pending:
+            self.swap_next_index_k_layer(layer_id, forward_batch)
 
     def wait_index_k_swap_in(self, layer_id: Optional[int] = None) -> None:
         """Drain the DDR→HBM copy events of ``layer_id``'s mirror.

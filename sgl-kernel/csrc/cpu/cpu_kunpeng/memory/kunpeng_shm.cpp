@@ -443,7 +443,11 @@ void shm_fence_kunpeng(int64_t attn_tp_size)
 {
     TORCH_CHECK(attn_tp_size == 8 || attn_tp_size == 16,
                 "Unsupported attn_tp_size for shm_fence_kunpeng: ", attn_tp_size);
-    kupl_shm_fence(kupl_win_intra_node);
+    // 8-rank index-K / comm groups live in one socket: fence the socket window
+    // (same collective barrier the other comm kernels use for comm8). The
+    // 16-rank case keeps the node-wide window.
+    kupl_shm_fence(attn_tp_size == 8 ? kupl_win_intra_socket
+                                     : kupl_win_intra_node);
 }
 std::vector<int64_t> shared_hbw_info_kunpeng()
 {
