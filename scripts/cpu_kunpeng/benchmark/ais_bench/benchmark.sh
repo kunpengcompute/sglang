@@ -27,7 +27,11 @@
 #   port -- the gateway does not proxy control endpoints).
 #   --port PORT overrides the gateway port for all suites (overrides $PORT).
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# SCRIPT_DIR keeps its baseline meaning: scripts/cpu_kunpeng, where env.sh and
+# runtime/ live. AISBENCH_DIR is this script's own directory; all outputs are
+# written below AISBENCH_DIR/logs/ so they never depend on the caller's CWD.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+AISBENCH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ============================================================================
 # Config - edit the defaults here. Env vars override them at runtime:
@@ -51,7 +55,6 @@ DEFAULT_TEMPERATURE=0               # (gsm8k) sampling temperature
 DEFAULT_NTRAIN=2                    # (mmlu) few-shot count
 DEFAULT_NSUB=3                      # (mmlu) number of subjects
 DEFAULT_BACKEND=srt                 # (mmlu) backend (srt / gpt-*)
-DEFAULT_RESULT_FILE=result.jsonl    # (mmlu) result output file
 DEFAULT_RAW_RESULT_FILE=            # (mmlu) raw result output file (empty = off)
 
 # aisbench (performance runs via ais_bench in a dedicated conda env)
@@ -124,6 +127,46 @@ fi
 
 SUITE="${1:-}"
 shift || true
+
+# All suites write under <script dir>/logs/, using the same date/time layout
+# as benchmark/eval_router:
+#   logs/<suite>/<YYYYMMDD>/<HHMMSS>/
+# ais_bench-driven suites (gpqa / aime26 / aisbench) pass logs/<suite>/<YYYYMMDD>
+# as --work-dir and let ais_bench append its own <YYYYMMDD>_<HHMMSS> level.
+RESULTS_DIR="$AISBENCH_DIR/logs"
+RUN_DATE="$(date +%Y%m%d)"
+RUN_TIME="$(date +%H%M%S)"
+SUITE_RESULTS="$RESULTS_DIR/$SUITE/$RUN_DATE/$RUN_TIME"
+
+# Run a command while tee-ing its stdout/stderr into <log>; keeps the exit code
+# of the command itself instead of tee's. The command runs inside the log's
+# directory so tools that drop files into the CWD (bench_serving's
+# sglang_<MMDD>_*.jsonl, gsm8k's tmp_output_gsm8k.txt) land in the logs tree.
+run_logged() {
+    local log="$1"
+    shift
+    local dir
+    dir="$(dirname "$log")"
+    mkdir -p "$dir"
+    ( cd "$dir" && "$@" ) 2>&1 | tee "$log"
+    return "${PIPESTATUS[0]}"
+}
+
+# ais_bench always creates its own <YYYYMMDD>_<HHMMSS> experiment dir under
+# --work-dir. Hoist its contents up so the layout is
+# logs/<suite>/<YYYYMMDD>/<HHMMSS>/{configs,results,summary,...}.
+flatten_aisbench_workdir() {
+    local wd="$1" inner items
+    inner="$(ls -1dt "$wd"/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9] 2>/dev/null | head -n1)"
+    [ -n "$inner" ] || return 0
+    shopt -s dotglob nullglob
+    items=("$inner"/*)
+    shopt -u dotglob nullglob
+    if [ ${#items[@]} -gt 0 ]; then
+        mv "${items[@]}" "$wd"/ 2>/dev/null || true
+    fi
+    rmdir "$inner" 2>/dev/null || true
+}
 
 # -p/--profile: start profiling before the suite and stop it afterwards;
 # --port <PORT>: gateway port override. Remaining args go to the suite command.
@@ -291,9 +334,13 @@ Available test suites (6):
            defaults: string dataset, 1024 requests, in 128 / out 384
 
 Env overrides (runtime): HOST PORT PARALLEL
+  all:      outputs are always written next to this script:
+            logs/<suite>/<YYYYMMDD>/<HHMMSS>/(run.log|result.jsonl)
+            gpqa/aime26/aisbench let ais_bench add its own timestamp level
   gsm8k:    NUM_QUESTIONS NUM_SHOTS MAX_NEW_TOKENS TEMPERATURE DATA_PATH
   mmlu:     NTRAIN NSUB BACKEND RESULT_FILE RAW_RESULT_FILE DATA_DIR
   gpqa/aime26: AIS_CONDA_ENV AIS_BASE AIS_HOST AIS_PORT AIS_MODEL_CFG
+            (work dir is fixed to logs/<suite>/<YYYYMMDD>)
             AIS_ACC_DATA_DIR (dataset dir; default
             $DATASET_PATH/aisbench/<gpqa|aime2026>)
             AIS_TASKSET_CPUS (default 266-302, empty = no binding)
@@ -360,13 +407,15 @@ case "$SUITE" in
         show_help
         exit 0
         ;;
-    gsm8k|mmlu|aisbench|sharegpt) ;;
+    gsm8k|mmlu|gpqa|aime26|aisbench|sharegpt) ;;
     *)
         echo "Unknown suite: '$SUITE'" >&2
         show_help >&2
         exit 1
         ;;
 esac
+
+echo "[benchmark] logs: $SUITE_RESULTS" >&2
 
 if [[ "$PROFILE" == "1" ]]; then
     command -v curl >/dev/null 2>&1 || {
@@ -384,7 +433,8 @@ case "$SUITE" in
         exit 0
         ;;
     gsm8k)
-        python "$SGLANG_PATH/python/sglang/test/few_shot_gsm8k.py" \
+        run_logged "$SUITE_RESULTS/run.log" \
+            python "$SGLANG_PATH/python/sglang/test/few_shot_gsm8k.py" \
             --num-questions "${NUM_QUESTIONS:-$DEFAULT_NUM_QUESTIONS}" \
             --num-shots "${NUM_SHOTS:-$DEFAULT_NUM_SHOTS}" \
             --max-new-tokens "${MAX_NEW_TOKENS:-$DEFAULT_MAX_NEW_TOKENS}" \
@@ -394,13 +444,23 @@ case "$SUITE" in
             --data-path "${DATA_PATH:-$DATASET_PATH/gsm8k/test.jsonl}" \
             --parallel "$PARALLEL" \
             "$@"
+        rc=$?
+        # few_shot_gsm8k.py always dumps to tmp_output_gsm8k.txt (now inside
+        # SUITE_RESULTS thanks to run_logged); give it a stable name.
+        gsm8k_dump="$SUITE_RESULTS/tmp_output_gsm8k.txt"
+        [ -f "$gsm8k_dump" ] && mv -f "$gsm8k_dump" "$SUITE_RESULTS/result.txt"
+        exit "$rc"
         ;;
     mmlu)
         raw_result_args=()
         if [[ -n "${RAW_RESULT_FILE:-$DEFAULT_RAW_RESULT_FILE}" ]]; then
             raw_result_args=(--raw-result-file "${RAW_RESULT_FILE:-$DEFAULT_RAW_RESULT_FILE}")
         fi
-        python "$SGLANG_PATH/benchmark/mmlu/bench_sglang.py" \
+        # Default result file lives under logs/mmlu/<date>/<time>/.
+        MMLU_RESULT_FILE="${RESULT_FILE:-$SUITE_RESULTS/result.jsonl}"
+        mkdir -p "$(dirname "$MMLU_RESULT_FILE")"
+        run_logged "$SUITE_RESULTS/run.log" \
+            python "$SGLANG_PATH/benchmark/mmlu/bench_sglang.py" \
             --parallel "$PARALLEL" \
             --data_dir "${DATA_DIR:-$DATASET_PATH/mmlu}" \
             --ntrain "${NTRAIN:-$DEFAULT_NTRAIN}" \
@@ -408,7 +468,7 @@ case "$SUITE" in
             --host "http://${GATEWAY_HOST}" \
             --nsub "${NSUB:-$DEFAULT_NSUB}" \
             --backend "${BACKEND:-$DEFAULT_BACKEND}" \
-            --result-file "${RESULT_FILE:-$DEFAULT_RESULT_FILE}" \
+            --result-file "$MMLU_RESULT_FILE" \
             "${raw_result_args[@]}" \
             "$@"
         ;;
@@ -500,17 +560,17 @@ case "$SUITE" in
             launch_prefix+=(taskset -c "$AIS_TASKSET_CPUS")
         fi
 
-        work_dir_args=()
-        if [[ -n "${AIS_WORK_DIR:-}" ]]; then
-            work_dir_args=(--work-dir "$AIS_WORK_DIR")
-        fi
+        AIS_WORK_DIR="$SUITE_RESULTS"
+        mkdir -p "$AIS_WORK_DIR"
 
         echo "[aisbench] launching: LD_PRELOAD=$LIBPTHREAD_HOOK_PATH ${AIS_TASKSET_CPUS:+taskset -c $AIS_TASKSET_CPUS }ais_bench --models $AIS_MODEL_CFG --datasets $AIS_DATASET_CFG --mode perf --debug"
-        "${launch_prefix[@]}" \
+        run_logged "$AIS_WORK_DIR/run.log" \
+            "${launch_prefix[@]}" \
             ais_bench --models "$AIS_MODEL_CFG" --datasets "$AIS_DATASET_CFG" \
             --mode perf --debug \
-            "${work_dir_args[@]}" \
+            --work-dir "$AIS_WORK_DIR" \
             "$@"
+        flatten_aisbench_workdir "$AIS_WORK_DIR"
         ;;
     gpqa|aime26)
         # Accuracy run: only model + dataset configs are patched; this build
@@ -636,19 +696,24 @@ case "$SUITE" in
         fi
 
         # Explicit work dir: results never depend on where this script runs.
-        AIS_ACC_WORK_DIR="${AIS_ACC_WORK_DIR:-$PWD/ais_acc_outputs}"
+        # No intermediate ais_acc_outputs level: ais_bench appends its own
+        # <YYYYMMDD>_<HHMMSS> directory below logs/<suite>/<date>/.
+        AIS_ACC_WORK_DIR="$SUITE_RESULTS"
         mkdir -p "$AIS_ACC_WORK_DIR"
 
         echo "[aisbench] launching: ${AIS_TASKSET_CPUS:+taskset -c $AIS_TASKSET_CPUS }ais_bench --models $AIS_MODEL_CFG --datasets $AIS_TASK --work-dir $AIS_ACC_WORK_DIR --dump-eval-details"
-        "${launch_prefix[@]}" \
+        run_logged "$AIS_ACC_WORK_DIR/run.log" \
+            "${launch_prefix[@]}" \
             ais_bench --models "$AIS_MODEL_CFG" --datasets "$AIS_TASK" \
             --work-dir "$AIS_ACC_WORK_DIR" \
             --dump-eval-details \
             "$@"
         rc=$?
+        flatten_aisbench_workdir "$AIS_ACC_WORK_DIR"
 
         # Print the newest summary csv so the accuracy is visible at a glance.
-        summary=$(ls -t "$AIS_ACC_WORK_DIR"/outputs/default/*/results/*/*/summary*.csv \
+        summary=$(ls -t "$AIS_ACC_WORK_DIR"/results/*/*/summary*.csv \
+                       "$AIS_ACC_WORK_DIR"/outputs/default/*/results/*/*/summary*.csv \
                        "$AIS_ACC_WORK_DIR"/*/results/*/*/summary*.csv 2>/dev/null | head -n1)
         if [[ -n "$summary" ]]; then
             echo "[aisbench] result: $summary"
@@ -718,7 +783,8 @@ case "$SUITE" in
         # requests out so they reach the router in index order, which the DP
         # pin's "one sweep per prefill instance" assumes.
         rate_args=(--request-rate "${SHAREGPT_REQUEST_RATE:-inf}")
-        "${launch_prefix[@]}" python3 -m sglang.bench_serving \
+        run_logged "$SUITE_RESULTS/run.log" \
+            "${launch_prefix[@]}" python3 -m sglang.bench_serving \
             --backend "${SHAREGPT_BACKEND:-$DEFAULT_SHAREGPT_BACKEND}" \
             --host "$GATEWAY_HOST" \
             --port "${PORT:-$DEFAULT_SHAREGPT_PORT}" \
@@ -730,6 +796,7 @@ case "$SUITE" in
             "${random_args[@]}" \
             "${dp_pin_args[@]}" \
             "${rate_args[@]}" \
+            --output-file "$SUITE_RESULTS/result.jsonl" \
             "$@"
         ;;
     *)
