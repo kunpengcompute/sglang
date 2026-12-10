@@ -308,21 +308,18 @@ class SchedulerPPMixin:
         ====================================================================
         Stage P
         recv ith req from previous stage
-        recv ith bootstrap req from previous stage
-        recv ith transferred req from previous stage
+        recv ith bootstrap + transferred req from previous stage (ONE bundle)
         recv ith proxy from previous stage
         run ith batch
-        recv prev (i+1) % mb_size th consensus bootstrapped req from previous stage
-        local consensus on bootstrapped req
-        recv prev (i+1) % mb_size th release req from previous stage
-        local consensus on release req
+        send ring-back (bootstrapped + release) to next stage (ONE bundle)
+        recv prev (i+1) % mb_size th ring-back bundle from previous stage
+        local consensus on bootstrapped / release req
         recv prev (i+1) % mb_size th outputs
-        process batch result of prev (i+1)% mb_size th batch (can be run in parallel with the curr batch GPU computation)
+        process batch result of prev (i+1)% mb_size th batch
         send ith req to next stage
-        send ith bootstrap req to next stage
-        send ith transferred req to next stage
+        send ith bootstrap + transferred req to next stage (ONE bundle)
         send ith proxy to next stage
-        send current stage's outputs to next stage (can be stashed and delayed to send later)
+        send current stage's outputs to next stage (can be stashed and delayed)
 
         the above order can be optimized and reordered to minimize communication-related CPU stall and overhead bubbles.
         ====================================================================
@@ -346,8 +343,6 @@ class SchedulerPPMixin:
         transferred_rids: List[str] = []
         release_rids: Optional[List[str]] = None
         send_prefill_consensus_work = []
-        send_consensus_bootstrapped_work = []
-        send_release_work = []
 
         pp_perf_affinity("scheduler main thread")
 
@@ -369,7 +364,10 @@ class SchedulerPPMixin:
                 recv_reqs = self.request_receiver.recv_requests()
                 self.process_input_requests(recv_reqs)
 
-                if not self.pp_group.is_last_rank and not pp_prefill_overlap_comm:
+                # Align with the (working) decode loop: only recycle the previous
+                # request-send here; the new request frame is posted in the loop
+                # tail, exactly like event_loop_pp_disagg_decode.
+                if not self.pp_group.is_last_rank:
                     self._pp_commit_comm_work(self.send_req_work)
 
                 # 2.PD consensus (bootstrap / transfer): all local polls first,
@@ -415,8 +413,6 @@ class SchedulerPPMixin:
                     # graph_run the downstream rank consumes the previous round's
                     # messages and acks back in parallel, so recycling here needs
                     # almost no wait and hides the communication latency.
-                    if not self.pp_group.is_last_rank:
-                        self._pp_commit_comm_work(self.send_req_work)
                     self._pp_commit_comm_work(send_prefill_consensus_work)
                     self._pp_commit_comm_work(self.send_proxy_work)
                 if self.server_args.pp_async_batch_depth == 0:
@@ -426,31 +422,30 @@ class SchedulerPPMixin:
                             next_mb_id,
                         )
                     )
-                send_consensus_bootstrapped_work, consensus_bootstrapped_rids = (
-                    self._pp_pd_send_consensus_bootstrapped_ids(
-                        bmbs,
-                        next_first_rank_mb_id,
-                        consensus_bootstrapped_rids,
-                        bootstrapped_rids,
-                    )
-                )
-                send_release_work, release_rids = (
-                    self._pp_pd_send_consensus_release_ids(
-                        tmbs, next_first_rank_mb_id, release_rids, transferred_rids
-                    )
+                # Ring-back consensus (bootstrapped / release) as ONE coalesced
+                # bundle, mirroring the decode loop. The two separate pyobj sends
+                # used to be two extra frames per iteration against the 10-slot
+                # control ring, which is what made a slow stage overflow it.
+                (
+                    send_ringback_work,
+                    consensus_bootstrapped_rids,
+                    release_rids,
+                ) = self._pp_pd_send_prefill_ringback_rids(
+                    bmbs,
+                    tmbs,
+                    next_first_rank_mb_id,
+                    consensus_bootstrapped_rids,
+                    release_rids,
+                    bootstrapped_rids,
+                    transferred_rids,
                 )
 
-                if bmbs[next_mb_id] is not None:
-                    next_consensus_bootstrapped_rids = (
-                        self._pp_recv_pyobj_from_prev_stage()
-                    )
-                    next_consensus_bootstrapped_rids = self.process_bootstrapped_queue(
-                        next_consensus_bootstrapped_rids
-                    )
-                self._pp_commit_comm_work(send_consensus_bootstrapped_work)
-                if tmbs[next_mb_id] is not None:
-                    next_release_rids = self._pp_recv_pyobj_from_prev_stage()
-                self._pp_commit_comm_work(send_release_work)
+                (
+                    next_consensus_bootstrapped_rids,
+                    next_release_rids,
+                ) = self._pp_pd_recv_prefill_ringback_rids(
+                    bmbs, tmbs, next_mb_id, send_ringback_work
+                )
                 # post-process the coming microbatch
                 if self.mbs[next_mb_id] is not None:
                     if not _is_cpu_920f:
@@ -1106,6 +1101,116 @@ class SchedulerPPMixin:
                     release_rids, async_send=True
                 )
         return send_release_work, release_rids
+
+    @Kunpeng_PP_Profiler(depth=2)
+    def _pp_pd_send_prefill_ringback_rids(
+        self: Scheduler,
+        bmbs: List[List[str]],
+        tmbs: List[List[str]],
+        next_first_rank_mb_id: int,
+        consensus_bootstrapped_rids: Optional[List[str]],
+        release_rids: Optional[List[str]],
+        bootstrapped_rids: List[str],
+        transferred_rids: List[str],
+    ):
+        """Send the prefill ring-back consensus (bootstrapped / release) as ONE
+        coalesced 2-slot bundle, mirroring the decode loop.
+
+        Kunpeng RDMA path: a single bundle per iteration (empty slots are None
+        and skipped on the receiving side). Otherwise fall back to the original
+        per-pyobj sends, returning the two P2PWork lists as one tuple.
+        """
+        if (
+            self.pp_group.kunpeng_pp_communicator is not None
+            and os.getenv("SGLANG_KUNPENG_RDMA_PP_COMM") == "1"
+        ):
+            # Last rank seeds the ring-back from the locally-computed values;
+            # other ranks forward what the previous stage sent last round.
+            vals: List[Any] = [None, None]
+            if self.pp_group.is_last_rank:
+                if bmbs[next_first_rank_mb_id] is not None:
+                    consensus_bootstrapped_rids = bootstrapped_rids
+                    vals[0] = bootstrapped_rids
+                if tmbs[next_first_rank_mb_id] is not None:
+                    release_rids = transferred_rids
+                    vals[1] = transferred_rids
+            else:
+                vals[0] = consensus_bootstrapped_rids
+                vals[1] = release_rids
+            if any(v is not None for v in vals):
+                send_ringback_work = self._pp_send_consensus_bundle_to_next_stage(
+                    vals, sub_kind=_PP_BUNDLE_SUB_RINGBACK
+                )
+            else:
+                send_ringback_work = []
+            return send_ringback_work, consensus_bootstrapped_rids, release_rids
+
+        else:
+            (
+                send_consensus_bootstrapped_work,
+                consensus_bootstrapped_rids,
+            ) = self._pp_pd_send_consensus_bootstrapped_ids(
+                bmbs,
+                next_first_rank_mb_id,
+                consensus_bootstrapped_rids,
+                bootstrapped_rids,
+            )
+            send_release_work, release_rids = self._pp_pd_send_consensus_release_ids(
+                tmbs, next_first_rank_mb_id, release_rids, transferred_rids
+            )
+            return (
+                (send_consensus_bootstrapped_work, send_release_work),
+                consensus_bootstrapped_rids,
+                release_rids,
+            )
+
+    @Kunpeng_PP_Profiler(depth=2)
+    def _pp_pd_recv_prefill_ringback_rids(
+        self: Scheduler,
+        bmbs: List[List[str]],
+        tmbs: List[List[str]],
+        next_mb_id: int,
+        send_ringback_work: Any,
+    ):
+        """Recv the prefill ring-back consensus bundle from the previous stage,
+        run the local bootstrap-queue processing, then commit the pending send.
+
+        Kunpeng RDMA path: one fixed 2-slot bundle, committed once, gated by the
+        same condition as the send side so idle iterations do not block.
+        """
+        next_consensus_bootstrapped_rids = None
+        next_release_rids = None
+        if (
+            self.pp_group.kunpeng_pp_communicator is not None
+            and os.getenv("SGLANG_KUNPENG_RDMA_PP_COMM") == "1"
+        ):
+            if bmbs[next_mb_id] is not None or tmbs[next_mb_id] is not None:
+                payloads = self._pp_recv_consensus_bundle_from_prev_stage(
+                    2, direction="ringback"
+                )
+                if bmbs[next_mb_id] is not None:
+                    next_consensus_bootstrapped_rids = (
+                        self.process_bootstrapped_queue(payloads[0])
+                    )
+                if tmbs[next_mb_id] is not None:
+                    next_release_rids = payloads[1]
+            self._pp_commit_comm_work(send_ringback_work)
+            return next_consensus_bootstrapped_rids, next_release_rids
+
+        else:
+            send_consensus_bootstrapped_work, send_release_work = send_ringback_work
+            if bmbs[next_mb_id] is not None:
+                next_consensus_bootstrapped_rids = (
+                    self._pp_recv_pyobj_from_prev_stage()
+                )
+                next_consensus_bootstrapped_rids = self.process_bootstrapped_queue(
+                    next_consensus_bootstrapped_rids
+                )
+            self._pp_commit_comm_work(send_consensus_bootstrapped_work)
+            if tmbs[next_mb_id] is not None:
+                next_release_rids = self._pp_recv_pyobj_from_prev_stage()
+            self._pp_commit_comm_work(send_release_work)
+            return next_consensus_bootstrapped_rids, next_release_rids
 
     @Kunpeng_PP_Profiler(depth=2)
     def _pp_pd_send_process_consensus_rids(
@@ -2116,8 +2221,17 @@ class SchedulerPPMixin:
         # CUDA: send first
         # XPU: even ranks send first, odd ranks recv first.
         # CPU (gloo): isend may be blocking, use parity-based ordering to avoid deadlock.
+        # CPU (kutacc RDMA): pp_put is one-sided and never waits for a matching
+        # recv, so always send first. Odd-rank recv-first lets the last rank hold
+        # its ringback behind an output recv, closing a circular wait over the ring.
         if _is_cpu_920f:
-            send_first = (self.ps.pp_rank % 2) == 0
+            if (
+                self.pp_group.kunpeng_pp_communicator is not None
+                and os.getenv("SGLANG_KUNPENG_RDMA_PP_COMM") == "1"
+            ):
+                send_first = True
+            else:
+                send_first = (self.ps.pp_rank % 2) == 0
         else:
             send_first = (not is_xpu()) or ((self.ps.pp_rank % 2) == 0)
 
