@@ -46,7 +46,9 @@ def build(kit, deploy):
     with tempfile.TemporaryDirectory(prefix='.qwen-pack-', dir=deploy) as tmp:
         stage = Path(tmp) / 'qwen_920f_deploy'
         stage.mkdir()
-        for name in ('run.sh', 'start.py', 'config.example.sh', 'README.md', 'VERSION.json'):
+        for name in ('run.sh', 'start.py', 'config.example.sh', 'config.paths.sh',
+                     'config.single.sh', 'config.pd.sh', 'DEPLOYMENT_CONFIG.md',
+                     'README.md', 'VERSION.json'):
             shutil.copy2(kit / name, stage / name)
         shutil.copy2(env['DEPLOY_CONFIG'], stage / 'config.sh')
         copy_tree(kit / 'tools', stage / 'tools')

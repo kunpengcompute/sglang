@@ -5,6 +5,13 @@ def enabled():
     return os.environ.get('SGLANG_USE_CPU_920F') == '1' and os.environ.get('SGLANG_KUNPENG_QWEN') == '1'
 
 
+def single_decode_priority():
+    """Opt-in single-node policy; PD keeps its existing placement and swap gates."""
+    return enabled() and os.environ.get(
+        "SGLANG_KUNPENG_QWEN_SINGLE_DECODE_PRIORITY", "0"
+    ) == "1"
+
+
 def image_decode_graph_enabled():
     # Allow image-carrying DECODE batches into the
     # graph cache and the native fused attention path. M-RoPE decode

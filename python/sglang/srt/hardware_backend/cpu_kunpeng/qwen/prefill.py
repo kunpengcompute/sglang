@@ -40,22 +40,41 @@ def _shared_flash_workspace(max_length, chunk, heads, dim):
         + [threads * br * 4] * 4
     )
     use_hbm = os.environ.get("SGLANG_KUNPENG_QWEN_PREFILL_WORKSPACE_HBM", "0") == "1"
-    if use_hbm:
+    small_hbm = use_hbm or os.environ.get(
+        "SGLANG_KUNPENG_QWEN_PREFILL_SMALL_WORKSPACE_HBM", "0"
+    ) == "1"
+    if small_hbm:
         from sglang.srt.hardware_backend.cpu_kunpeng.allocator.kunpeng_hbw_allocator import KunpengHBWPool
         pool = KunpengHBWPool.get_instance()
-        allocate = lambda shape, dtype: pool.alloc(shape, dtype, auto_free=True)
+        allocate_small = lambda shape, dtype: pool.alloc(shape, dtype, auto_free=True)
     else:
-        allocate = lambda shape, dtype: torch.empty(shape, dtype=dtype)
-    scratch = allocate((sum((n + 63) // 64 * 64 for n in sizes),), torch.uint8)
-    q = allocate((chunk + br, heads, dim), torch.bfloat16)
-    packed_k = allocate((capacity, heads, dim), torch.bfloat16)
-    packed_v = allocate((capacity, heads, dim), torch.bfloat16)
-    out = allocate(tuple(q.shape), torch.bfloat16)
+        allocate_small = lambda shape, dtype: torch.empty(shape, dtype=dtype)
+    allocate_packed = (
+        allocate_small if use_hbm
+        else lambda shape, dtype: torch.empty(shape, dtype=dtype)
+    )
+    scratch = allocate_small((sum((n + 63) // 64 * 64 for n in sizes),), torch.uint8)
+    q = allocate_small((chunk + br, heads, dim), torch.bfloat16)
+    packed_k = allocate_packed((capacity, heads, dim), torch.bfloat16)
+    packed_v = allocate_packed((capacity, heads, dim), torch.bfloat16)
+    out = allocate_small(tuple(q.shape), torch.bfloat16)
     print(
         f"[QwenPrefillWorkspace] location={'hbm' if use_hbm else 'ddr'} "
+        f"small_location={'hbm' if small_hbm else 'ddr'} "
         f"packed_bytes={packed_k.numel() * 4} scratch_bytes={scratch.numel()} "
         f"capacity={capacity}",
         flush=True,
     )
     _shared_flash_workspace._hbm_buffers = (q, packed_k, packed_v, out, scratch)
     return q, packed_k, packed_v, out, scratch
+
+
+@lru_cache(maxsize=1)
+def draft_prefill_hidden_staging(chunk, hidden_size):
+    """Keep the Target-to-Draft condition outside the overwritten graph pool."""
+    from sglang.srt.hardware_backend.cpu_kunpeng.allocator.kunpeng_hbw_allocator import KunpengHBWPool
+
+    return KunpengHBWPool.get_instance().alloc(
+        (chunk, hidden_size), torch.bfloat16, auto_free=True,
+        label="draft_prefill_hidden_staging",
+    )

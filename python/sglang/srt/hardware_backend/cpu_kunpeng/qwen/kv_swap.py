@@ -73,8 +73,6 @@ class QwenKVSwap:
         double = is_target and (
             os.environ.get("SGLANG_KUNPENG_QWEN_GQA_DOUBLE_PAIR", "0") == "1"
         )
-        if double and os.environ.get("SGLANG_KUNPENG_QWEN_PREFILL_WORKSPACE_HBM") != "0":
-            raise ValueError("Target double pair requires D prefill workspace outside HBW")
         old = self.pools.get(id(owner))
         if old is not None:
             if (
