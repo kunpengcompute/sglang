@@ -31,7 +31,7 @@ cd "$SCRIPT_DIR"
 
 # Source config for the specified role (+ optional instance)
 # Exports NODE_IPS_LIST, CONDA_ACTIVATE_CMD, WORLD_SIZE, etc.
-SKIP_CONDA=1 source ./env.sh "$ROLE" "$INSTANCE"
+SKIP_CONDA=1 source ./env.sh "$ROLE" "$INSTANCE" || exit 1
 
 # Convert space-separated IP list to array
 IFS=' ' read -ra NODES <<< "$NODE_IPS_LIST"
