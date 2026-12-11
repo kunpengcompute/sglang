@@ -153,7 +153,7 @@ GLM-5.3-specific splitting handled by the script:
 
 - `q_a_proj` + `kv_a_proj_with_mqa` are fused into `fused_qkv_a_proj_with_mqa` and split along dim0 by `--socket_tp_size` (default 8).
 - DSA indexer projections follow the model-side attention-TP split by default (`indexer.wq_b` split along dim0; `indexer.wk` / `indexer.weights_proj` split along dim1). Pass `--replicate-indexer` and set `SGLANG_KUNPENG_DISABLE_INDEXER_TP_SPLIT=1` on the serving side to replicate them on every rank instead.
-- bf16 tensors without a scale (`kv_b_proj`, `indexer.wk`, `weights_proj`, `lm_head`, embeddings, etc.) are copied as-is.
+- bf16 tensors do not require a scale, but still follow their module's parallel layout: `kv_b_proj` is split along dim0, and indexer projections follow the split or replication setting above. Tensors outside the parallel-splitting branches, such as `lm_head` and embeddings, are copied to each rank.
 - MoE experts take a byte-level fast path (sendfile) when the source shards are standard safetensors; expert output layout matches the DeepSeek script (`experts/layer_L/expert_E.safetensors`, `w13_weight` = fused `[gate; up]`).
 - The MoE split also emits each layer's `mlp.shared_experts.*` as `experts/layer_L/expert_{n_routed}.safetensors` (`expert_256` for GLM-5.3; the id is one past the layer's highest routed expert), so flash-comm deployments can load it through the same layout as routed experts (see the flash-comm part below); non-flash deployments never read this file.
 
