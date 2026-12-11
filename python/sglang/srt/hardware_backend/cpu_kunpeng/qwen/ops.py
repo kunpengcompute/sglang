@@ -321,6 +321,10 @@ def register_primitives():
         from .tilelang_gdn_verify import register_tilelang_verify
 
         register_tilelang_verify(bridge, _register_graph_dispatch)
+    if os.getenv("SGLANG_KUNPENG_GDN_PREFILL_TILELANG", "0") == "1":
+        from .tilelang_gdn_prefill import register_tilelang_prefill
+
+        register_tilelang_prefill(bridge, _register_graph_dispatch)
     if os.getenv("SGLANG_KUNPENG_QWEN_GDN_POSTCONV_STRIDED", "0") == "1":
         _register_p20(bridge)
     if os.getenv("SGLANG_KUNPENG_QWEN_GDN_HEAD_PARALLEL", "0") == "1":
