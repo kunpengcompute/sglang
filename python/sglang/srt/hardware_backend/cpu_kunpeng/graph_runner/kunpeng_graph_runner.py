@@ -2059,9 +2059,14 @@ class KunpengGraphRunner:
         # those same buffers.
         if self.swap_mgr.enable_swap_index_k_cp:
             # CP shard window + cross-rank barrier state are persistent SHM
-            # storages; the gather op takes them as non-return parameters.
+            # storages; the gather op takes them as non-return parameters. The
+            # per-phase SDMA event tables are non-return-value parameters of
+            # kupl_sdma_memcpy_chunked / kupl_sdma_wait_all, so both phases must
+            # be registered here or capture fails on the first CP shard copy.
             for buf in (
                 self.swap_mgr._cp_shard,
+                *self.swap_mgr._cp_event_tensors,
+                *self.swap_mgr._cp_event_num_tensors,
             ):
                 if buf is not None:
                     fixed.append(buf)
