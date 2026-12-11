@@ -319,6 +319,14 @@ static int64_t integer_at(const at::Tensor &tensor, int64_t index) {
                : static_cast<const int64_t *>(tensor.data_ptr())[index];
 }
 
+// Opt-in split-KV (flash-decoding) driver over libkunpeng_llm SME; see
+// qwen36_gqa_splitkv.cpp.  Nonzero return = fall back to the legacy path.
+extern "C" int qwen36_gqa_decode_splitkv_bf16(const uint16_t *, const uint16_t *,
+                                              const uint16_t *, const int32_t *,
+                                              const int32_t *, const int32_t *,
+                                              uint16_t *, int64_t, int64_t,
+                                              int64_t, int64_t, int64_t, float);
+
 extern "C" void qwen_graph_gqa_dispatch(std::vector<at::Tensor> &t,
                                         const std::vector<ScalarArg> &s) {
     // q,K,V,request table,dynamic requests,dynamic lengths; output,scratch.
@@ -362,20 +370,44 @@ extern "C" void qwen_graph_gqa_dispatch(std::vector<at::Tensor> &t,
         const auto *indices = table + req * capacity;
         for (int64_t j = 0; j < len; ++j)
             TORCH_CHECK(indices[j] >= 0 && indices[j] < slots, "GQA graph KV slot out of bounds");
+    }
+    if (!dense) {
+        // Opt-in split-KV route (SGLANG_KUNPENG_GQA_SPLITKV=1, checked
+        // inside); nonzero return = disabled / library missing / misaligned
+        // pages -> the per-row legacy loop below keeps reference numerics.
+        int32_t req[qwen_graph_limits::decode_tokens];
+        int32_t len[qwen_graph_limits::decode_tokens];
+        for (int64_t row = 0; row < batch; ++row) {
+            req[row] = (int32_t)integer_at(t[4], row);
+            len[row] = (int32_t)integer_at(t[5], row);
+        }
+        if (qwen36_gqa_decode_splitkv_bf16(
+                bf(t[0]), bf(t[1]), bf(t[2]), table, req, len,
+                reinterpret_cast<uint16_t *>(t[6].data_ptr()), batch, heads,
+                capacity, slots, t[3].size(0),
+                (float)std::get<double>(s[0])) == 0) {
+            ++gqa_calls;
+            return;
+        }
+    }
+    for (int64_t row = 0; row < batch; ++row) {
+        const auto req_row = integer_at(t[4], row);
+        const auto len_row = integer_at(t[5], row);
+        const auto *indices = table + req_row * capacity;
         int rc;
         if (dense) {
             rc = qwen36_gqa_decode_dense_bf16_with_workspace(
                 bf(t[0]) + row * heads * dim, bf(t[1]), bf(t[2]), indices,
                 bf_out(t[6]) + row * heads * dim,
-                static_cast<float *>(t[7].data_ptr()), len, slots, heads, kv_heads, dim,
+                static_cast<float *>(t[7].data_ptr()), len_row, slots, heads, kv_heads, dim,
                 t[1].stride(0), static_cast<float>(std::get<double>(s[0])),
                 static_cast<float *>(t[7].data_ptr()) + heads * capacity, heads * dim);
         } else {
-            auto fn = len >= 384 ? qwen36_gqa_decode_bf16_parallel_with_workspace
-                                 : qwen36_gqa_decode_bf16_serial_with_workspace;
+            auto fn = len_row >= 384 ? qwen36_gqa_decode_bf16_parallel_with_workspace
+                                     : qwen36_gqa_decode_bf16_serial_with_workspace;
             rc = fn(bf(t[0]) + row * heads * dim, bf(t[1]), bf(t[2]), indices,
                     bf_out(t[6]) + row * heads * dim,
-                    static_cast<float *>(t[7].data_ptr()), len, slots, heads, dim,
+                    static_cast<float *>(t[7].data_ptr()), len_row, slots, heads, dim,
                     static_cast<float>(std::get<double>(s[0])),
                     static_cast<float *>(t[7].data_ptr()) + heads * capacity, heads * dim);
         }

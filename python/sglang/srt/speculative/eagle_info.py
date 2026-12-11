@@ -80,6 +80,23 @@ def _pack_id_sets(seqs, device):
     return flat, off
 
 
+# kunpeng verify 长度元数据的常数步偏移 [1..draft_token_num]：
+# 只作为 `seq_lens[:, None] + offset` 的只读操作数，跨迭代缓存复用，
+# 免去每次 verify 的 arange kernel。
+_KUNPENG_VERIFY_OFFSET_CACHE: dict = {}
+
+
+def _kunpeng_verify_step_offset(draft_token_num: int, dtype, device) -> torch.Tensor:
+    key = (draft_token_num, dtype, str(device))
+    t = _KUNPENG_VERIFY_OFFSET_CACHE.get(key)
+    if t is None:
+        t = torch.arange(
+            1, draft_token_num + 1, dtype=dtype, device=device
+        ).unsqueeze(0)
+        _KUNPENG_VERIFY_OFFSET_CACHE[key] = t
+    return t
+
+
 @dataclass
 class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
     draft_token: torch.Tensor
@@ -232,12 +249,9 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
             )
             self._kunpeng_verify_lengths = (
                 batch.seq_lens[:, None]
-                + torch.arange(
-                    1,
-                    self.draft_token_num + 1,
-                    dtype=batch.seq_lens.dtype,
-                    device=batch.seq_lens.device,
-                )[None, :]
+                + _kunpeng_verify_step_offset(
+                    self.draft_token_num, batch.seq_lens.dtype, batch.seq_lens.device
+                )
             ).reshape(-1)
 
         if get_global_server_args().enable_mamba_extra_buffer():

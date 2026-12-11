@@ -921,6 +921,17 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         if self.attn_output_gate:
             if use_native_batch and forward_batch.forward_mode.is_decode():
                 attn_output = apply_gqa_output_gate(attn_output, gate, forward_batch)
+            elif _use_kunpeng_qwen and get_bool_env_var(
+                "SGLANG_KUNPENG_SIGMOID_MUL_QUANT", "false"
+            ):
+                # 非图捕获路径三合一：sigmoid(gate)·attn_output → per-row INT8
+                # quant 一次派发（原 tensor_unary(4)+tensor_binary(1)+o_proj 内
+                # quant 三节点）。覆盖 verify/extend 与非 native-batch decode；
+                # native-batch decode 走上方 apply_gqa_output_gate 分支。
+                # o_proj 为 w8a8（attn_quant_config 同 qkv_proj），经 scheme 预量化
+                # 直通消费 (I8, F32 scale) tuple，逐位等价（ATen out kernels +
+                # kutacc::quant）。
+                attn_output = ops.sigmoid_mul_quant_kunpeng(attn_output, gate)
             else:
                 gate = ops.tensor_unary(gate, 4) if _use_kunpeng_qwen else torch.sigmoid(gate)
                 attn_output = ops.tensor_binary(attn_output, gate, 1) if _use_kunpeng_qwen else attn_output * gate

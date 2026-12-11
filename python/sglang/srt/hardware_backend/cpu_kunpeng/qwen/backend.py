@@ -44,8 +44,9 @@ def initialize():
             f"[QwenRegisteredGraph] boxed ATen bridge unavailable: {exc}",
             flush=True,
         )
-    from ..activation_ops import register_sigmoid_mul_bf16
+    from ..activation_ops import register_sigmoid_mul_bf16, register_sigmoid_mul_quant
     register_sigmoid_mul_bf16()
+    register_sigmoid_mul_quant()
     from .layout import register_projection_split
     register_projection_split(common_ops.__file__)
     lib.qwen36_gdn_prefill_with_workspace.restype = ctypes.c_int

@@ -31,6 +31,14 @@ extern "C" int qwen36_gqa_decode_dense_bf16_with_workspace(
     const uint16_t *, const uint16_t *, const uint16_t *, const int32_t *, uint16_t *, float *,
     int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, float, float *, int64_t);
 
+// Opt-in split-KV (flash-decoding) driver over libkunpeng_llm SME; see
+// qwen36_gqa_splitkv.cpp.  Nonzero return = fall back to the legacy path.
+extern "C" int qwen36_gqa_decode_splitkv_bf16(const uint16_t *, const uint16_t *,
+                                              const uint16_t *, const int32_t *,
+                                              const int32_t *, const int32_t *,
+                                              uint16_t *, int64_t, int64_t,
+                                              int64_t, int64_t, int64_t, float);
+
 extern "C" int qwen36_gqa_decode_batch_with_workspace(
     const uint16_t *q, const uint16_t *k, const uint16_t *v, const int32_t *table,
     const int32_t *requests, const int32_t *lengths, uint16_t *output, float *scratch,
@@ -52,6 +60,13 @@ extern "C" int qwen36_gqa_decode_batch_with_workspace(
             if (indices[j] < 0 || indices[j] >= cache_tokens)
                 return 3;
     }
+    // Opt-in split-KV route (SGLANG_KUNPENG_GQA_SPLITKV=1, checked inside).
+    // Nonzero return = disabled / library missing / misaligned pages -> the
+    // legacy path below keeps the reference numerics.
+    if (qwen36_gqa_decode_splitkv_bf16(q, k, v, table, requests, lengths, output,
+                                       batch, heads, capacity, cache_tokens,
+                                       request_slots, scale) == 0)
+        return 0;
     int status[32] = {};
     auto row_call = [&](int64_t row, bool serial) {
         auto fn = serial || lengths[row] < 384 ? qwen36_gqa_decode_bf16_serial_with_workspace

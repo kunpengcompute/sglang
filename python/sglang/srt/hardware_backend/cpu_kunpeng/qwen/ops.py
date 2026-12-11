@@ -72,6 +72,23 @@ def register_primitives():
     global _p2_gdn_head_route
     from sglang.srt.graph import register_op
 
+    # The split-KV GQA driver (qwen36_gqa_splitkv.cpp) dlopen-probes
+    # libkunpeng_llm.so: SGLANG_KUNPENG_LLM_SO first, then next to its own
+    # .so (<site-packages>/triton/_C/).  Production triton installs are
+    # regular site-packages, where the fallback resolves; editable installs
+    # need the explicit path derived from triton.__file__.
+    if "SGLANG_KUNPENG_LLM_SO" not in os.environ:
+        try:
+            import triton as _triton
+
+            cand = os.path.join(
+                os.path.dirname(_triton.__file__), "_C", "libkunpeng_llm.so"
+            )
+            if os.path.exists(cand):
+                os.environ["SGLANG_KUNPENG_LLM_SO"] = cand
+        except ImportError:
+            pass
+
     bridge = ctypes.CDLL(common_ops.__file__)
     gdn = norm = conv = gqa = layout = rope = bridge
     _libraries.append(bridge)
@@ -403,14 +420,86 @@ def register_primitives():
             ((q.shape[1] * (table.shape[1] + q.shape[2]),), torch.float32),
         ]
 
+    # Persistent eager-path workspaces keyed by (rows, heads, dim, cap,
+    # kv_tokens); the scheduler thread is the only caller, so a plain dict
+    # is safe.
+    _gqa_eager_ws = {}
+
     def gqa_eager(q, k, v, table, requests, lengths, scale):
         output = torch.empty_like(q)
+        rows, heads, dim = q.shape
+        cap = table.shape[1]
+        # Fast path (eager fallback only; capture/replay is unaffected): the
+        # kernel takes raw pointers, so contiguous bf16/int32 inputs need no
+        # tensor views — index the table by pointer arithmetic and reuse a
+        # persistent per-shape workspace instead of allocating per call.  The
+        # cached scratch is held by this registry, so the allocator can never
+        # hand out overlapping memory (no alias check needed) and callers
+        # discard it (`output, _ = op(...)`).  Any unexpected input shape or
+        # dtype falls back to the guarded slow path below.  The domain guard
+        # mirrors the upstream dense/non-dense split (dim==256, kv_heads==1,
+        # heads in (2,6)) so every other shape keeps upstream numerics.
+        if (
+            dim == 256
+            and k.shape[1] == 1
+            and heads in (2, 6)
+            and q.dtype is torch.bfloat16
+            and k.dtype is torch.bfloat16
+            and v.dtype is torch.bfloat16
+            and table.dtype is torch.int32
+            and requests.dtype is torch.int32
+            and lengths.dtype is torch.int32
+            and q.is_contiguous()
+            and k.is_contiguous()
+            and v.is_contiguous()
+            and table.is_contiguous()
+            and requests.is_contiguous()
+            and lengths.is_contiguous()
+            and q.device.type == "cpu"
+        ):
+            # Workspace size depends only on (heads, cap); kv length varies
+            # every decode step and MUST NOT be part of the key, or the cache
+            # grows one persistent tensor per distinct kv_tokens (unbounded).
+            key = (rows, heads, dim, cap)
+            ws = _gqa_eager_ws.get(key)
+            if ws is None:
+                ws = torch.empty(heads * (cap + 256), dtype=torch.float32)
+                _gqa_eager_ws[key] = ws
+            scratch_p = ws.data_ptr()
+            q_p, k_p, v_p = q.data_ptr(), k.data_ptr(), v.data_ptr()
+            t_p, o_p = table.data_ptr(), output.data_ptr()
+            kv_tokens = k.shape[0]
+            row_q = heads * dim * 2
+            for row in range(rows):
+                req = int(requests[row])
+                length = int(lengths[row])
+                fn = (
+                    gqa.qwen36_gqa_decode_bf16_parallel_with_workspace
+                    if length >= 384
+                    else gqa.qwen36_gqa_decode_bf16_serial_with_workspace
+                )
+                rc = fn(
+                    q_p + row * row_q,
+                    k_p,
+                    v_p,
+                    t_p + req * cap * 4,
+                    o_p + row * row_q,
+                    scratch_p,
+                    length,
+                    kv_tokens,
+                    heads,
+                    dim,
+                    scale,
+                    scratch_p + heads * cap * 4,
+                    heads * 256,
+                )
+                if rc:
+                    raise RuntimeError(f"GQA eager failed {rc}")
+            return output, ws
         heads, dim, kv_heads = q.shape[1], q.shape[2], k.shape[1]
         assert q.shape[2] == k.shape[2] == v.shape[2]
         assert k.shape[1] == v.shape[1] == kv_heads
-        scratch = torch.empty(
-            heads * (table.shape[1] + dim), dtype=torch.float32
-        )
+        scratch = torch.empty(heads * (table.shape[1] + dim), dtype=torch.float32)
         validate_workspace(scratch, (q, k, v, table, requests, lengths, output))
         dense = not (dim == 256 and kv_heads == 1 and heads in (2, 6))
         pv_offset = heads * table.shape[1] * 4
