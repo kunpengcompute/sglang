@@ -283,19 +283,50 @@ void set_index_k_fp8_buffer_kunpeng(at::Tensor kv_buffer, at::Tensor k_scale_buf
     if (!loc_is_int) {
         TORCH_CHECK(loc.scalar_type() == at::kLong, "loc must be int32 or int64");
     }
-    kutacc::parallel_for(0, tokens, 1, [&](int64_t start, int64_t end) {
+
+    // Count the rows this call actually writes. A CP owner-only write masks
+    // foreign blocks to -1, so a step can own nothing at all: bail out before
+    // paying the thread-pool handshake, and size the parallel split by the
+    // real work instead of the raw token count.
+    int64_t valid_rows = 0;
+    if (loc_is_int) {
+        const int32_t *idx = loc.data_ptr<int32_t>();
+        for (int64_t i = 0; i < tokens; ++i) {
+            valid_rows += (idx[i] >= 0) ? 1 : 0;
+        }
+    } else {
+        const int64_t *idx = loc.data_ptr<int64_t>();
+        for (int64_t i = 0; i < tokens; ++i) {
+            valid_rows += (idx[i] >= 0) ? 1 : 0;
+        }
+    }
+    if (valid_rows == 0) {
+        return;
+    }
+
+    auto quant_range = [&](int64_t begin, int64_t end) {
         if (loc_is_int) {
             const int32_t *idx = loc.data_ptr<int32_t>();
-            for (int64_t i = start; i < end; ++i) {
+            for (int64_t i = begin; i < end; ++i) {
                 if (idx[i] < 0) continue;
                 quant_row(idx[i], i);
             }
         } else {
             const int64_t *idx = loc.data_ptr<int64_t>();
-            for (int64_t i = start; i < end; ++i) {
+            for (int64_t i = begin; i < end; ++i) {
                 if (idx[i] < 0) continue;
                 quant_row(idx[i], i);
             }
         }
-    });
+    };
+
+    // Small writes stay serial to avoid the launch handshake (same rule as
+    // set_kv_buffer_kunpeng); the threshold counts the rows actually written.
+    const int64_t workers = static_cast<int64_t>(kutacc::get_thread_num());
+    if (workers > 1 && valid_rows >= 64) {
+        const int64_t grain = (tokens + workers - 1) / workers;
+        kutacc::parallel_for(0, tokens, grain, quant_range);
+    } else {
+        quant_range(0, tokens);
+    }
 }
