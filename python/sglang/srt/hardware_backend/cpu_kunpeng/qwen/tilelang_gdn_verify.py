@@ -35,6 +35,8 @@ import torch
 import tilelang
 import tilelang.language as T
 
+from .tilelang_common import precompile_jobs
+
 _PASS_CONFIGS = {
     tilelang.PassConfigKey.TL_ASCEND_AUTO_SYNC: False,
     tilelang.PassConfigKey.TL_ASCEND_MEMORY_PLANNING: False,
@@ -417,7 +419,7 @@ def mark_failed(batch, exc, qk, v, ab, state, checkpoints):
 
 
 def precompile_batches(*, state, checkpoints, q_heads, v_heads, key_dim,
-                       value_dim, max_batch, jobs=_PRECOMPILE_JOBS, skip=()):
+                       value_dim, max_batch, jobs=None, skip=()):
     """Compile and register ``batch = 1..max_batch`` except ``skip``.
 
     Each shape is one thread pinned to a distinct logical CPU: a single compile
@@ -425,6 +427,9 @@ def precompile_batches(*, state, checkpoints, q_heads, v_heads, key_dim,
     from compiling different shapes concurrently. Threads exit when the pool is
     closed. Returns the sorted list of batch sizes that failed.
     """
+    # The shared env overrides the 608 default for every TileLang operator.
+    if jobs is None:
+        jobs = precompile_jobs(_PRECOMPILE_JOBS)
     wanted = [b for b in range(1, max_batch + 1) if b not in set(skip)]
     if not wanted:
         return []

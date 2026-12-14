@@ -26,6 +26,15 @@ padding tail of the output is zeroed by the Python eager wrapper here and by
 the C++ replay dispatch, which recomputes the live boundary from ``qsl`` on
 every execution (a Python-side slice would freeze the capture batch's boundary
 into the graph).
+
+Startup precompilation (``SGLANG_KUNPENG_TL_OP_PRECOMPILE=1``) builds the
+deployment's ``(tokens, seqs)`` set ahead of the first request.  With EXTEND
+power-of-two padding (the deployment default) every live row count is rounded
+to a bucket, so the buckets are exactly the reachable compile shapes;
+``precompile_gdn_prefill`` enumerates them (capped by ``max_running_requests``)
+and compiles/registers every kernel.  PP is deliberately not adapted: a PP
+launch raises ``NotImplementedError`` instead of silently leaving the first
+request to compile.
 """
 
 # NOTE: no `from __future__ import annotations` in this file (tilelang reads
@@ -36,10 +45,13 @@ import ctypes
 import fcntl
 import math
 import os
+import sys
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import lru_cache
 
 import torch
+from tqdm import tqdm
 
 import tilelang
 import tilelang.language as T
@@ -58,6 +70,10 @@ _registered = set()
 # reference C++ path for the rest of the process instead of recompiling (and
 # failing) on every request.
 _failed = set()
+
+# Set while the startup precompiler runs so 200+ cache-miss lines do not bury
+# the progress bar; the bar carries the hit/compiled counters instead.
+_precompiling = False
 
 
 def enabled() -> bool:
@@ -271,7 +287,7 @@ def _compiled(tokens, seqs, q_heads, v_heads, key_dim, value_dim, grain):
             lib = ctypes.CDLL(kernel.adapter.lib_generator.libpath)
         if not hasattr(lib, "call"):
             raise RuntimeError("TileLang GDN prefill library has no 'call' entry")
-    if not cache_hit:
+    if not cache_hit and not _precompiling:
         print(
             "[QwenPrefill] TL gdn_prefill tokens=%d seqs=%d hq=%d hv=%d "
             "dk=%d dv=%d grain=%d compiled in %.0f ms"
@@ -440,3 +456,354 @@ def register_tilelang_prefill(bridge, register_dispatch):
     register_op("qwen_gdn_prefill_tilelang", _shape, gdn_prefill)
     register_dispatch(bridge, "qwen_gdn_prefill_tilelang",
                       "qwen_graph_gdn_prefill_tilelang_dispatch")
+
+
+# ---------------------------------------------------------------------------
+# Startup precompile (SGLANG_KUNPENG_TL_OP_PRECOMPILE=1)
+# ---------------------------------------------------------------------------
+
+
+def _extend_pad_enabled() -> bool:
+    from sglang.srt.utils.common import is_kunpeng_extend_pad
+
+    return is_kunpeng_extend_pad()
+
+
+def _padded_buckets(chunk: int) -> list:
+    """Every EXTEND row count the padding policy can produce, deduplicated.
+
+    The deployment runs with power-of-two padding, so a live count in
+    ``1..chunk`` is rounded to a bucket; reusing ``padded_tokens`` keeps these
+    values identical to what ``pad_extend_tokens`` writes at runtime.
+    """
+    from sglang.srt.hardware_backend.cpu_kunpeng.attention.kunpeng_hybrid_backend import (
+        padded_tokens,
+    )
+
+    return sorted({int(padded_tokens(n, cap=chunk)) for n in range(1, chunk + 1)})
+
+
+def _explicit_tokens(raw: str) -> list:
+    tokens = []
+    for item in (raw or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        try:
+            token = int(item)
+        except ValueError:
+            token = 0
+        if token < 1:
+            raise ValueError(
+                "SGLANG_KUNPENG_GDN_PREFILL_TILELANG_PRECOMPILE_TOKENS must be "
+                "a comma-separated list of positive ints, got %r" % (raw,)
+            )
+        tokens.append(token)
+    return sorted(set(tokens))
+
+
+def prefill_shapes(chunk: int, max_seqs: int, explicit_tokens=()) -> list:
+    """``(tokens, seqs)`` compile keys reachable with this deployment.
+
+    ``tokens`` is the padded row count (the kernel is compiled for the tensor
+    rows and walks the live interval from ``qsl``) and ``seqs`` is the EXTEND
+    batch size.  A bucket narrower than ``max_seqs`` can only carry that many
+    requests, hence the triangular prune.
+    """
+    chunk = int(chunk)
+    max_seqs = max(1, int(max_seqs))
+    if chunk < 1:
+        return []
+    if explicit_tokens:
+        tokens = sorted({int(token) for token in explicit_tokens})
+        if any(token < 1 or token > chunk for token in tokens):
+            raise ValueError(
+                "precompile tokens %s must be within 1..%d" % (tokens, chunk)
+            )
+    elif _extend_pad_enabled():
+        tokens = _padded_buckets(chunk)
+    else:
+        # Without EXTEND padding only the full chunk is predictable; shorter
+        # tails keep the lazy compile path on first use.
+        tokens = [chunk]
+    return [
+        (token, seqs)
+        for token in tokens
+        for seqs in range(1, min(max_seqs, token) + 1)
+    ]
+
+
+def _precompile_shapes(shapes, geometry, jobs):
+    """Compile and register every shape; returns the failed ``(tokens, seqs)``."""
+    hq, hv, dk, dv, grain = geometry
+    max_tokens = max(token for token, _ in shapes)
+    max_seqs = max(seqs for _, seqs in shapes)
+    dtype = torch.bfloat16
+    # Only shapes and dtypes reach the compiler; contents are never read, so
+    # one max-sized stub set is sliced per shape and no kernel is executed.
+    q = torch.empty((max_tokens, hq, dk), dtype=dtype)
+    k = torch.empty_like(q)
+    v = torch.empty((max_tokens, hv, dv), dtype=dtype)
+    g = torch.empty((max_tokens, hv), dtype=torch.float32)
+    beta = torch.empty((max_tokens, hv), dtype=torch.float32)
+    state = torch.empty((max_seqs, hv, dk, dv), dtype=torch.float32)
+    qsl = torch.zeros((max_seqs + 1,), dtype=torch.int32)
+
+    try:
+        allowed = sorted(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        allowed = []
+    if not allowed:
+        allowed = list(range(max(1, os.cpu_count() or 1)))
+    workers = max(1, min(int(jobs), len(shapes), len(allowed)))
+    bind_error = []
+
+    def _compile_one(tokens, seqs, cpu):
+        try:
+            os.sched_setaffinity(0, {cpu})
+        except OSError as exc:
+            # Usually the container cpuset is narrower than the node; report
+            # once and keep compiling instead of failing the shape.
+            if not bind_error:
+                bind_error.append(exc)
+                print(
+                    "[QwenPrefill] precompile cannot bind cpu %d: %s"
+                    % (cpu, exc),
+                    flush=True,
+                )
+        t0 = time.perf_counter()
+        try:
+            _, cache_hit, _ = prepare(
+                q[:tokens], k[:tokens], v[:tokens],
+                g[:tokens], beta[:tokens],
+                state[:seqs], qsl[:seqs + 1], grain,
+            )
+        except Exception as exc:  # reported by mark_failed, degraded at runtime
+            mark_failed(
+                q[:tokens], k[:tokens], v[:tokens],
+                g[:tokens], beta[:tokens],
+                state[:seqs], qsl[:seqs + 1], grain, exc,
+            )
+            return (tokens, seqs), None, (time.perf_counter() - t0) * 1e3
+        return (tokens, seqs), cache_hit, (time.perf_counter() - t0) * 1e3
+
+    global _precompiling
+    hits = compiles = 0
+    failures = []
+    started = time.perf_counter()
+    _precompiling = True
+    # Always draw: the deployment redirects stdout to a log file (non-TTY);
+    # tqdm still renders there when the log is followed with `tail -f`.
+    bar = tqdm(
+        total=len(shapes),
+        desc="[QwenPrefill] TL gdn_prefill",
+        unit="shape",
+        dynamic_ncols=True,
+        mininterval=1.0,
+        disable=False,
+        file=sys.stdout,
+    )
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [
+                pool.submit(
+                    _compile_one, tokens, seqs, allowed[i % len(allowed)]
+                )
+                for i, (tokens, seqs) in enumerate(shapes)
+            ]
+            for future in as_completed(futures):
+                shape, cache_hit, elapsed_ms = future.result()
+                if cache_hit is None:
+                    failures.append(shape)
+                elif cache_hit:
+                    hits += 1
+                else:
+                    compiles += 1
+                bar.set_postfix(
+                    hit=hits, compiled=compiles,
+                    last="%.0fms" % elapsed_ms, refresh=False,
+                )
+                bar.update(1)
+    finally:
+        _precompiling = False
+        bar.close()
+
+    failures.sort()
+    print(
+        "[QwenPrefill] precompile done: %d shapes (%d compiled, %d hit) in "
+        "%.1fs, workers=%d, failed=%s"
+        % (
+            len(shapes), compiles, hits, time.perf_counter() - started,
+            workers, failures,
+        ),
+        flush=True,
+    )
+    return failures
+
+
+def precompile_gdn_prefill(runner) -> None:
+    """Compile the deployment's gdn_prefill shapes before the first request.
+
+    Called once per scheduler process after ``init_memory_pool()`` (the mamba
+    pool and ``max_running_requests`` are final by then).  Only one rank per
+    node compiles: it builds every shape into the node-local TileLang cache,
+    and every rank meets at the TP-group barrier so a long compile cannot
+    desynchronize a later collective.  Other ranks register a shape lazily on
+    first use, which is a local disk-cache hit.
+
+    PP is intentionally not adapted: this operator targets the Qwen
+    small-model deployments (PP1, at most PD).  A PP launch raises instead of
+    silently leaving the first request to compile.
+    """
+    if not enabled():
+        return
+    server_args = runner.server_args
+    if server_args.disaggregation_mode == "decode":
+        # The operator only runs on the prefill / mixed instance.
+        return
+    if runner.is_draft_worker:
+        return  # the target runner in the same process compiles
+    if int(server_args.pp_size) != 1:
+        raise NotImplementedError(
+            "SGLANG_KUNPENG_GDN_PREFILL_TILELANG precompile does not support PP "
+            "(pp_size=%d); PP is not adapted for this operator. Run with PP1 "
+            "or set SGLANG_KUNPENG_TL_OP_PRECOMPILE=0."
+            % int(server_args.pp_size)
+        )
+
+    from .capabilities import get_capabilities
+    from .tilelang_common import (
+        affinity_cpu_count,
+        first_gdn_layer,
+        precompile_jobs,
+    )
+
+    gdn = first_gdn_layer(runner.model)
+    if gdn is None:
+        print(
+            "[QwenPrefill] precompile skipped: no GDN layer on this rank",
+            flush=True,
+        )
+        return
+    pool = getattr(
+        getattr(getattr(runner, "req_to_token_pool", None), "mamba_pool", None),
+        "mamba_cache",
+        None,
+    )
+    if pool is None or getattr(pool, "temporal", None) is None:
+        print(
+            "[QwenPrefill] precompile skipped: mamba state pool unavailable",
+            flush=True,
+        )
+        return
+    state = pool.temporal[0]
+    hv = int(state.shape[1])
+    dk = int(state.shape[2])
+    dv = int(state.shape[3])
+    hq = int(gdn.num_q_heads)
+    grain = 32
+    if hq <= 0 or hv % hq or dv % grain:
+        print(
+            "[QwenPrefill] precompile skipped: unsupported geometry "
+            "hq=%d hv=%d dk=%d dv=%d grain=%d" % (hq, hv, dk, dv, grain),
+            flush=True,
+        )
+        return
+
+    cap = int(get_capabilities().prefill_max_tokens)
+    chunk = server_args.chunked_prefill_size
+    if chunk is None or int(chunk) <= 0:
+        chunk = server_args.max_prefill_tokens
+    chunk = min(int(chunk), cap)
+    max_seqs = min(int(runner.max_running_requests), chunk)
+
+    raw_seqs = os.environ.get(
+        "SGLANG_KUNPENG_GDN_PREFILL_TILELANG_PRECOMPILE_SEQS", ""
+    ).strip()
+    if raw_seqs:
+        try:
+            max_seqs = min(max_seqs, int(raw_seqs))
+        except ValueError:
+            max_seqs = 0
+        if max_seqs < 1:
+            raise ValueError(
+                "SGLANG_KUNPENG_GDN_PREFILL_TILELANG_PRECOMPILE_SEQS must be a "
+                "positive integer, got %r" % (raw_seqs,)
+            )
+    explicit = _explicit_tokens(
+        os.environ.get(
+            "SGLANG_KUNPENG_GDN_PREFILL_TILELANG_PRECOMPILE_TOKENS", ""
+        )
+    )
+    shapes = prefill_shapes(chunk, max_seqs, explicit)
+    if not shapes:
+        print("[QwenPrefill] precompile skipped: empty shape set", flush=True)
+        return
+    raw_shapes = os.environ.get(
+        "SGLANG_KUNPENG_GDN_PREFILL_TILELANG_PRECOMPILE_MAX_SHAPES", "512"
+    ).strip()
+    try:
+        max_shapes = int(raw_shapes)
+    except ValueError:
+        max_shapes = 0
+    if max_shapes < 1:
+        raise ValueError(
+            "SGLANG_KUNPENG_GDN_PREFILL_TILELANG_PRECOMPILE_MAX_SHAPES must be "
+            "a positive integer, got %r" % (raw_shapes,)
+        )
+    if len(shapes) > max_shapes:
+        raise ValueError(
+            "gdn_prefill precompile would build %d shapes, above "
+            "SGLANG_KUNPENG_GDN_PREFILL_TILELANG_PRECOMPILE_MAX_SHAPES=%d; "
+            "narrow ..._PRECOMPILE_TOKENS/_SEQS or raise the cap"
+            % (len(shapes), max_shapes)
+        )
+
+    import torch.distributed as dist
+
+    from sglang.srt.distributed.parallel_state import get_tp_group
+    from sglang.srt.hardware_backend.cpu_kunpeng.distributed import rank_layout
+
+    pp_size = int(server_args.pp_size)
+    rin_in_node = rank_layout.compute_rin_in_node(
+        int(getattr(runner, "pp_rank", 0)),
+        int(getattr(runner, "tp_rank", 0)),
+        pp_size,
+    )
+    jobs = precompile_jobs(affinity_cpu_count())
+    if rin_in_node == 0:
+        pad_on = _extend_pad_enabled()
+        token_desc = explicit if explicit else (
+            "buckets" if pad_on else [chunk]
+        )
+        print(
+            "[QwenPrefill] precompile start: tp_rank=%d rin_in_node=%d "
+            "chunk=%d seqs=1..%d shapes=%d hq=%d hv=%d dk=%d dv=%d grain=%d "
+            "jobs=%d padding=%s tokens=%s"
+            % (
+                int(getattr(runner, "tp_rank", 0)), rin_in_node, chunk,
+                max_seqs, len(shapes), hq, hv, dk, dv, grain, jobs,
+                "on" if pad_on else "off", token_desc,
+            ),
+            flush=True,
+        )
+
+    tp_group = get_tp_group()
+    failure = None
+    if rin_in_node == 0:
+        try:
+            failures = _precompile_shapes(
+                shapes, (hq, hv, dk, dv, grain), jobs
+            )
+            if len(failures) == len(shapes):
+                failure = (
+                    "gdn_prefill precompile failed for all %d shapes"
+                    % len(shapes)
+                )
+        except BaseException as exc:
+            failure = "gdn_prefill precompile crashed: %r" % (exc,)
+    # Barrier first: a failed node warmer must not strand its peers on a later
+    # collective before the failure takes the process down.
+    dist.barrier(group=tp_group.cpu_group)
+    if failure is not None:
+        raise RuntimeError(failure)

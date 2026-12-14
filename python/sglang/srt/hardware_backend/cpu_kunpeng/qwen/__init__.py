@@ -72,6 +72,8 @@ def precompile_ops(model_runner):
     """
     if not enabled():
         return
+    from .tilelang_gdn_prefill import precompile_gdn_prefill
     from .tilelang_gdn_verify import precompile_gdn_verify
 
     precompile_gdn_verify(model_runner)
+    precompile_gdn_prefill(model_runner)
