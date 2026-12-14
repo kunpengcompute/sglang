@@ -296,6 +296,42 @@ class DecodeRequest:
         return self.req.priority
 
 
+def _owner_filter_state_pages(state_indices: np.ndarray, tp_rank: int) -> np.ndarray:
+    """Map GLOBAL index-K page numbers to this rank's PRIVATE shard pages.
+
+    With private index-K sharding (``SGLANG_KUNPENG_INDEXER_SLICE_GROUP``) every
+    rank keeps only the pages it owns -- ``owner(page) = page % N`` -- in a
+    1/N-sized buffer, while ``req_to_token`` still holds the GLOBAL slot space
+    (the ownership is a stateless bijection, see
+    ``hardware_backend/cpu_kunpeng/index_k_shard.py``). The PD transfer
+    addresses the destination with page indices, so the global page number has
+    to become the LOCAL page number ``page // N`` for the pages this rank owns.
+
+    Pages owned by another rank become ``-1``: the sender drops those entries
+    (``_send_kvcache_generic`` filters ``dst_data_indices >= 0`` on BOTH sides),
+    so only the owner's pages cross the wire -- 1/N of a full copy.
+
+    The length is preserved on purpose: the sender aligns prefill/decode state
+    index arrays by LENGTH, so the ``-1`` placeholders must NOT be compacted
+    here.
+
+    ``tp_rank`` is the global TP rank, i.e. the same rank
+    ``index_k_shard.slice_group_rank`` derives from ``model_runner.tp_rank``.
+    """
+    from sglang.srt.hardware_backend.cpu_kunpeng.index_k_shard import (
+        get_slice_group,
+    )
+
+    group_size = get_slice_group()
+    if group_size <= 0:
+        return state_indices
+
+    rank = int(tp_rank) % group_size
+    pages = state_indices.astype(np.int64, copy=False)
+    owned = (pages >= 0) & ((pages % group_size) == rank)
+    return np.where(owned, pages // group_size, -1).astype(np.int32)
+
+
 class DecodePreallocQueue:
     """
     Store the requests that are preallocating.
@@ -1140,6 +1176,9 @@ class DecodePreallocQueue:
                 # Indexer lives on device pool; always use device page_size
                 device_page_size = self.token_to_kv_pool.page_size
                 state_indices = kv_to_page_indices(state_indices, device_page_size)
+                # Private index-K shard: global page -> this rank's local page,
+                # -1 for pages another rank owns (dropped by the sender).
+                state_indices = _owner_filter_state_pages(state_indices, self.tp_rank)
             else:
                 state_indices = None
 

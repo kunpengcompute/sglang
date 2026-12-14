@@ -85,6 +85,7 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
         shared_pool_requests=None,
         index_k_direct_layers=None,
         index_k_leading_direct_layers=None,
+        index_k_slice_request=None,
     ):
         # --- shared pools (SGLANG_KUNPENG_KV_SHARE_GROUP /
         #     SGLANG_KUNPENG_INDEXER_SHARE_GROUP = 4/8/16; 0/1 = no sharing) --
@@ -99,6 +100,20 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
         self._shared_pool_requests = shared_pool_requests
         self._shared_kv_storage = None
         self._shared_indexer_storage = None
+        # SGLANG_KUNPENG_INDEXER_SLICE_GROUP>1: this rank keeps only its own 1/N
+        # of the index-K rows in a private MPOL_BIND-ed segment. Mutually
+        # exclusive with a shared
+        # index-K segment; the request builder already rejects that combination.
+        self._index_k_slice_request = index_k_slice_request
+        self._index_k_shard_storage = None
+        assert not (
+            index_k_slice_request is not None
+            and shared_pool_requests is not None
+            and getattr(shared_pool_requests, "indexer", None) is not None
+        ), (
+            "SGLANG_KUNPENG_INDEXER_SLICE_GROUP>1 cannot be combined with a "
+            "shared index-K segment (SGLANG_KUNPENG_INDEXER_SHARE_GROUP>1)"
+        )
         self.index_head_dim = index_head_dim
         # Absolute layer ids whose index-K cache is read/written directly in
         # DDR (no HBM swap mirror). Empty by default -> legacy behaviour.
@@ -186,6 +201,36 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
                     "index-K segment to carry the scale region -- every rank "
                     "of the share group must run with the same flag "
                     f"(layers missing scales: {missing})"
+                )
+        elif self._index_k_slice_request is not None:
+            # SGLANG_KUNPENG_INDEXER_SLICE_GROUP>1: NO private full-size
+            # allocation at all. This rank keeps only its own 1/N of the rows in
+            # a tmpfs segment MPOL_BIND-ed to its own NUMA node (tmpfs pages
+            # show up in /proc/self/numa_maps, which is what makes the placement
+            # verifiable).
+            from sglang.srt.hardware_backend.cpu_kunpeng.index_k_shard import (
+                open_index_k_shard_storage,
+            )
+
+            shard = open_index_k_shard_storage(self._index_k_slice_request, self)
+            self._index_k_shard_storage = shard
+            self.index_k_buffer = list(shard.index_k_views)
+            self.index_k_scale_buffer = (
+                list(shard.index_k_scale_views)
+                if self.index_k_is_fp8
+                else [None] * len(self.index_k_buffer)
+            )
+            if self.index_k_is_fp8:
+                missing = [
+                    i
+                    for i, (code, scale) in enumerate(
+                        zip(self.index_k_buffer, self.index_k_scale_buffer)
+                    )
+                    if code is not None and scale is None
+                ]
+                assert not missing, (
+                    "SGLANG_KUNPENG_INDEXER_K_FP8=1 requires the index-K shard "
+                    f"to carry the scale region (layers missing scales: {missing})"
                 )
         else:
             with self.memory_saver_adapter.region(GPU_MEMORY_TYPE_KV_CACHE):
@@ -285,6 +330,15 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
                 "segment stays alive for the rest of the group",
                 self._shared_indexer_storage.layout.name,
             )
+        if self._index_k_shard_storage is not None:
+            # Private shard: dropping the views is enough, the segment is
+            # unlinked by index_k_shard's atexit hook (it has no other users).
+            logger.info(
+                "[index-k-slice] dropped this rank's index-K views of %s",
+                self._index_k_shard_storage.name,
+            )
+            self.index_k_buffer = [None] * self.layer_num
+            self.index_k_scale_buffer = [None] * self.layer_num
         self._state_scratch = None
         self._state_scale_scratch = None
 
@@ -337,6 +391,29 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
         if loc.numel() != index_k.shape[0]:
             raise ValueError(
                 f"loc numel {loc.numel()} != index_k rows {index_k.shape[0]}"
+            )
+        if self._index_k_shard_storage is not None:
+            # T2 owner filter (SGLANG_KUNPENG_INDEXER_SLICE_GROUP>1): this rank
+            # stores ONLY the slots it owns, translated to its local row. Slots
+            # owned by another rank become -1, which the store kernels already
+            # skip -- the shape and dtype stay unchanged, so the write remains
+            # graph-capturable (compaction would change the shape). Padding
+            # (-1) stays -1 as well: a negative slot must never be attributed
+            # to a rank.
+            #
+            # This goes through a registered graph op on purpose: the MLA
+            # runner does not enable automatic ATen capture, so a plain-torch
+            # owner filter would run once at capture time, never be replayed,
+            # and its output storage would not even be a graph input (capture
+            # asserts on that).
+            from sglang.srt.graph import ops as kunpeng_ops
+
+            loc = kunpeng_ops.index_k_shard_write_locs_kunpeng(
+                loc,
+                self._index_k_shard_storage.group_size,
+                self.page_size,
+                self._index_k_shard_storage.rank,
+                profile_name="index_k_shard_write_locs_kunpeng@index_k_store",
             )
         from sglang.srt.graph import ops as kunpeng
         from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import (

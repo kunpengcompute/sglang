@@ -1589,6 +1589,183 @@ def _setup_paged_mqa_logits_topk_fp8_kunpeng():
     register_op('paged_mqa_logits_topk_fp8_kunpeng', shape_infer, eager_fn)
 
 
+def _setup_paged_mqa_logits_scores_kunpeng():
+    # Scores-only scoring of the distributed radix selection: writes the dense
+    # LOCAL score vector all_scores [T, C] fp32, the per-row valid length
+    # slot_counts [T] int32 and the round-0 histogram round0_hist [T, 256] int32
+    # (the padding columns are never written), and runs no selection.
+    # Direct-write.
+    def shape_infer(q, cur_kv_cache, weight, block_tables, seq_lens, cur_lens,
+                    all_scores, slot_counts, round0_hist, workspace, mode,
+                    row_start, row_rows, page_shard_pos_pages):
+        return []
+
+    def eager_fn(q, cur_kv_cache, weight, block_tables, seq_lens, cur_lens,
+                 all_scores, slot_counts, round0_hist, workspace, mode,
+                 row_start, row_rows, page_shard_pos_pages):
+        torch.ops.sgl_kernel.paged_mqa_logits_scores_kunpeng(
+            q, cur_kv_cache, weight, block_tables, seq_lens, cur_lens,
+            all_scores, slot_counts, round0_hist, workspace, mode, row_start,
+            row_rows, page_shard_pos_pages)
+        return None
+
+    register_op('paged_mqa_logits_scores_kunpeng', shape_infer, eager_fn)
+
+
+def _setup_paged_mqa_logits_scores_fp8_kunpeng():
+    # fp8 (e4m3 index-K cache + per-slot ue8m0 scale) variant of the op above.
+    def shape_infer(q, cur_kv_cache, k_scale, weight, block_tables, seq_lens,
+                    cur_lens, all_scores, slot_counts, round0_hist, workspace,
+                    mode, row_start, row_rows, page_shard_pos_pages):
+        return []
+
+    def eager_fn(q, cur_kv_cache, k_scale, weight, block_tables, seq_lens,
+                 cur_lens, all_scores, slot_counts, round0_hist, workspace,
+                 mode, row_start, row_rows, page_shard_pos_pages):
+        torch.ops.sgl_kernel.paged_mqa_logits_scores_fp8_kunpeng(
+            q, cur_kv_cache, k_scale, weight, block_tables, seq_lens, cur_lens,
+            all_scores, slot_counts, round0_hist, workspace, mode, row_start,
+            row_rows, page_shard_pos_pages)
+        return None
+
+    register_op('paged_mqa_logits_scores_fp8_kunpeng', shape_infer, eager_fn)
+
+
+def _setup_indexer_radix_select_kunpeng():
+    # Distributed radix selection over the local score vector. All five ops
+    # are direct-write on
+    # caller-allocated (capture-time, graph-pool) buffers, so they are replayed
+    # like every other registered op -- the MLA runner has no automatic ATen
+    # capture, so nothing here may be a plain torch op.
+
+    def _init_shape(topk, scoring_seq_lens, rows_per_seq, state, real_rows):
+        return []
+
+    def _init_eager(topk, scoring_seq_lens, rows_per_seq, state, real_rows):
+        torch.ops.sgl_kernel.indexer_radix_init_kunpeng(
+            topk, scoring_seq_lens, rows_per_seq, state, real_rows)
+        return None
+
+    register_op('indexer_radix_init_kunpeng', _init_shape, _init_eager)
+
+    def _hist_shape(scores, slot_counts, state, digit, hist):
+        return []
+
+    def _hist_eager(scores, slot_counts, state, digit, hist):
+        torch.ops.sgl_kernel.indexer_radix_hist_kunpeng(
+            scores, slot_counts, state, digit, hist)
+        return None
+
+    register_op('indexer_radix_hist_kunpeng', _hist_shape, _hist_eager)
+
+    def _select_shape(hist_gathered, num_ranks, topk, tie_cap, digit, gathered_rows,
+                      state, counts, flag):
+        return []
+
+    def _select_eager(hist_gathered, num_ranks, topk, tie_cap, digit, gathered_rows,
+                      state, counts, flag):
+        torch.ops.sgl_kernel.indexer_radix_select_kunpeng(
+            hist_gathered, num_ranks, topk, tie_cap, digit, gathered_rows,
+            state, counts, flag)
+        return None
+
+    register_op('indexer_radix_select_kunpeng', _select_shape, _select_eager)
+
+    def _emit_shape(scores, slot_counts, pos_pages, block_size, rows_per_seq,
+                    state, ids, ids_n, ties, ties_n):
+        return []
+
+    def _emit_eager(scores, slot_counts, pos_pages, block_size, rows_per_seq,
+                    state, ids, ids_n, ties, ties_n):
+        torch.ops.sgl_kernel.indexer_radix_emit_kunpeng(
+            scores, slot_counts, pos_pages, block_size, rows_per_seq, state,
+            ids, ids_n, ties, ties_n)
+        return None
+
+    register_op('indexer_radix_emit_kunpeng', _emit_shape, _emit_eager)
+
+    def _finish_shape(counts, state, topk, output, tie_buf):
+        return []
+
+    def _finish_eager(counts, state, topk, output, tie_buf):
+        torch.ops.sgl_kernel.indexer_radix_finish_kunpeng(
+            counts, state, topk, output, tie_buf)
+        return None
+
+    register_op('indexer_radix_finish_kunpeng', _finish_shape, _finish_eager)
+
+
+def _setup_shm_scatter_topk_kunpeng():
+    # Scatter of the selection's winners / tie candidates into EVERY rank's
+    # output / tie_buf. shm_fn marks both so capture upgrades them to the graph
+    # SHM pool and the replay writes straight into the peers' buffers.
+    def shape_infer(ids, ids_n, ties, ties_n, counts, state, topk, num_ranks,
+                    output, tie_buf):
+        return []
+
+    def eager_fn(ids, ids_n, ties, ties_n, counts, state, topk, num_ranks,
+                 output, tie_buf):
+        torch.ops.sgl_kernel.shm_scatter_topk_kunpeng(
+            ids, ids_n, ties, ties_n, counts, state, topk, num_ranks, output,
+            tie_buf)
+        return None
+
+    register_op('shm_scatter_topk_kunpeng', shape_infer, eager_fn,
+                # shm_fn is called with (tensor args, output tensors, scalar
+                # args) -- NOT in the op's signature order -- so output and
+                # tie_buf come before topk / num_ranks here. Getting this wrong
+                # silently upgrades nothing and the replay then takes the eager
+                # fallback, which dies with "Not enough shared memory".
+                shm_fn=lambda ids, ids_n, ties, ties_n, counts, state, output,
+                tie_buf, topk, num_ranks: [output, tie_buf])
+
+
+def _setup_shm_allgather_rows_kunpeng():
+    # Row-limited histogram all-gather: only the first rows[0] rows of every
+    # rank are transferred (the padded rows carry nothing), gathered rank-major
+    # with rows[0] rows per rank.
+    def shape_infer(input, output, rows):
+        return []  # in-place on output
+
+    def eager_fn(input, output, rows):
+        torch.ops.sgl_kernel.shm_allgather_rows_kunpeng(input, output, rows)
+        return None
+
+    register_op('shm_allgather_rows_kunpeng', shape_infer, eager_fn,
+                shm_fn=lambda input, output, rows: [input, output])
+
+
+def _setup_shm_allgather_if_kunpeng():
+    # Conditional all-gather: the flag is written by
+    # indexer_radix_select_kunpeng from the all-gathered histograms, so every
+    # rank holds the same value and the skip is collective.
+    def shape_infer(input, output, flag, rows):
+        return []  # in-place on output
+
+    def eager_fn(input, output, flag, rows):
+        torch.ops.sgl_kernel.shm_allgather_if_kunpeng(input, output, flag, rows)
+        return None
+
+    register_op('shm_allgather_if_kunpeng', shape_infer, eager_fn,
+                shm_fn=lambda input, output, flag, rows: [input, output])
+
+
+def _setup_index_k_shard_write_locs_kunpeng():
+    # Owner filter of the sharded index-K store: local row of the owned slots,
+    # -1 for every other slot; shape and dtype preserved. One output, allocated
+    # here in eager mode and by shape_infer under capture.
+    def shape_infer(loc, group_size, page_size, rank):
+        return [(loc.shape, loc.dtype)]
+
+    def eager_fn(loc, group_size, page_size, rank):
+        out = torch.empty(loc.shape, dtype=loc.dtype)
+        torch.ops.sgl_kernel.index_k_shard_write_locs_kunpeng(
+            loc, group_size, page_size, rank, out)
+        return out
+
+    register_op('index_k_shard_write_locs_kunpeng', shape_infer, eager_fn)
+
+
 def _setup_set_index_k_fp8_buffer_kunpeng():
     # DSA indexer store-side fp8 quantization: bf16 rows [T, D] -> e4m3 codes
     # scattered into the uint8 pool buffer at slots `loc` (loc < 0 skipped,
@@ -1950,6 +2127,13 @@ def setup():
     _setup_fake_indexer_topk_mtp_kunpeng()
     _setup_paged_mqa_logits_topk_kunpeng()
     _setup_paged_mqa_logits_topk_fp8_kunpeng()
+    _setup_paged_mqa_logits_scores_kunpeng()
+    _setup_paged_mqa_logits_scores_fp8_kunpeng()
+    _setup_indexer_radix_select_kunpeng()
+    _setup_shm_scatter_topk_kunpeng()
+    _setup_shm_allgather_rows_kunpeng()
+    _setup_shm_allgather_if_kunpeng()
+    _setup_index_k_shard_write_locs_kunpeng()
     _setup_set_index_k_fp8_buffer_kunpeng()
     _setup_batched_bgemm_kunpeng()
     _setup_batched_bgemm_inplace_kunpeng()

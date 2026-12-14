@@ -229,6 +229,77 @@ def _validate_cpu_indexer_input(
     return x, q_lora
 
 
+def _indexer_radix_select_buffers(meta, rows: int, topk: int, num_ranks: int, cap: int) -> dict:
+    """The forward's shared scratch set (see _alloc_indexer_radix_select_buffers).
+
+    Every indexer layer of one forward runs the same op sequence on the same
+    shapes, and a layer's scratch is dead by the time the next layer starts
+    (the collectives in between are barriers), so ONE set serves all layers
+    instead of 23x the graph-pool / SHM-pool memory. The set is dropped by
+    KunpengCpuBackend.init_forward_metadata, so every forward -- and every
+    capture -- allocates its own.
+    """
+    key = (rows, topk, num_ranks, cap)
+    bufs = getattr(meta, "_indexer_radix_select_bufs", None)
+    if bufs is None or bufs.get("_key") != key:
+        bufs = _alloc_indexer_radix_select_buffers(rows, topk, num_ranks, cap)
+        bufs["_key"] = key
+        meta._indexer_radix_select_bufs = bufs
+    return bufs
+
+
+def _alloc_indexer_radix_select_buffers(
+    rows: int,
+    topk: int,
+    num_ranks: int,
+    cap: int,
+) -> dict:
+    """Buffers of the distributed radix selection.
+
+    Allocated HERE, inside the captured forward, for the same reason as the
+    scorer output: a buffer allocated outside the capture is registered as a
+    graph INPUT (in_pool=false), plan_memory skips it, it stays in ordinary
+    memory and the collective ops fall into their eager fallbacks at replay.
+    The comm ops' shm_fn upgrades the buffers they share (hist / hist_g /
+    output / tie_buf) to the graph SHM pool.
+
+    cap is this rank's local score capacity (local pages x page size).
+    """
+    from sglang.srt.graph import ops as kunpeng
+
+    def alloc(numel, dtype, shape):
+        return kunpeng.alloc_buffer(numel, dtype=dtype).view(*shape)
+
+    return {
+        # this rank's complete local score vector; only the first
+        # slot_counts[t] columns of row t are written / read, the pool-sized
+        # padding is never touched
+        "scores": alloc(rows * cap, torch.float32, (rows, cap)),
+        # valid local slots per row, written by the scoring kernel
+        "slot_counts": alloc(rows, torch.int32, (rows,)),
+        # per-row threshold state: thr, need, cand, digits, sel_shift, done, total
+        "state": alloc(rows * 8, torch.int32, (rows, 8)),
+        "hist": alloc(rows * 256, torch.int32, (rows, 256)),
+        "hist_g": alloc(rows * 256 * num_ranks, torch.int32, (rows * num_ranks, 256)),
+        # per rank: (winners so far, ties under the final predicate)
+        "counts": alloc(rows * num_ranks * 2, torch.int32, (rows, num_ranks, 2)),
+        # 1 while a row still needs a round; identical on every rank
+        "flag": alloc(1, torch.int32, (1,)),
+        # leading rows that carry work (real sequences x rows per sequence);
+        # the histogram all-gather transfers only these
+        "real_rows": alloc(1, torch.int32, (1,)),
+        "ids": alloc(rows * topk, torch.int32, (rows, topk)),
+        "ids_n": alloc(rows, torch.int32, (rows,)),
+        "ties": alloc(rows * topk * 2, torch.int32, (rows, topk, 2)),
+        "ties_n": alloc(rows, torch.int32, (rows,)),
+        "tie_buf": alloc(
+            rows * num_ranks * topk * 2,
+            torch.int32,
+            (rows, num_ranks * topk, 2),
+        ),
+    }
+
+
 class Indexer(MultiPlatformOp):
     def __init__(
         self,
@@ -1335,6 +1406,15 @@ class Indexer(MultiPlatformOp):
         if seq_lens is None or cur_lens is None or block_tables is None:
             return None
 
+        # index-K page sharding: the
+        # pool is this rank's private 1/N, so the scorer must address the LOCAL
+        # page table; the kernel remaps the emitted ids back to global
+        # in-sequence positions through page_shard_pos_pages. None = shared
+        # pool (no sharding).
+        page_shard_pos_pages = getattr(meta, "indexer_page_shard_pos_pages", None)
+        if page_shard_pos_pages is not None:
+            block_tables = meta.indexer_block_table_local
+
         # Block-wise index-K swap: the scorer reads one of the two full-size
         # HBM mirrors (pool.get_index_k_buffer), whose pages 0..N-1 hold this
         # step's scored DDR pages, so use the DDR->HBM remapped page table
@@ -1351,8 +1431,12 @@ class Indexer(MultiPlatformOp):
         # as repeated generation once the input crosses the long-context /
         # chunked-prefill threshold. Both tables are registered as graph
         # inputs in kunpeng_graph_runner._build_graph_inputs.
+        #
+        # A shard pool has no DDR->HBM map at all (the backend refuses that
+        # combination), so the local table above always wins.
         if (
-            getattr(meta, "indexer_block_table_hbm", None) is not None
+            page_shard_pos_pages is None
+            and getattr(meta, "indexer_block_table_hbm", None) is not None
             and layer_id not in getattr(pool, "index_k_direct_layers", ())
         ):
             block_tables = meta.indexer_block_table_hbm
@@ -1387,7 +1471,46 @@ class Indexer(MultiPlatformOp):
         if T == 0:
             return output
 
+        # index-K page sharding: the
+        # selection scratch is allocated HERE, inside the capture, and NOT in
+        # init_forward_metadata. That is what makes it graph-POOL storage
+        # (plan_memory places it, the shm_fn of the collective ops upgrades the
+        # shared buffers to the graph SHM pool). A buffer allocated outside the
+        # capture is registered as a graph INPUT (in_pool=false), so
+        # plan_memory skips it, it stays in ordinary memory, is_shm_tensor() is
+        # false at replay, and the collective falls into its eager fallback --
+        # which then needs a fresh slab per replay from a pool the graph had
+        # already claimed in full ("Not enough shared memory"). Same reasoning
+        # as `output` above.
         page_size = pool.page_size
+        _shard_ranks = 0
+        _radix_bufs = None
+        if page_shard_pos_pages is not None:
+            # Distributed radix selection: the complete LOCAL score vector
+            # stays on this rank, the threshold
+            # comes from <= 4 rounds of 256-bin count summaries and only the
+            # selected ids are scattered. The scratch is allocated HERE, inside
+            # the capture, so it is graph-pool storage (see the note above).
+            _shard_ranks = get_attention_tp_size()
+            #
+            # C is the SHARD POOL's local capacity (capture-invariant), NOT this
+            # step's table width: the block table grows with the sequence
+            # length, so a buffer sized by the capture-time width is too narrow
+            # at replay ("all_scores is too narrow").
+            _shard_storage = getattr(pool, "_index_k_shard_storage", None)
+            if _shard_storage is not None:
+                _cap = int(_shard_storage.num_rows)
+            else:
+                _cap = int(pool.get_index_k_buffer(layer_id).shape[0])
+            _local_cap = int(page_shard_pos_pages.shape[1]) * page_size
+            assert _local_cap <= _cap, (
+                "the local page table is wider than the shard pool: "
+                f"{_local_cap} > {_cap} slots"
+            )
+            _radix_bufs = _indexer_radix_select_buffers(
+                meta, T, topk, _shard_ranks, _cap
+            )
+
         kv_paged = pool.get_index_k_buffer(layer_id).view(
             -1, page_size, self.head_dim
         )
@@ -1413,6 +1536,17 @@ class Indexer(MultiPlatformOp):
         is_prefill = forward_batch.forward_mode.is_extend_without_speculative()
         output_coord = 0 if is_prefill else 1
         sched_mode = 0 if is_prefill else 1
+        if page_shard_pos_pages is not None:
+            # A sharded scan must emit GLOBAL positions (kPosition): the local
+            # physical slot cannot be mapped back to a logical page, and the
+            # selection orders ties by (score, position). The kernel
+            # rejects kSlot, and the prefill consumer needs slots, so sharded
+            # prefill is not supported (the backend refuses it as well).
+            assert not is_prefill, (
+                "index-K page sharding does not support prefill scoring: the "
+                "prefill consumer needs global slot coordinates"
+            )
+            output_coord = 1
 
         # TP-sharded scoring window into the effective row stream (each
         # attn-TP rank scores only its own rows of the shared-shape
@@ -1423,7 +1557,51 @@ class Indexer(MultiPlatformOp):
         if row_start is None or row_rows is None:
             row_start, row_rows = 0, -1
 
-        if getattr(pool, "index_k_is_fp8", False):
+        if page_shard_pos_pages is not None:
+            # Scores-only scoring of the distributed radix selection: the dense
+            # LOCAL score vector [T, C], no selection. The selection ops below
+            # consume it.
+            if getattr(pool, "index_k_is_fp8", False):
+                k_scale = pool.get_index_k_scale_buffer(layer_id)
+                kunpeng.paged_mqa_logits_scores_fp8_kunpeng(
+                    q,
+                    kv_paged,
+                    k_scale,
+                    weights,
+                    block_tables,
+                    seq_lens,
+                    cur_lens,
+                    _radix_bufs["scores"],
+                    _radix_bufs["slot_counts"],
+                    _radix_bufs["hist"],
+                    workspace,
+                    sched_mode,
+                    row_start,
+                    row_rows,
+                    page_shard_pos_pages,
+                    profile_name=(
+                        "paged_mqa_logits_scores_fp8_kunpeng@indexer.score"
+                    ),
+                )
+            else:
+                kunpeng.paged_mqa_logits_scores_kunpeng(
+                    q,
+                    kv_paged,
+                    weights,
+                    block_tables,
+                    seq_lens,
+                    cur_lens,
+                    _radix_bufs["scores"],
+                    _radix_bufs["slot_counts"],
+                    _radix_bufs["hist"],
+                    workspace,
+                    sched_mode,
+                    row_start,
+                    row_rows,
+                    page_shard_pos_pages,
+                    profile_name="paged_mqa_logits_scores_kunpeng@indexer.score",
+                )
+        elif getattr(pool, "index_k_is_fp8", False):
             # FP8 (e4m3) index-K cache: the kutacc kernel decodes to bf16
             # (exact) and folds the per-slot ue8m0 scale (2^(b-127), decoded
             # from one byte) after the head sum, so the compute semantics
@@ -1445,6 +1623,7 @@ class Indexer(MultiPlatformOp):
                 sched_mode,
                 row_start,
                 row_rows,
+                profile_name="paged_mqa_logits_topk_fp8_kunpeng@indexer.score",
             )
         else:
             kunpeng.paged_mqa_logits_topk_kunpeng(
@@ -1461,15 +1640,125 @@ class Indexer(MultiPlatformOp):
                 sched_mode,
                 row_start,
                 row_rows,
+                profile_name="paged_mqa_logits_topk_kunpeng@indexer.score",
             )
-        if is_draft_extend:
+        if is_draft_extend and page_shard_pos_pages is None:
             # The pre-padded pad rows scored as garbage (q=0 -> all-tie ->
             # smallest valid positions, which no downstream filter can
             # reject); restore the all -1 pad-row contract right here at
-            # the producer, before any consumer sees the output.
+            # the producer, before any consumer sees the output. The sharded
+            # path writes the output last, so it fills after the selection.
             kunpeng.fill_mtp_pad_prefix_kunpeng(
                 output.view(bs, nv, topk), ext_lens, -1
             )
+        if page_shard_pos_pages is not None:
+            # Distributed radix selection:
+            # this rank scored only its own 1/N of every sequence and kept the
+            # complete local score vector. The global top-k comes from at most
+            # four 8-bit radix rounds on the ordered score key -- each round
+            # exchanges a 256-bin count per row -- followed by one local filter
+            # and one scatter of the selected ids into every rank's output.
+            # Exact by construction (same total order as the scoring kernel:
+            # score descending, ties by the smaller id), emitted in ascending
+            # id order like the unsharded kernel.
+            _b = _radix_bufs
+            _rows_per_seq = int(cur_lens[0])
+            assert T == seq_lens.shape[0] * _rows_per_seq, (
+                "radix selection expects uniform rows per sequence: "
+                f"{T} rows for {seq_lens.shape[0]} sequences of "
+                f"{_rows_per_seq} rows"
+            )
+            _tie_cap = int(envs.SGLANG_KUNPENG_INDEXER_RADIX_TIE_CAP.get())
+            kunpeng.indexer_radix_init_kunpeng(
+                topk,
+                seq_lens,
+                _rows_per_seq,
+                _b["state"],
+                _b["real_rows"],
+                profile_name="indexer_radix_init_kunpeng@indexer.radix",
+            )
+            for _digit in range(4):
+                if _digit != 0:
+                    # Round 0's histogram was fused into the scoring pass
+                    # (the scores are still in cache there); the standalone
+                    # histogram only runs for the later rounds.
+                    kunpeng.indexer_radix_hist_kunpeng(
+                        _b["scores"],
+                        _b["slot_counts"],
+                        _b["state"],
+                        _digit,
+                        _b["hist"],
+                        profile_name="indexer_radix_hist_kunpeng@indexer.radix",
+                    )
+                if _digit == 0:
+                    # Only the real rows are gathered (the padded ones carry
+                    # nothing); rank-major with real_rows rows per rank.
+                    kunpeng.shm_allgather_rows_kunpeng(
+                        _b["hist"],
+                        _b["hist_g"],
+                        _b["real_rows"],
+                        profile_name="shm_allgather_rows_kunpeng@indexer.radix",
+                    )
+                else:
+                    # The flag is identical on every rank (same histograms),
+                    # so skipping the round is collective.
+                    kunpeng.shm_allgather_if_kunpeng(
+                        _b["hist"],
+                        _b["hist_g"],
+                        _b["flag"],
+                        _b["real_rows"],
+                        profile_name="shm_allgather_if_kunpeng@indexer.radix",
+                    )
+                kunpeng.indexer_radix_select_kunpeng(
+                    _b["hist_g"],
+                    _shard_ranks,
+                    topk,
+                    _tie_cap,
+                    _digit,
+                    _b["real_rows"],
+                    _b["state"],
+                    _b["counts"],
+                    _b["flag"],
+                    profile_name="indexer_radix_select_kunpeng@indexer.radix",
+                )
+            kunpeng.indexer_radix_emit_kunpeng(
+                _b["scores"],
+                _b["slot_counts"],
+                page_shard_pos_pages,
+                page_size,
+                _rows_per_seq,
+                _b["state"],
+                _b["ids"],
+                _b["ids_n"],
+                _b["ties"],
+                _b["ties_n"],
+                profile_name="indexer_radix_emit_kunpeng@indexer.radix",
+            )
+            kunpeng.shm_scatter_topk_kunpeng(
+                _b["ids"],
+                _b["ids_n"],
+                _b["ties"],
+                _b["ties_n"],
+                _b["counts"],
+                _b["state"],
+                topk,
+                _shard_ranks,
+                output,
+                _b["tie_buf"],
+                profile_name="shm_scatter_topk_kunpeng@indexer.radix",
+            )
+            kunpeng.indexer_radix_finish_kunpeng(
+                _b["counts"],
+                _b["state"],
+                topk,
+                output,
+                _b["tie_buf"],
+                profile_name="indexer_radix_finish_kunpeng@indexer.radix",
+            )
+            if is_draft_extend:
+                kunpeng.fill_mtp_pad_prefix_kunpeng(
+                    output.view(bs, nv, topk), ext_lens, -1
+                )
         # Reshape the flat [T, topk] scorer output to the consumer
         # contract: [B, nv, topk] for TARGET_VERIFY / DRAFT_EXTEND (both
         # score uniform nv rows per sequence -- draft-extend's pad rows

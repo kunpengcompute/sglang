@@ -34,9 +34,18 @@ from sglang.srt.graph._capture import is_capturing
 from sglang.srt.hardware_backend.cpu_kunpeng.pp_perf import pp_span
 from sglang.srt.hardware_backend.cpu_kunpeng.allocator.kunpeng_hbw_allocator import *
 from sglang.srt.hardware_backend.cpu_kunpeng.index_k_cp import build_cp_layout
+from sglang.srt.hardware_backend.cpu_kunpeng.index_k_shard import (
+    build_shard_tables,
+    get_slice_group,
+    is_slice_enabled,
+    slice_group_rank,
+)
 from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import KunpengSwapManager
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
-from sglang.srt.layers.dp_attention import get_attention_tp_size
+from sglang.srt.layers.dp_attention import (
+    get_attention_tp_rank,
+    get_attention_tp_size,
+)
 from sglang.srt.layers.radix_attention import AttentionType, RadixAttention
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
 from sglang.srt.model_executor.model_runner import ModelRunner
@@ -364,6 +373,14 @@ class KunpengCpuMetadata:
         # input and consumed by the scoring kernel). None when block-wise
         # index-K swap is off / on a prefill or idle step.
         self.indexer_block_table_hbm: Optional[torch.Tensor] = None
+        # index-K page sharding: when the
+        # pool is this rank's private 1/N shard, the scorer must scan the LOCAL
+        # page table and remap the emitted ids to global in-sequence positions.
+        # Both are [B, max_blocks] int32, derived from indexer_block_table every
+        # decode step and registered as graph inputs next to it. None = no
+        # sharding (the scorer keeps the shared-pool semantics).
+        self.indexer_block_table_local: Optional[torch.Tensor] = None
+        self.indexer_page_shard_pos_pages: Optional[torch.Tensor] = None
 
         # Real-indexer TP-sharded SCORING window (kutacc
         # attention_schedule.row_start / row_rows) into the effective row
@@ -384,6 +401,17 @@ class KunpengCpuMetadata:
         # itself as the input anchor.)
         self.indexer_score_row_start: Optional[int] = None
         self.indexer_score_row_rows: Optional[int] = None
+
+        # index-K page sharding allocates its selection scratch (scores,
+        # histograms, ids, tie buffers) INSIDE the captured forward
+        # (nsa_indexer.forward_cpu), next to the scorer output, so it becomes
+        # graph-pool storage that the collective ops' shm_fn upgrades to the
+        # graph SHM pool. It is deliberately NOT a metadata buffer: a buffer
+        # allocated outside the capture is registered as a graph input
+        # (in_pool=false), plan_memory skips it, it stays in ordinary memory
+        # and every replay then falls into the collective's eager fallback,
+        # which dies with "Not enough shared memory" because the graph already
+        # claimed the pool. Only the two page tables below are per-step inputs.
 
         # Long-context decode CP metadata (sparse flash MLA over the local
         # 1/cp KV shard). Built once per decode step, reused across layers.
@@ -543,6 +571,31 @@ class KunpengCpuBackend(AttentionBackend):
         elif hasattr(self, "_decode_meta") and self._decode_meta is not None:
             torch.ops.sgl_kernel.flash_mla_meta_destroy_kunpeng(self._decode_meta)
 
+    def _real_sequence_count(self, forward_batch: ForwardBatch, batch: int, seqlen_q: int) -> int:
+        """Number of REAL sequences in this batch (the tail is DP / attn-TP padding).
+
+        ``num_token_non_padded_cpu`` is the real token count of this DP rank's
+        batch; the 920F path never rewrites it to an attn-TP-local count (see
+        the ``not _is_cpu_920f`` guard in ModelRunner._forward_raw). Decode
+        contributes one token per sequence, TARGET_VERIFY ``nv``. Draft-extend
+        is ragged, so count the sequences that accepted anything. A missing
+        field falls back to "everything is real", which only costs the skipped
+        work.
+        """
+        mode = forward_batch.forward_mode
+        if mode.is_draft_extend():
+            ext = forward_batch.extend_seq_lens
+            if ext is None:
+                return batch
+            return int((ext > 0).sum().item())
+        real_tokens = getattr(forward_batch, "num_token_non_padded_cpu", None)
+        if real_tokens is None:
+            tensor = getattr(forward_batch, "num_token_non_padded", None)
+            real_tokens = int(tensor.item()) if tensor is not None else None
+        if real_tokens is None or real_tokens <= 0:
+            return batch
+        return min(batch, max(1, int(real_tokens) // max(int(seqlen_q), 1)))
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         # Idle forwards carry no tokens: KV swap must be skipped entirely.
         self.swap_mgr.set_idle_forward(forward_batch.forward_mode.is_idle())
@@ -570,6 +623,12 @@ class KunpengCpuBackend(AttentionBackend):
         self.forward_metadata.indexer_cur_lens = None
         self.forward_metadata.indexer_block_table = None
         self.forward_metadata.indexer_block_table_hbm = None
+        self.forward_metadata.indexer_block_table_local = None
+        self.forward_metadata.indexer_page_shard_pos_pages = None
+        # Distributed radix selection scratch (nsa_indexer._indexer_radix_select_buffers):
+        # ONE set shared by every indexer layer of a forward, dropped here so
+        # each forward -- and each capture -- allocates its own.
+        self.forward_metadata._indexer_radix_select_bufs = None
         self.forward_metadata.indexer_score_row_start = None
         self.forward_metadata.indexer_score_row_rows = None
         self.forward_metadata.long_context_topk_length = None
@@ -871,6 +930,18 @@ class KunpengCpuBackend(AttentionBackend):
         # sparse_all_padding path skips the kernel. Built OUTSIDE the
         # capture region; Indexer.forward_cpu only reads these.
         if self._nsa_enabled and real_rows > 0:
+            # index-K page sharding is decode/verify only: the prefill scorer
+            # emits kSlot coordinates over the GLOBAL page space, which a shard
+            # pool cannot serve. Fail loudly instead of scanning
+            # 1/N of the pool with a global page table.
+            if is_slice_enabled():
+                raise RuntimeError(
+                    "index-K page sharding does not support prefill / extend "
+                    "scoring yet: the shard pool holds only this rank's 1/N of "
+                    "the pages and the prefill consumer needs global slot "
+                    "coordinates. Run the sharded pool on a decode-only "
+                    "instance"
+                )
             metadata.indexer_seq_lens = seq_lens
             metadata.indexer_cur_lens = ext.to(torch.int32)
             metadata.indexer_block_table = metadata.block_table
@@ -1064,6 +1135,20 @@ class KunpengCpuBackend(AttentionBackend):
                     metadata.indexer_seq_lens = (
                         seq_lens - (_share_step + 1)
                     ).clamp_(min=1)
+                # Distributed radix selection: the batch is padded to the attn-TP width, so only the first
+                # real sequences carry work. Zero the SCORING view of the padded
+                # ones: the kernel then scores nothing for them, their
+                # slot_counts are 0, the histograms stay empty and the output
+                # rows are all -1 (dsa_topk_slots_kunpeng turns those into its
+                # dummy pattern), so every op of the selection chain skips them.
+                if is_slice_enabled():
+                    real_seqs = self._real_sequence_count(
+                        forward_batch, int(seq_lens.shape[0]), seqlen_q
+                    )
+                    if real_seqs < int(seq_lens.shape[0]):
+                        view = metadata.indexer_seq_lens.clone()
+                        view[real_seqs:] = 0
+                        metadata.indexer_seq_lens = view
                 if forward_batch.forward_mode.is_draft_extend():
                     # The FULL extend_seq_lens (metadata's is
                     # all2all-sliced). Leave cur_lens unset (-> dense
@@ -1087,6 +1172,53 @@ class KunpengCpuBackend(AttentionBackend):
                         metadata.page_size,
                     )
                 )
+                # index-K page sharding:
+                # this rank holds only 1/N of every sequence's pages, so the
+                # scorer needs the LOCAL page table (phys // N of the owned
+                # logical pages) plus the global logical page of each local
+                # column. Derived from the SAME uncapped seq_lens as the block
+                # table, so a capped scoring view (MTP share) still covers every
+                # selectable position; pages past the causal window contribute
+                # nothing (kutacc compares gpage * page_size against visible).
+                if is_slice_enabled():
+                    # T4 all-gathers the per-rank candidates on the attention-TP
+                    # group, so the shard group must BE that group (same size,
+                    # same rank order); anything else would need a group-aware
+                    # gather.
+                    if (
+                        get_slice_group() != get_attention_tp_size()
+                        or slice_group_rank(self.model_runner)
+                        != get_attention_tp_rank()
+                    ):
+                        raise RuntimeError(
+                            "index-K page sharding requires the shard group to "
+                            "match the attention-TP group (T4 all-gathers the "
+                            f"candidates on it): shard group {get_slice_group()} "
+                            f"rank {slice_group_rank(self.model_runner)} vs "
+                            f"attn-TP size {get_attention_tp_size()} rank "
+                            f"{get_attention_tp_rank()}"
+                        )
+                    if self.swap_mgr.enable_swap_index_k_blockwise:
+                        raise RuntimeError(
+                            "index-K page sharding cannot be combined with the "
+                            "block-wise index-K swap yet: the DDR->HBM map "
+                            "is built from the GLOBAL page space, which a shard "
+                            "pool does not have"
+                        )
+                    (
+                        metadata.indexer_block_table_local,
+                        metadata.indexer_page_shard_pos_pages,
+                    ) = build_shard_tables(
+                        metadata.indexer_block_table,
+                        seq_lens,
+                        get_slice_group(),
+                        metadata.page_size,
+                        slice_group_rank(self.model_runner),
+                    )
+                    # The scores / merge staging buffers of T4 are allocated
+                    # inside the captured forward (nsa_indexer.forward_cpu), so
+                    # they land in the graph pool and the gather runs on the
+                    # graph SHM pool. See the note in KunpengCpuMetadata.
                 # Block-wise index-K swap: derive the DDR page set the
                 # indexer scores (block table + this step's new-token pages)
                 # and publish its DDR->HBM map to the swap manager. Runs on
@@ -1144,9 +1276,13 @@ class KunpengCpuBackend(AttentionBackend):
         # seqlen_q) -- all derived from batch_size, a graph cache key
         # member, so the op scalars bake correctly per cached graph. None
         # (escape hatch / unsupported mode / DP mirror) = full stream.
+        # index-K sharding inverts the split: every rank scores ALL rows over
+        # its own 1/N of the pages, so the window must stay open (T4 merges
+        # the per-rank partial top-k lists by score).
         if (
             metadata.indexer_cur_lens is not None
             and not _DISABLE_INDEXER_SCORE_TP_SPLIT
+            and not is_slice_enabled()
         ):
             metadata.indexer_score_row_start = token_slice_start * seqlen_q
             metadata.indexer_score_row_rows = batchsize_per_tp * seqlen_q
@@ -1957,6 +2093,10 @@ class KunpengCpuBackend(AttentionBackend):
         pool = forward_batch.token_to_kv_pool
         if (
             not swap_mgr.enable_swap_index_k_cp
+            # Private index-K sharding: CP plans against the global block space
+            # of a shared pool, which a 1/N private shard does not have (the
+            # shard window is not allocated there either).
+            or is_slice_enabled()
             or self._lc_enabled
             or _DISABLE_INDEXER_SCORE_TP_SPLIT
             or table is None

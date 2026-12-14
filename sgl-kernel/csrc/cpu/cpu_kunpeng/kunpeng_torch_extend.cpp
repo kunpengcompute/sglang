@@ -159,6 +159,10 @@ void dsa_prefill_slots_kunpeng(const at::Tensor &req_to_token, const at::Tensor 
                                int64_t num_rows, int64_t page_size, int64_t topk,
                                at::Tensor slots, at::Tensor topk_length);
 
+// Owner filter of the sharded index-K store: see memory/index_k_shard_locs.cpp.
+void index_k_shard_write_locs_kunpeng(const at::Tensor &loc, int64_t group_size, int64_t page_size, int64_t rank,
+                                      at::Tensor out);
+
 // DSA indexer scoring kernel (kutacc adapter, bf16): see attention/indexer.cpp.
 void paged_mqa_logits_topk_kunpeng(at::Tensor q, at::Tensor cur_kv_cache,
                                    at::Tensor weight, at::Tensor block_tables,
@@ -181,6 +185,42 @@ void paged_mqa_logits_topk_fp8_kunpeng(at::Tensor q, at::Tensor cur_kv_cache,
                                        int64_t row_start, int64_t row_rows);
 void set_index_k_fp8_buffer_kunpeng(at::Tensor kv_buffer, at::Tensor k_scale_buffer,
                                     at::Tensor loc, at::Tensor cache_k);
+
+// Distributed radix selection of the sharded index-K scoring (see
+// attention/indexer_radix_select.cpp).
+// Scores-only scoring writes the dense local score vector; the selection ops
+// below consume it. All direct-write.
+void paged_mqa_logits_scores_kunpeng(at::Tensor q, at::Tensor cur_kv_cache,
+                                     at::Tensor weight, at::Tensor block_tables,
+                                     at::Tensor seq_lens, at::Tensor cur_lens,
+                                     at::Tensor all_scores, at::Tensor slot_counts,
+                                     at::Tensor round0_hist, at::Tensor workspace,
+                                     int64_t mode, int64_t row_start, int64_t row_rows,
+                                     at::Tensor page_shard_pos_pages);
+void paged_mqa_logits_scores_fp8_kunpeng(at::Tensor q, at::Tensor cur_kv_cache,
+                                         at::Tensor k_scale, at::Tensor weight,
+                                         at::Tensor block_tables, at::Tensor seq_lens,
+                                         at::Tensor cur_lens, at::Tensor all_scores,
+                                         at::Tensor slot_counts, at::Tensor round0_hist,
+                                         at::Tensor workspace, int64_t mode, int64_t row_start,
+                                         int64_t row_rows, at::Tensor page_shard_pos_pages);
+void indexer_radix_init_kunpeng(int64_t topk, at::Tensor scoring_seq_lens, int64_t rows_per_seq,
+                                at::Tensor state, at::Tensor real_rows);
+void indexer_radix_hist_kunpeng(at::Tensor scores, at::Tensor slot_counts, at::Tensor state,
+                                int64_t digit, at::Tensor hist);
+void indexer_radix_select_kunpeng(at::Tensor hist_gathered, int64_t num_ranks, int64_t topk,
+                                  int64_t tie_cap, int64_t digit, at::Tensor gathered_rows, at::Tensor state,
+                                  at::Tensor counts, at::Tensor flag);
+void indexer_radix_emit_kunpeng(at::Tensor scores, at::Tensor slot_counts, at::Tensor pos_pages,
+                                int64_t block_size, int64_t rows_per_seq, at::Tensor state, at::Tensor ids,
+                                at::Tensor ids_n, at::Tensor ties, at::Tensor ties_n);
+void indexer_radix_finish_kunpeng(at::Tensor counts, at::Tensor state, int64_t topk, at::Tensor output,
+                                  at::Tensor tie_buf);
+void shm_scatter_topk_kunpeng(at::Tensor ids, at::Tensor ids_n, at::Tensor ties, at::Tensor ties_n,
+                              at::Tensor counts, at::Tensor state, int64_t topk, int64_t num_ranks,
+                              at::Tensor output, at::Tensor tie_buf);
+void shm_allgather_rows_kunpeng(at::Tensor input, at::Tensor output, at::Tensor rows);
+void shm_allgather_if_kunpeng(at::Tensor input, at::Tensor output, at::Tensor flag, at::Tensor rows);
 
 void fake_indexer_topk_kunpeng(const at::Tensor &seq_lens, int64_t topk, at::Tensor indices);
 void fake_indexer_topk_mtp_kunpeng(const at::Tensor &seq_lens, const c10::optional<at::Tensor> &extend_seq_lens,
@@ -824,6 +864,59 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m)
         "Tensor cur_lens, Tensor(a!) output, Tensor workspace, int topk, "
         "int output_coord, int mode, int row_start, int row_rows) -> ()");
     m.impl("paged_mqa_logits_topk_fp8_kunpeng", paged_mqa_logits_topk_fp8_kunpeng);
+
+    // Distributed radix selection of the sharded index-K scoring: scores-only
+    // scoring plus the threshold rounds / local filter / scatter / merge. See
+    // attention/indexer_radix_select.cpp and comm/scatter.cpp. All direct-write.
+    m.def(
+        "paged_mqa_logits_scores_kunpeng(Tensor q, Tensor cur_kv_cache, Tensor weight, "
+        "Tensor block_tables, Tensor seq_lens, Tensor cur_lens, Tensor(a!) all_scores, "
+        "Tensor(b!) slot_counts, Tensor(c!) round0_hist, Tensor workspace, int mode, int row_start, "
+        "int row_rows, Tensor page_shard_pos_pages) -> ()");
+    m.impl("paged_mqa_logits_scores_kunpeng", paged_mqa_logits_scores_kunpeng);
+    m.def(
+        "paged_mqa_logits_scores_fp8_kunpeng(Tensor q, Tensor cur_kv_cache, Tensor k_scale, "
+        "Tensor weight, Tensor block_tables, Tensor seq_lens, Tensor cur_lens, "
+        "Tensor(a!) all_scores, Tensor(b!) slot_counts, Tensor(c!) round0_hist, Tensor workspace, "
+        "int mode, int row_start, int row_rows, Tensor page_shard_pos_pages) -> ()");
+    m.impl("paged_mqa_logits_scores_fp8_kunpeng", paged_mqa_logits_scores_fp8_kunpeng);
+    m.def(
+        "indexer_radix_init_kunpeng(int topk, Tensor scoring_seq_lens, int rows_per_seq, "
+        "Tensor(a!) state, Tensor(b!) real_rows) -> ()");
+    m.impl("indexer_radix_init_kunpeng", indexer_radix_init_kunpeng);
+    m.def(
+        "indexer_radix_hist_kunpeng(Tensor scores, Tensor slot_counts, Tensor state, int digit, "
+        "Tensor(a!) hist) -> ()");
+    m.impl("indexer_radix_hist_kunpeng", indexer_radix_hist_kunpeng);
+    m.def(
+        "indexer_radix_select_kunpeng(Tensor hist_gathered, int num_ranks, int topk, int tie_cap, "
+        "int digit, Tensor gathered_rows, Tensor(a!) state, Tensor(b!) counts, Tensor(c!) flag) -> ()");
+    m.impl("indexer_radix_select_kunpeng", indexer_radix_select_kunpeng);
+    m.def(
+        "indexer_radix_emit_kunpeng(Tensor scores, Tensor slot_counts, Tensor pos_pages, int block_size, "
+        "int rows_per_seq, Tensor state, Tensor(a!) ids, Tensor(b!) ids_n, Tensor(c!) ties, "
+        "Tensor(d!) ties_n) -> ()");
+    m.impl("indexer_radix_emit_kunpeng", indexer_radix_emit_kunpeng);
+    m.def(
+        "indexer_radix_finish_kunpeng(Tensor counts, Tensor state, int topk, Tensor(a!) output, "
+        "Tensor tie_buf) -> ()");
+    m.impl("indexer_radix_finish_kunpeng", indexer_radix_finish_kunpeng);
+    m.def(
+        "shm_scatter_topk_kunpeng(Tensor ids, Tensor ids_n, Tensor ties, Tensor ties_n, Tensor counts, "
+        "Tensor state, int topk, int num_ranks, Tensor(a!) output, Tensor(b!) tie_buf) -> ()");
+    m.impl("shm_scatter_topk_kunpeng", shm_scatter_topk_kunpeng);
+    m.def("shm_allgather_rows_kunpeng(Tensor input, Tensor output, Tensor rows) -> ()");
+    m.impl("shm_allgather_rows_kunpeng", shm_allgather_rows_kunpeng);
+    m.def("shm_allgather_if_kunpeng(Tensor input, Tensor output, Tensor flag, Tensor rows) -> ()");
+    m.impl("shm_allgather_if_kunpeng", shm_allgather_if_kunpeng);
+
+    // Owner filter of the sharded index-K store: local row of the slots this
+    // rank owns, -1 for every other slot; shape and dtype preserved (compaction
+    // would break graph capture). One shape_infer output, like layernorm.
+    m.def(
+        "index_k_shard_write_locs_kunpeng(Tensor loc, int group_size, int page_size, "
+        "int rank, Tensor(a!) out) -> ()");
+    m.impl("index_k_shard_write_locs_kunpeng", index_k_shard_write_locs_kunpeng);
 
     // DSA indexer store-side fp8 quantization: bf16 rows [T, D] -> e4m3
     // codes scattered into the uint8 pool buffer at slots `loc` plus one

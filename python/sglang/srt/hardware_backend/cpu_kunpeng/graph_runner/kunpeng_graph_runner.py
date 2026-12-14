@@ -537,6 +537,18 @@ class KunpengGraphRunner:
             # that fact as has_scale (format-agnostic) rather than the quant
             # scheme, so another scaled dtype needs no manager change.
             index_k_has_scale = bool(getattr(nsa_pool, "index_k_is_fp8", False))
+            # CP plans against the global block space of a shared pool; a
+            # private 1/N shard does not have it, so CP is disabled there (the
+            # backend's per-step plan builder bails out the same way).
+            from sglang.srt.hardware_backend.cpu_kunpeng.index_k_shard import (
+                is_slice_enabled,
+            )
+
+            if is_slice_enabled() and self.swap_mgr.enable_swap_index_k_cp:
+                logger.warning(
+                    "index-K CP disabled: the index-K pool is privately "
+                    "sharded (SGLANG_KUNPENG_INDEXER_SLICE_GROUP=8)"
+                )
             self.swap_mgr.init_index_k_buffer(
                 num_slots=full_index_k.shape[0],
                 index_head_dim=full_index_k.shape[1],
@@ -544,7 +556,8 @@ class KunpengGraphRunner:
                 page_size=nsa_pool.page_size,
                 cp_eligible=not getattr(
                     self.model_runner, "is_draft_worker", False
-                ),
+                )
+                and not is_slice_enabled(),
                 has_scale=index_k_has_scale,
             )
             if self.swap_mgr.enable_swap_index_k_blockwise and index_k_has_scale:
@@ -1765,6 +1778,13 @@ class KunpengGraphRunner:
             if getattr(meta, "indexer_block_table_hbm", None) is not None
             else meta.indexer_block_table
         )
+        # index-K page sharding: the
+        # scoring op consumes the LOCAL page table plus the global page table
+        # that remaps the emitted ids, both rebuilt per step outside the
+        # capture, so register those instead of the global table.
+        indexer_shard_pos_pages = getattr(meta, "indexer_page_shard_pos_pages", None)
+        if indexer_shard_pos_pages is not None:
+            indexer_bt = meta.indexer_block_table_local
 
         if forward_mode.is_idle():
             forward_batch.input_ids = torch.tensor([], dtype=torch.int64)
@@ -1819,6 +1839,16 @@ class KunpengGraphRunner:
                             indexer_bt,
                         ]
                     )
+                    if indexer_shard_pos_pages is not None:
+                        # Sharded scoring (T3b): the per-step page tables are
+                        # inputs, but NOT the score / merge staging buffers --
+                        # those are allocated inside the captured forward so
+                        # they become graph-POOL storages that the gather's
+                        # shm_fn upgrades to the graph SHM pool. Registering
+                        # them here would make them in_pool=false graph inputs,
+                        # leaving them in ordinary memory and forcing the
+                        # gather onto its eager fallback (out of graph SHM).
+                        inputs.append(indexer_shard_pos_pages)
             if getattr(attn_backend, "_lc_enabled", False):
                 # Long-context decode CP: per-step sparse-attention metadata
                 # (local KV indices + per-sequence counts) consumed by the
@@ -1932,6 +1962,13 @@ class KunpengGraphRunner:
                             indexer_bt,
                         ]
                     )
+                    if indexer_shard_pos_pages is not None:
+                        # Sharded scoring (T3b): same contract as the DECODE
+                        # block -- only the per-step page tables are inputs; the
+                        # score / merge staging buffers are allocated inside the
+                        # captured forward so the gather stays on the graph SHM
+                        # pool instead of its eager fallback.
+                        inputs.append(indexer_shard_pos_pages)
                 # DRAFT_EXTEND (R3 pre-pad scoring): the per-sequence ext
                 # lens feed the indexer's pre-pad (pad_q_left) and the
                 # post-scoring pad-row restore (fill_mtp_pad_prefix) inside

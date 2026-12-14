@@ -30,28 +30,29 @@ from sglang.srt.utils.common import is_float4_e2m1fn_x2
 
 
 def _shared_flat_index_k_layers(mr: ModelRunner, num_layers: int) -> Optional[int]:
-    """Number of real index-K layers of the 920F shared pool, else ``None``.
+    """Number of real index-K layers of the 920F flat pool, else ``None``.
 
     The 920F ``KunpengNSATokenToKVPool`` gives index-K buffers ONLY to the full
-    (non skip-topk) layers, as a flat array of the plain KV dtype -- see
+    (non skip-topk) layers, as a flat array -- see
     ``shared_kv_pool.KvShareLayout.per_slot_bytes``. The generic NSA formula
     below charges every layer and adds the quant scale per token, which
-    over-estimates by ~5% and silently costs the shared pool ~2 GiB of tokens.
+    over-estimates by ~5% and silently costs the pool ~2 GiB of tokens.
 
-    Only applies when one of the two sharing switches is on: the baseline keeps
-    the conservative generic figure so existing deployments do not change size.
-    The index-K cost is charged per token either way -- a shared index-K segment
-    and a private per-rank index-K cache both make one rank's user cap cost the
-    same bytes.
+    Only applies when one of the 920F index-K switches is on (shared pool or
+    private sharding): the baseline keeps the conservative generic figure so
+    existing deployments do not change size. The index-K cost is charged per
+    token either way -- a shared index-K segment and a private per-rank index-K
+    cache both make one rank's user cap cost the same bytes.
     """
     try:
         from sglang.srt.environ import envs
 
-        # 0 and 1 both mean "no sharing"; only a group size > 1 changes the
-        # per-token layer accounting for the shared-pool layout.
+        # 0 and 1 both mean "off"; only a group size > 1 changes the per-token
+        # layer accounting for the 920F layout.
         if (
             envs.SGLANG_KUNPENG_KV_SHARE_GROUP.get() <= 1
             and envs.SGLANG_KUNPENG_INDEXER_SHARE_GROUP.get() <= 1
+            and envs.SGLANG_KUNPENG_INDEXER_SLICE_GROUP.get() <= 1
         ):
             return None
         from sglang.srt.utils.common import is_cpu_920f
@@ -67,6 +68,43 @@ def _shared_flat_index_k_layers(mr: ModelRunner, num_layers: int) -> Optional[in
         )
     except Exception:
         return None
+
+
+def _flat_index_k_bytes_per_token(
+    flat_layers: int, index_head_dim: int, kv_size: int
+) -> tuple[int, str]:
+    """Index-K bytes ONE rank pays per token on the 920F flat layout.
+
+    The flat pool stores bf16 rows, or (with ``SGLANG_KUNPENG_INDEXER_K_FP8``)
+    uint8 e4m3 codes plus one ue8m0 scale byte per token. Pricing it with
+    ``kv_size`` per element over-estimates the fp8 case by ~2x and hands the
+    pool that much fewer tokens.
+
+    With ``SGLANG_KUNPENG_INDEXER_SLICE_GROUP=N`` every rank keeps only its own
+    1/N of the rows, so the charge is divided by N (rounded up). The page
+    alignment of the shard can only make the real footprint slightly larger
+    than ``slots / N``, never smaller, so the ceiling is the safe side.
+    """
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_KUNPENG_INDEXER_K_FP8.get():
+        total = flat_layers * (index_head_dim + 1)
+        detail = (
+            f"{index_head_dim}B e4m3 codes + 1B ue8m0 scale per token "
+            f"* {flat_layers} non-skip-topk layers"
+        )
+    else:
+        total = flat_layers * index_head_dim * kv_size
+        detail = (
+            f"{index_head_dim} index_head_dim * {flat_layers} non-skip-topk "
+            f"layers * {kv_size}B"
+        )
+
+    group = envs.SGLANG_KUNPENG_INDEXER_SLICE_GROUP.get()
+    if group > 1:
+        total = (total + group - 1) // group
+        detail += f" / {group} (private shard)"
+    return total, detail
 
 
 @dataclass
@@ -193,14 +231,15 @@ class DefaultPoolConfigurator(MemoryPoolConfigurator):
                 index_head_dim = get_nsa_index_head_dim(model_config.hf_config)
                 flat_layers = _shared_flat_index_k_layers(mr, num_layers)
                 if flat_layers is not None:
-                    # Shared 920F pool: only the full layers carry index-K and
-                    # there is no per-token quant scale, so charge exactly what
-                    # the segment will contain.
-                    cell_size += index_head_dim * flat_layers * kv_size
-                    terms.append(
-                        f"index_k (shared flat): {index_head_dim} index_head_dim "
-                        f"* {flat_layers} non-skip-topk layers * {kv_size}B"
+                    # 920F flat pool (shared segment or private shard): only
+                    # the full layers carry index-K, so charge exactly what one
+                    # rank's pool will contain -- fp8 codes + scale byte, and
+                    # 1/N of the rows when the index-K is sharded.
+                    index_k_bytes, detail = _flat_index_k_bytes_per_token(
+                        flat_layers, index_head_dim, kv_size
                     )
+                    cell_size += index_k_bytes
+                    terms.append(f"index_k (920F flat): {detail}")
                 else:
                     indexer_size_per_token = (
                         index_head_dim

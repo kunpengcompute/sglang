@@ -247,7 +247,11 @@ void shm_dual_allgather_kunpeng(at::Tensor src0_tensor, at::Tensor dst0_tensor, 
 // static graph is captured, so a lazy recv allocation OOMs -- and it is
 // 8x the send width), and eager ranks are not lockstep, so remote writes
 // into a shared receive buffer are unsafe.
-void shm_allgather_kunpeng(at::Tensor input, at::Tensor output)
+// `rows` limits the gather to the FIRST rows rows of every rank (the real rows
+// of the distributed radix selection; the padded tail is not transferred). The
+// gathered layout stays rank-major with `rows` rows per rank, so the consumer
+// indexes rank r's block at r * rows.
+static void shm_allgather_impl(const at::Tensor &input, const at::Tensor &output, int64_t rows)
 {
     TORCH_CHECK(g_ag_initialized, "shm_allgather_kunpeng called before shm_allgather_init_kunpeng");
     TORCH_CHECK(input.is_contiguous() && output.is_contiguous(),
@@ -263,14 +267,17 @@ void shm_allgather_kunpeng(at::Tensor input, at::Tensor output)
     TORCH_CHECK(local_batch > 0 && output.size(0) % local_batch == 0,
                 "shm_allgather_kunpeng: output rows ", output.size(0),
                 " not a multiple of input rows ", local_batch);
+    TORCH_CHECK(rows >= 0 && rows <= local_batch, "shm_allgather_kunpeng: rows ", rows,
+                " outside [0, ", local_batch, "]");
     const int64_t comm_size = output.size(0) / local_batch;
     TORCH_CHECK(comm_size == intra_node_size,
                 "shm_allgather_kunpeng: comm_size ", comm_size,
                 " != intra_node_size ", intra_node_size,
                 " (sub-group gathers unsupported: layout is intra-node rank-major)");
 
-    const size_t block_bytes =
-        static_cast<size_t>(input.numel()) * input.element_size();
+    const int64_t row_bytes =
+        input.numel() / local_batch * input.element_size();
+    const size_t block_bytes = static_cast<size_t>(rows) * static_cast<size_t>(row_bytes);
     if (block_bytes == 0) return;
 
     if (is_shm_tensor(input) && is_shm_tensor(output)) {
@@ -305,8 +312,6 @@ void shm_allgather_kunpeng(at::Tensor input, at::Tensor output)
     // bf16 ([rows, width] elements), so the row width must be requested in
     // 2-byte units; wider dtypes (fp32 per-token quant scales) then gather
     // as raw bytes like every other dtype.
-    const int64_t row_bytes =
-        input.numel() / local_batch * input.element_size();
     const int64_t width_2b = (row_bytes + 1) / 2;  // row width in 2-byte units
     at::Tensor send_tensor = get_or_create_shm_tensor(width_2b, local_batch);
     TORCH_CHECK(static_cast<int64_t>(block_bytes) <=
@@ -336,6 +341,38 @@ void shm_allgather_kunpeng(at::Tensor input, at::Tensor output)
 
     // all reads done before any producer overwrites the send buffers
     kupl_shm_fence(kupl_win_intra_node);
+}
+
+void shm_allgather_kunpeng(at::Tensor input, at::Tensor output)
+{
+    shm_allgather_impl(input, output, input.size(0));
+}
+
+// Row-limited all-gather of the distributed radix selection's round
+// histograms: only the first `rows[0]` rows of every rank are transferred (the
+// padded rows carry nothing), and the gathered layout is rank-major with
+// `rows[0]` rows per rank.
+void shm_allgather_rows_kunpeng(at::Tensor input, at::Tensor output, at::Tensor rows)
+{
+    TORCH_CHECK(rows.dim() == 1 && rows.scalar_type() == at::kInt && rows.numel() >= 1,
+                "shm_allgather_rows_kunpeng: rows must be a non-empty 1D int32 tensor");
+    shm_allgather_impl(input, output, rows.data_ptr<int32_t>()[0]);
+}
+
+// Conditional all-gather for the distributed radix selection (see
+// attention/indexer_radix_select.cpp). The flag tensor is written by
+// indexer_radix_select_kunpeng from the all-gathered histograms, so EVERY rank
+// holds the same value and takes the same branch: a round nobody needs costs
+// one flag read and leaves both buffers untouched. A mismatch would desync the
+// collective, hence the debug-only cross-check in the selection op.
+void shm_allgather_if_kunpeng(at::Tensor input, at::Tensor output, at::Tensor flag, at::Tensor rows)
+{
+    TORCH_CHECK(flag.dim() == 1 && flag.scalar_type() == at::kInt && flag.numel() >= 1,
+                "shm_allgather_if_kunpeng: flag must be a non-empty 1D int32 tensor");
+    if (flag.data_ptr<int32_t>()[0] == 0) {
+        return;
+    }
+    shm_allgather_rows_kunpeng(input, output, rows);
 }
 
 void shm_allgather_finalize_kunpeng()
