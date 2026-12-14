@@ -696,10 +696,9 @@ class Envs:
     # the index-K segment is shared (NUMA interleaved) across at least one
     # socket, so it follows SGLANG_KUNPENG_SWAP_INDEX_K_IN=1 plus
     # SGLANG_KUNPENG_INDEXER_SHARE_GROUP in {8, 16}. This variable is the kill
-    # switch only -- exporting it as 0 forces the legacy whole-layer swap. It is
-    # read from os.environ in utils.common.is_kunpeng_index_k_cp; the registry
-    # default below is not consulted.
-    SGLANG_KUNPENG_INDEX_K_CP = EnvBool(False)
+    # switch only: the default leaves CP to those two conditions, and setting it
+    # to false / 0 forces the legacy whole-layer swap.
+    SGLANG_KUNPENG_INDEX_K_CP = EnvBool(True)
     # Owner-only DDR write for CP-swapped layers: each rank writes only the
     # global blocks it owns, so the 8 ranks together write one copy (instead of
     # every rank writing the whole layer). Direct layers keep the full write
