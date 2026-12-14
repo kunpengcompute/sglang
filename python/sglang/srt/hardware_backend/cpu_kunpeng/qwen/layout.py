@@ -41,8 +41,14 @@ def split_gdn_projection(
     # capacity limit. Every unsupported M/mode retains the same dense fallback.
     # The layout contract above is already established; only route selection
     # remains. The independently callable registered op keeps its own checks.
+    # TARGET_VERIFY 也放行：verify rows = draft tokens ≤ 32 恒成立，与 decode
+    # 同走单算子 split_flat，消除每层 4 次 copy_kunpeng 派发（profile3 实锤
+    # verify 段 192 copy/步 ≈ 1.8ms/步，TPOT 的 ~12%）。EXTEND/prefill rows
+    # 大于 32，保持 dense fallback 不变。
     if (forward_batch is not None and _typed_split_enabled()
-            and rows <= 32 and forward_batch.forward_mode.is_decode()):
+            and rows <= 32
+            and (forward_batch.forward_mode.is_decode()
+                 or forward_batch.forward_mode.is_target_verify())):
         return gdn_projection_split(
             qkvz, ba, key_heads, value_heads, key_dim, value_dim
         )

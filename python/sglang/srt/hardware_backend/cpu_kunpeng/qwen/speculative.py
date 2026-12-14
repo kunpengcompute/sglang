@@ -224,6 +224,19 @@ def verify_gdn(
 def commit_states(destination, checkpoints, slots, steps):
     # The same indexing contract as the GPU scatter: row i selects its own
     # accepted checkpoint; a negative step means no state update for that row.
-    valid = steps >= 0
-    rows = torch.arange(steps.numel(), device=steps.device)[valid]
-    destination[:, slots[valid]] = checkpoints[:, rows, steps[valid]]
+    #
+    # 逐 slot 连续块拷贝：aten 高级索引
+    # `destination[:, slots] = checkpoints[:, rows, steps]` 在 [L, S, ...]
+    # 状态张量上走 gather-temp + 逐元素 scatter 慢路径（静默探针 27ms vs
+    # 逐行 6ms @ 48层×4slot×196KB），这里改为每 slot 一条
+    # [n_layers, 状态扁平宽] 内层连续的 copy_，负 step 行按契约跳过。
+    steps_list = steps.tolist()
+    slots_list = slots.tolist()
+    n_layers = destination.shape[0]
+    # reshape (not view): tolerates non-contiguous pool slices; zero-copy for
+    # the contiguous production pools, same semantics as view there.
+    dst = destination.reshape(n_layers, destination.shape[1], -1)
+    src = checkpoints.reshape(n_layers, checkpoints.shape[1], checkpoints.shape[2], -1)
+    for i, st in enumerate(steps_list):
+        if st >= 0:
+            dst[:, slots_list[i]].copy_(src[:, i, st])

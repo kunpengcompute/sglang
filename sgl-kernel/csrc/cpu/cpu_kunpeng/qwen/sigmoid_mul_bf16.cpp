@@ -8,6 +8,8 @@
 #include <variant>
 #include <vector>
 
+#include "cpu_kunpeng/gems_replay/gem_plan.h"
+
 using ScalarArg = std::variant<bool, int64_t, double, std::string>;
 
 namespace {
@@ -63,6 +65,28 @@ kunpeng_graph_sigmoid_mul_bf16_dispatch(std::vector<at::Tensor> &tensors,
                                         const std::vector<ScalarArg> &scalars) {
     TORCH_CHECK(tensors.size() == 3 && scalars.empty(),
                 "sigmoid_mul_bf16 graph ABI requires attn, gate, output only");
+    // gems-aware dispatch。产物为 13 参 tri ABI
+    // 融合 kernel（sigmoid fp32 内联多项式 + 中间 BF16 舍入 + BF16 mul，
+    // 逐位 = ATen sigmoid_out+mul_out（20 轮随机 bitwise ✓））。
+    // 生产几何 (4,6144) n=24576：C++ 两步串行 207µs → kernel 串行 36.4µs /
+    // nthreads=32 并行 7.4µs（PLAN 行标 nthreads=32 绕过 GRAIN_SERIAL，
+    // silu 同款先例）。不命中/失败一律回退本函数 native 路径（语义不变）。
+    if (gems_replay::gems_replay_enabled()) {
+        static auto &stats = gems_replay::stats_for("sigmoid_mul_bf16_kunpeng");
+        const auto *plan = gems_replay::GemPlanCache::instance().lookup(
+            "sigmoid_mul_bf16_kunpeng", tensors, scalars);
+        if (plan != nullptr &&
+            gems_replay::launch_pointwise_tri_memref_p4(*plan, tensors)) {
+            stats.triton.fetch_add(1, std::memory_order_relaxed);
+            graph_calls.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        if (plan != nullptr)  // launch 失败清 last-hit memo（恢复 census 可见性）
+            gems_replay::GemPlanCache::instance().invalidate_memo("sigmoid_mul_bf16_kunpeng");
+        stats.fallback.fetch_add(1, std::memory_order_relaxed);
+        (plan == nullptr ? stats.fb_noplan : stats.fb_launch)
+            .fetch_add(1, std::memory_order_relaxed);
+    }
     sigmoid_mul_into(tensors[0], tensors[1], tensors[2]);
     graph_calls.fetch_add(1, std::memory_order_relaxed);
 }

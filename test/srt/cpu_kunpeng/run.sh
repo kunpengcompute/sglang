@@ -50,7 +50,7 @@
 
 if [[ $# -lt 1 ]]; then
     echo "Usage: bash run.sh <test_name>" >&2
-    echo "Available tests: moe, shm, reduce_scatter, dual_allgather, batch_allgather, allreduce, min_int8" >&2
+    echo "Available tests: moe, shm, reduce_scatter, dual_allgather, batch_allgather, allreduce, allreduce_pack, all_reduce_min_int8" >&2
     exit 1
 fi
 
@@ -98,6 +98,11 @@ case "${TEST_NAME}" in
         WORLD_SIZE=8
         MASTER_PORT=5004
         TEST_LABEL="SHM allreduce benchmark"
+        ;;
+    allreduce_pack)
+        TEST_FILE="${SCRIPT_DIR}/test_allreduce_pack.py"
+        MASTER_PORT=5017
+        TEST_LABEL="SHM allreduce pack/unpack elimination: bitwise correctness + kutacc layout sensitivity (16 rank)"
         ;;
     all_reduce_min_int8)
         TEST_FILE="${SCRIPT_DIR}/test_allreduce.py"
@@ -171,6 +176,11 @@ fi
 
 PYTHON="${PYTHON:-python3}"
 CPU_PER_RANK="${CPU_PER_RANK:-38}"
+# CPU_PER_RANK=0 disables taskset pinning: every rank starts with the full
+# machine affinity (mirrors production, where ranks are launched unpinned and
+# sglang's SGLANG_SET_CPU_AFFINITY assigns die-aware slices internally).  The
+# fixed RANK*38 taskset mapping can mismatch the kupl die/socket topology and
+# break the kutacc collectives (partial sums / spin hangs, observed in service).
 MASTER_ADDR="127.0.0.1"
 # PP p2p tests only need two peers; pp_comm exports PP_TEST_WORLD_SIZE=2
 # (env.sh sets WORLD_SIZE from NODE_IPS, so prefer the test-specific one).
@@ -199,13 +209,17 @@ echo "============================================================"
 PIDS=()
 
 for RANK in $(seq 0 $((WORLD_SIZE - 1))); do
-    CPU_START=$((RANK * CPU_PER_RANK))
-    CPU_RANGE="${CPU_START}-$((CPU_START + 16)),$((CPU_START + 21))-$((CPU_START + 36))"
-
     export RANK
 
-    echo "[launcher] starting rank ${RANK} on cpus ${CPU_RANGE}"
-    taskset -c "${CPU_RANGE}" "${PYTHON}" "${TEST_FILE}" &
+    if [[ "${CPU_PER_RANK}" == "0" ]]; then
+        echo "[launcher] starting rank ${RANK} (no pinning)"
+        "${PYTHON}" "${TEST_FILE}" &
+    else
+        CPU_START=$((RANK * CPU_PER_RANK))
+        CPU_RANGE="${CPU_START}-$((CPU_START + 16)),$((CPU_START + 21))-$((CPU_START + 36))"
+        echo "[launcher] starting rank ${RANK} on cpus ${CPU_RANGE}"
+        taskset -c "${CPU_RANGE}" "${PYTHON}" "${TEST_FILE}" &
+    fi
     PIDS+=($!)
 done
 
