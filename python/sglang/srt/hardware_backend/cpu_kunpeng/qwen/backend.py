@@ -157,6 +157,59 @@ class QwenGemmaRMSNorm(GemmaRMSNorm):
         ).reshape_as(x)
 
 
+# TileLang replacement for the C++ SVE segmented prefill kernel. Its compiled
+# entry is registered by shape (tilelang_gdn_prefill.register_tilelang_prefill),
+# so the op stays replayable from the common prefill graph. Off by default.
+_TILELANG_PREFILL = (
+    os.environ.get("SGLANG_KUNPENG_GDN_PREFILL_TILELANG", "0") == "1"
+)
+
+if _TILELANG_PREFILL:
+    print(
+        "[QwenPrefill] SGLANG_KUNPENG_GDN_PREFILL_TILELANG=1: GDN prefill uses "
+        "the TileLang kernel.",
+        flush=True,
+    )
+
+# Granularity of the value-column slab a TileLang task owns. It must match the
+# 32-column split the C++ parallel prefill kernel uses (and the only grain the
+# prefill graph registers).
+_TILELANG_PREFILL_GRAIN = 32
+
+
+def _tilelang_gdn_prefill(q, k, v, g, beta, state, qsl, grain, profile_name):
+    """Run the TileLang GDN prefill kernel; ``None`` means use the C++ path."""
+    from . import tilelang_gdn_prefill as tlp
+
+    rows, v_heads, value_dim = int(q.shape[1]), int(v.shape[2]), int(v.shape[3])
+    # The kernel ABI is the flat/graph form: q/k/v drop the leading batch dim
+    # and g/beta are [tokens, v_heads]. All of these are metadata views.
+    q3 = q.reshape(rows, q.shape[2], q.shape[3])
+    k3 = k.reshape(rows, k.shape[2], k.shape[3])
+    v3 = v.reshape(rows, v_heads, value_dim)
+    g2 = g.reshape(rows, v_heads)
+    beta2 = beta.reshape(rows, v_heads)
+    if not tlp.supported(q3, k3, v3, g2, beta2, state, qsl, grain):
+        return None
+    # The op and its replay dispatch are published by register_primitives();
+    # model setup already ran it, so this is the lru_cache hit.
+    initialize()
+    if not tlp.usable(q3, k3, v3, g2, beta2, state, qsl, grain):
+        return None
+    try:
+        # Compiling must not leak its own torch calls into the captured graph.
+        with torch._C._DisableTorchDispatch():
+            tlp.prepare(q3, k3, v3, g2, beta2, state, qsl, grain)
+    except Exception as exc:
+        # Keep serving: this shape degrades to the C++ prefill path below.
+        tlp.mark_failed(q3, k3, v3, g2, beta2, state, qsl, grain, exc)
+        return None
+    output = ops.qwen_gdn_prefill_tilelang(
+        q3, k3, v3, g2, beta2, state, qsl, grain, profile_name=profile_name
+    )
+    return output.reshape(1, rows, v_heads, value_dim)
+
+
 class QwenGDNKernel(LinearAttnKernelBase):
     _kunpeng_validate_extend_metadata = True
     _kunpeng_accepts_postconv_base = True
@@ -250,6 +303,30 @@ class QwenGDNKernel(LinearAttnKernelBase):
         g, beta = contiguous(cast(g, torch.float32)), contiguous(cast(beta, torch.float32))
         state = select(ssm_states, cache_indices)
         from . import prefill_graph
+
+        if (
+            _TILELANG_PREFILL
+            and q.ndim == 4
+            and q.shape[0] == 1
+            and v.ndim == 4
+            and track_state is None
+            and track_offsets is None
+        ):
+            # The TileLang kernel has no state-tracking entry, so tracking
+            # batches keep the C++ recurrence; everything else runs as one
+            # task-per-(sequence, v_head, slab) launch without a workspace.
+            output = _tilelang_gdn_prefill(
+                q, k, v, g, beta, state, query_start_loc,
+                _TILELANG_PREFILL_GRAIN,
+                profile_name=(
+                    f"qwen_gdn_prefill_tilelang@M{q.shape[1]}"
+                    f"xS{query_start_loc.numel() - 1}"
+                    f"xHQ{q.shape[2]}xHV{v.shape[2]}"
+                    f"xDK{q.shape[3]}xDV{v.shape[3]}"
+                ),
+            )
+            if output is not None:
+                return output, state, None
 
         if (
             prefill_graph.enabled()

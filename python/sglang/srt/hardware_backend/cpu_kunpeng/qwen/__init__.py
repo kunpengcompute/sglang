@@ -72,6 +72,30 @@ def precompile_ops(model_runner):
     """
     if not enabled():
         return
+    if (
+        os.environ.get("SGLANG_KUNPENG_GDN_VERIFY_TILELANG") == "1"
+        or os.environ.get("SGLANG_KUNPENG_GDN_PREFILL_TILELANG") == "1"
+    ):
+        # One line per rank.  ``affinity_cpus`` is the scheduler's own mask
+        # (often one core); ``machine_cpus``/``jobs`` is what the precompilers
+        # parallelize over, since workers may widen the mask per thread.
+        from .tilelang_common import (
+            affinity_summary,
+            machine_cpu_count,
+            precompile_jobs,
+        )
+
+        print(
+            "[QwenTL] precompile affinity_cpus=%s machine_cpus=%d jobs=%d "
+            "tp_rank=%d"
+            % (
+                affinity_summary(), machine_cpu_count(), precompile_jobs(),
+                int(getattr(model_runner, "tp_rank", 0)),
+            ),
+            flush=True,
+        )
+    from .tilelang_gdn_prefill import precompile_gdn_prefill
     from .tilelang_gdn_verify import precompile_gdn_verify
 
     precompile_gdn_verify(model_runner)
+    precompile_gdn_prefill(model_runner)
