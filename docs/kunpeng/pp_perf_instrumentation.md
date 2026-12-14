@@ -2,18 +2,18 @@
 > 适用：Kunpeng CPU + PP（pipeline parallel）disagg-decode 场景。
 >
 > 相关文件：
-> - 打点实现：[pp_perf.py](../../python/sglang/srt/utils/pp_perf.py)（`sglang.srt.utils.pp_perf`）
-> - 开关：由 `env.sh` 中的 `SGLANG_KUNPENG_PP_PROFILE` 环境变量控制
+> - 打点实现：[pp_perf.py](../../python/sglang/srt/hardware_backend/cpu_kunpeng/pp_perf.py)（`sglang.srt.hardware_backend.cpu_kunpeng.pp_perf`）
+> - 开关：由启动环境中的 `SGLANG_KUNPENG_PP_PROFILE` 环境变量控制
 > - 本文档：描述 PP 主流程、每个打点点位对应的耗时含义，以及如何使用。
 
 ---
 
 ## 1. 如何开关（默认关闭，零开销）
 
-在 `scripts/cpu_kunpeng/env.sh` 中：
+在 `scripts/cpu_kunpeng/runtime/.user_env_base.sh` 中设置（文件不存在时新建），让启动时加载的本地配置覆盖 `runtime/env_base.sh` 的默认值：
 
 ```bash
-export SGLANG_KUNPENG_PP_PROFILE=0   # 0 = 关闭（默认）；1 = 打开 PP 打点
+export SGLANG_KUNPENG_PP_PROFILE=1   # 1 = 打开 PP 打点；0 = 关闭（默认）
 ```
 
 - **关闭（=0，默认）**：`@Kunpeng_PP_Profiler(...)` 装饰器直接返回原始函数，不打点、不包包装、不记时——热路径上**完全没有性能开销**。
@@ -29,7 +29,7 @@ export SGLANG_KUNPENG_PP_PROFILE=0   # 0 = 关闭（默认）；1 = 打开 PP �
 **装饰器**，按真实的调用栈自动形成父子层级：
 
 ```python
-from sglang.srt.utils.pp_perf import Kunpeng_PP_Profiler
+from sglang.srt.hardware_backend.cpu_kunpeng.pp_perf import Kunpeng_PP_Profiler
 
 @Kunpeng_PP_Profiler(depth=2, name="收请求")
 def recv_requests(self): ...

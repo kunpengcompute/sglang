@@ -3,6 +3,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -279,6 +280,156 @@ qwen36_gdn_decode_with_workspace(const float *A_log, const uint16_t *dt_bias, co
 // q/k/v/a/b are addressed with explicit token strides: the caller keeps the
 // strided projection partitions instead of repacking them into dense rows.
 // Arithmetic is identical to qwen36_gdn_decode_serial_with_workspace per token.
+namespace {
+
+// Everything one verify worker needs; a single instance is shared by all tasks.
+struct GdnVerifyArgs {
+    const float *A_log;
+    const uint16_t *dt_bias;
+    const uint16_t *q;
+    const uint16_t *k;
+    const uint16_t *v;
+    const uint16_t *a;
+    const uint16_t *b;
+    const float *state;
+    float *checkpoints;
+    const int32_t *state_indices;
+    const int32_t *checkpoint_indices;
+    uint16_t *output;
+    int64_t steps;
+    int64_t q_heads;
+    int64_t v_heads;
+    int64_t key_dim;
+    int64_t value_dim;
+    int64_t group_size;
+    int64_t q_stride;
+    int64_t k_stride;
+    int64_t v_stride;
+    int64_t a_stride;
+    int64_t b_stride;
+    int64_t state_numel;
+    float query_scale;
+};
+
+// One (request, v_head) slab of the recurrence: exactly the unit of work the
+// tilelang kernel hands to one task (`batch * v_heads` tasks in total).
+// `scratch` is three `value_dim` float vectors -- memory, delta, out_acc -- and
+// belongs to the caller, so a worker reuses it across the tasks it owns.
+//
+// Two requests never share bytes here as long as their checkpoint slots differ:
+// a head owns its own [key_dim, value_dim] slab of the state slot, of each
+// checkpoint step, and of the output row. `state_indices` may repeat (the
+// persistent state is read-only); `checkpoint_indices` must not, which the
+// dispatcher below enforces by falling back to the serial order.
+inline void gdn_verify_head_slice(const GdnVerifyArgs &args, int64_t batch, int64_t v_head,
+                                  float *scratch) {
+    constexpr float norm_eps = 1e-6f;
+    const int64_t key_dim = args.key_dim;
+    const int64_t value_dim = args.value_dim;
+    const int64_t state_numel = args.state_numel;
+    // The state / checkpoint slab of a head is [key_dim, value_dim]; its column
+    // in V and in the output row is only `value_dim` wide.
+    const int64_t slab_offset = v_head * key_dim * value_dim;
+    const int64_t column_offset = v_head * value_dim;
+    const int64_t q_head = v_head / args.group_size;
+    const int64_t q_base = q_head * key_dim;
+    float *memory = scratch;
+    float *delta = memory + value_dim;
+    float *out_acc = delta + value_dim;
+
+    const int64_t state_slot = static_cast<int64_t>(args.state_indices[batch]);
+    const int64_t checkpoint_slot = static_cast<int64_t>(args.checkpoint_indices[batch]);
+    const float *initial = args.state + state_slot * state_numel + slab_offset;
+    float *block = args.checkpoints + checkpoint_slot * args.steps * state_numel + slab_offset;
+    uint16_t *output_head =
+        args.output + (batch * args.steps * args.v_heads) * value_dim + column_offset;
+
+    for (int64_t step = 0; step < args.steps; ++step) {
+        const int64_t token = batch * args.steps + step;
+        const float *source = step == 0 ? initial : block + (step - 1) * state_numel;
+        float *target = block + step * state_numel;
+        const uint16_t *q_row = args.q + token * args.q_stride;
+        const uint16_t *k_row = args.k + token * args.k_stride;
+        const uint16_t *v_row = args.v + token * args.v_stride;
+        const uint16_t *a_row = args.a + token * args.a_stride;
+        const uint16_t *b_row = args.b + token * args.b_stride;
+
+        // Both norms are per q_head, but they are two dot products of key_dim
+        // elements against a slab that is key_dim*value_dim larger, so
+        // recomputing them per v_head is free and keeps tasks self-contained.
+        float q_sum = 0.0f;
+        float k_sum = 0.0f;
+        for (int64_t d = 0; d < key_dim; ++d) {
+            const float q_value = bf16_to_float(q_row[q_base + d]);
+            const float k_value = bf16_to_float(k_row[q_base + d]);
+            q_sum += q_value * q_value;
+            k_sum += k_value * k_value;
+        }
+        const float q_scale = args.query_scale / std::sqrt(q_sum + norm_eps);
+        const float k_scale = 1.0f / std::sqrt(k_sum + norm_eps);
+
+        std::fill_n(memory, value_dim, 0.0f);
+        std::fill_n(out_acc, value_dim, 0.0f);
+        const float gate = -std::exp(args.A_log[v_head]) *
+                           softplus(bf16_to_float(a_row[v_head]) +
+                                    bf16_to_float(args.dt_bias[v_head]));
+        const float decay = std::exp(gate);
+        const float beta = 1.0f / (1.0f + std::exp(-bf16_to_float(b_row[v_head])));
+
+        for (int64_t kd = 0; kd < key_dim; ++kd) {
+            const float key_value = bf16_to_float(k_row[q_base + kd]) * k_scale;
+            const float *state_row = source + kd * value_dim;
+#pragma clang loop vectorize(enable)
+            for (int64_t vd = 0; vd < value_dim; ++vd) {
+                memory[vd] += state_row[vd] * decay * key_value;
+            }
+        }
+        const uint16_t *v_row_head = v_row + column_offset;
+        uint16_t *output_step = output_head + step * args.v_heads * value_dim;
+#pragma clang loop vectorize(enable)
+        for (int64_t vd = 0; vd < value_dim; ++vd) {
+            delta[vd] = (bf16_to_float(v_row_head[vd]) - memory[vd]) * beta;
+        }
+        for (int64_t kd = 0; kd < key_dim; ++kd) {
+            const float key_value = bf16_to_float(k_row[q_base + kd]) * k_scale;
+            const float query_value = bf16_to_float(q_row[q_base + kd]) * q_scale;
+            const float *source_row = source + kd * value_dim;
+            float *target_row = target + kd * value_dim;
+#pragma clang loop vectorize(enable)
+            for (int64_t vd = 0; vd < value_dim; ++vd) {
+                const float updated = source_row[vd] * decay + key_value * delta[vd];
+                target_row[vd] = updated;
+                out_acc[vd] += updated * query_value;
+            }
+        }
+#pragma clang loop vectorize(enable)
+        for (int64_t vd = 0; vd < value_dim; ++vd) {
+            output_step[vd] = float_to_bf16(out_acc[vd]);
+        }
+    }
+}
+
+// Decomposition of the recurrence over the request pool:
+//   0 = one serial walk (legacy order, no pool at all)
+//   1 = one task per request
+//   2 = one task per (request, v_head) -- the tilelang task grid (default)
+// Kept behind an env switch so serial and parallel can be A/B tested in one
+// build instead of across rebuilds.
+inline int gdn_verify_parallel_mode() {
+    static const int mode = []() {
+        const char *raw = std::getenv("GDN_VERIFY_PARALLEL");
+        if (raw == nullptr || *raw == '\0')
+            return 2;
+        const int parsed = std::atoi(raw);
+        if (parsed < 0 || parsed > 2)
+            return 2;
+        return parsed;
+    }();
+    return mode;
+}
+
+} // namespace
+
 extern "C" __attribute__((visibility("default"))) int qwen36_gdn_verify_with_workspace(
     const float *A_log, const uint16_t *dt_bias, const uint16_t *q, const uint16_t *k,
     const uint16_t *v, const uint16_t *a, const uint16_t *b, const float *state,
@@ -290,14 +441,10 @@ extern "C" __attribute__((visibility("default"))) int qwen36_gdn_verify_with_wor
     if (batch_size <= 0 || steps <= 0 || q_heads <= 0 || v_heads <= 0 || key_dim <= 0 ||
         value_dim <= 0 || v_heads % q_heads != 0)
         return 1;
-    const int64_t group_size = v_heads / q_heads;
-    const float query_scale = 1.0f / std::sqrt(static_cast<float>(key_dim));
-    constexpr float norm_eps = 1e-6f;
     const int64_t stride = 2 * q_heads + 3 * value_dim;
     if (!workspace || workspace_numel < batch_size * stride)
         return 3;
     const int64_t state_numel = v_heads * key_dim * value_dim;
-
     for (int64_t batch = 0; batch < batch_size; ++batch) {
         const int64_t state_slot = static_cast<int64_t>(state_indices[batch]);
         const int64_t checkpoint_slot = static_cast<int64_t>(checkpoint_indices[batch]);
@@ -305,82 +452,71 @@ extern "C" __attribute__((visibility("default"))) int qwen36_gdn_verify_with_wor
             return 2;
         if (checkpoint_slot < 0 || checkpoint_slot >= checkpoint_slots)
             return 2;
-        const float *initial = state + state_slot * state_numel;
-        float *block = checkpoints + checkpoint_slot * steps * state_numel;
-        float *q_scales = workspace + batch * stride;
-        float *k_scales = q_scales + q_heads;
-        float *memory = k_scales + q_heads;
-        float *delta = memory + value_dim;
-        float *out_acc = delta + value_dim;
-
-        for (int64_t step = 0; step < steps; ++step) {
-            const int64_t token = batch * steps + step;
-            const float *source = step == 0 ? initial : block + (step - 1) * state_numel;
-            float *target = block + step * state_numel;
-            const uint16_t *q_row = q + token * q_stride;
-            const uint16_t *k_row = k + token * k_stride;
-            const uint16_t *v_row = v + token * v_stride;
-            const uint16_t *a_row = a + token * a_stride;
-            const uint16_t *b_row = b + token * b_stride;
-            for (int64_t head = 0; head < q_heads; ++head) {
-                const int64_t q_base = head * key_dim;
-                float q_sum = 0.0f;
-                float k_sum = 0.0f;
-                for (int64_t d = 0; d < key_dim; ++d) {
-                    const float q_value = bf16_to_float(q_row[q_base + d]);
-                    const float k_value = bf16_to_float(k_row[q_base + d]);
-                    q_sum += q_value * q_value;
-                    k_sum += k_value * k_value;
-                }
-                q_scales[head] = query_scale / std::sqrt(q_sum + norm_eps);
-                k_scales[head] = 1.0f / std::sqrt(k_sum + norm_eps);
-            }
-
-            for (int64_t v_head = 0; v_head < v_heads; ++v_head) {
-                std::fill_n(memory, value_dim, 0.0f);
-                std::fill_n(out_acc, value_dim, 0.0f);
-                const int64_t q_head = v_head / group_size;
-                const int64_t q_base = q_head * key_dim;
-                const int64_t state_base = (v_head * key_dim) * value_dim;
-                const float gate = -std::exp(A_log[v_head]) *
-                                   softplus(bf16_to_float(a_row[v_head]) +
-                                            bf16_to_float(dt_bias[v_head]));
-                const float decay = std::exp(gate);
-                const float beta = 1.0f / (1.0f + std::exp(-bf16_to_float(b_row[v_head])));
-
-                for (int64_t kd = 0; kd < key_dim; ++kd) {
-                    const float key_value = bf16_to_float(k_row[q_base + kd]) * k_scales[q_head];
-                    const float *state_row = source + state_base + kd * value_dim;
-#pragma clang loop vectorize(enable)
-                    for (int64_t vd = 0; vd < value_dim; ++vd) {
-                        memory[vd] += state_row[vd] * decay * key_value;
-                    }
-                }
-                const int64_t value_base = (token * v_heads + v_head) * value_dim;
-                const uint16_t *v_row_head = v_row + v_head * value_dim;
-#pragma clang loop vectorize(enable)
-                for (int64_t vd = 0; vd < value_dim; ++vd) {
-                    delta[vd] = (bf16_to_float(v_row_head[vd]) - memory[vd]) * beta;
-                }
-                for (int64_t kd = 0; kd < key_dim; ++kd) {
-                    const float key_value = bf16_to_float(k_row[q_base + kd]) * k_scales[q_head];
-                    const float query_value = bf16_to_float(q_row[q_base + kd]) * q_scales[q_head];
-                    const float *source_row = source + state_base + kd * value_dim;
-                    float *target_row = target + state_base + kd * value_dim;
-#pragma clang loop vectorize(enable)
-                    for (int64_t vd = 0; vd < value_dim; ++vd) {
-                        const float updated = source_row[vd] * decay + key_value * delta[vd];
-                        target_row[vd] = updated;
-                        out_acc[vd] += updated * query_value;
-                    }
-                }
-#pragma clang loop vectorize(enable)
-                for (int64_t vd = 0; vd < value_dim; ++vd) {
-                    output[value_base + vd] = float_to_bf16(out_acc[vd]);
-                }
-            }
-        }
     }
+
+    const GdnVerifyArgs args{A_log,
+                             dt_bias,
+                             q,
+                             k,
+                             v,
+                             a,
+                             b,
+                             state,
+                             checkpoints,
+                             state_indices,
+                             checkpoint_indices,
+                             output,
+                             steps,
+                             q_heads,
+                             v_heads,
+                             key_dim,
+                             value_dim,
+                             v_heads / q_heads,
+                             q_stride,
+                             k_stride,
+                             v_stride,
+                             a_stride,
+                             b_stride,
+                             state_numel,
+                             1.0f / std::sqrt(static_cast<float>(key_dim))};
+
+    int mode = gdn_verify_parallel_mode();
+    // Two requests sharing a checkpoint slot would have two workers writing the
+    // same block. The graph dispatch rejects that, the eager path does not, so
+    // keep the legacy serial order there instead of racing.
+    for (int64_t i = 0; mode != 0 && i < batch_size; ++i)
+        for (int64_t j = 0; j < i; ++j)
+            if (checkpoint_indices[i] == checkpoint_indices[j])
+                mode = 0;
+
+    // The per-request workspace slice is 2*q_heads + 3*value_dim floats, i.e.
+    // exactly one head's scratch, so serial and per-request tasks allocate
+    // nothing: the legacy footprint is reused instead of adding a buffer.
+    if (mode == 0) {
+        for (int64_t batch = 0; batch < batch_size; ++batch)
+            for (int64_t head = 0; head < v_heads; ++head)
+                gdn_verify_head_slice(args, batch, head, workspace + batch * stride);
+        return 0;
+    }
+    if (mode == 1) {
+        kutacc::parallel_for(0, batch_size, 1, [&](int64_t begin, int64_t end) {
+            for (int64_t batch = begin; batch < end; ++batch)
+                for (int64_t head = 0; head < v_heads; ++head)
+                    gdn_verify_head_slice(args, batch, head, workspace + batch * stride);
+        });
+        return 0;
+    }
+
+    // Head-level tasks: batch * v_heads independent slabs. The per-request
+    // workspace only covers one head, so each worker takes one scratch vector
+    // per call (batch * v_heads >= batch, so this is never more than the pool).
+    const int64_t tasks = batch_size * v_heads;
+    kutacc::parallel_for(0, tasks, 1, [&](int64_t begin, int64_t end) {
+        std::vector<float> scratch(static_cast<size_t>(3 * value_dim));
+        float *scratch_data = scratch.data();
+        for (int64_t task = begin; task < end; ++task)
+            gdn_verify_head_slice(args, task / v_heads, task % v_heads, scratch_data);
+    });
     return 0;
 }
 

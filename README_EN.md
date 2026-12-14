@@ -153,7 +153,7 @@ GLM-5.3-specific splitting handled by the script:
 
 - `q_a_proj` + `kv_a_proj_with_mqa` are fused into `fused_qkv_a_proj_with_mqa` and split along dim0 by `--socket_tp_size` (default 8).
 - DSA indexer projections follow the model-side attention-TP split by default (`indexer.wq_b` split along dim0; `indexer.wk` / `indexer.weights_proj` split along dim1). Pass `--replicate-indexer` and set `SGLANG_KUNPENG_DISABLE_INDEXER_TP_SPLIT=1` on the serving side to replicate them on every rank instead.
-- bf16 tensors without a scale (`kv_b_proj`, `indexer.wk`, `weights_proj`, `lm_head`, embeddings, etc.) are copied as-is.
+- bf16 tensors do not require a scale, but still follow their module's parallel layout: `kv_b_proj` is split along dim0, and indexer projections follow the split or replication setting above. Tensors outside the parallel-splitting branches, such as `lm_head` and embeddings, are copied to each rank.
 - MoE experts take a byte-level fast path (sendfile) when the source shards are standard safetensors; expert output layout matches the DeepSeek script (`experts/layer_L/expert_E.safetensors`, `w13_weight` = fused `[gate; up]`).
 - The MoE split also emits each layer's `mlp.shared_experts.*` as `experts/layer_L/expert_{n_routed}.safetensors` (`expert_256` for GLM-5.3; the id is one past the layer's highest routed expert), so flash-comm deployments can load it through the same layout as routed experts (see the flash-comm part below); non-flash deployments never read this file.
 
@@ -224,7 +224,32 @@ python add_shared_expert_glm5.py \
 
 ### 3.3 Using Other Non-DeepSeek Models
 
-When using non-DeepSeek models, you need to comment out the condition at lines 99~114 in `srt/models/registry.py`. This logic skips loading of models outside the whitelist to improve startup speed. Alternatively, you can change the condition value to the corresponding value of the specific model being used, for example, `sglang.srt.models.qwen3`. The whitelist already covers the DeepSeek family and GLM-5.3 (`sglang.srt.models.glm4_moe`, see Section 3.2 — no changes needed); the Qwen3.5 family (`qwen3_5`/`qwen3_5_mtp`) can be allowed by setting `SGLANG_KUNPENG_QWEN=1`. For single-node Qwen3.8 deployment, refer to the [Qwen3.8 deployment guide](docs/kunpeng/Qwen3.8_README.md).
+When `SGLANG_USE_CPU_920F` is enabled, `import_model_classes` in `python/sglang/srt/models/registry.py` filters models by module name. The whitelist already covers the DeepSeek family and GLM-5.3 (`sglang.srt.models.glm4_moe`, see Section 3.2 — no changes needed); the Qwen3.5 family (`qwen3_5`/`qwen3_5_mtp`) can be allowed by setting `SGLANG_KUNPENG_QWEN=1`. For single-node Qwen3.8 deployment, refer to the [Qwen3.8 deployment guide](docs/kunpeng/Qwen3.8_README.md).
+
+For another adapted model, add an exception for its full module name to the filter and retain the existing branches. For example, allow Qwen3 by exact name without changing the environment-variable control of Qwen3.5:
+
+```python
+if (
+    envs.SGLANG_USE_CPU_920F.get()
+    and name != "sglang.srt.models.qwen3"
+    and not any(
+        allowed in name
+        for allowed in (
+            # DeepSeek family (incl. V3.2 DSA) plus the DSA GLM MoE
+            # (GlmMoeDsaForCausalLM reuses the DeepseekV2 stack).
+            "sglang.srt.models.deepseek",
+            "sglang.srt.models.glm4_moe",
+        )
+    )
+    and not (
+        name.endswith((".qwen3_5", ".qwen3_5_mtp"))
+        and os.environ.get("SGLANG_KUNPENG_QWEN") == "1"
+    )
+):
+    continue
+```
+
+Locate the function and the complete condition block rather than commenting out a fixed line range, which can leave unmatched parentheses or an orphaned `continue`. The example retains the existing Qwen3.5 environment-variable branch. This only changes module registration; the model still needs a corresponding Kunpeng implementation.
 
 ### 3.4 Deployment Modes
 

@@ -188,7 +188,14 @@ python scripts/cpu_kunpeng/analysis/stats_to_trace.py sglang_graph_pp0_dp0_tp0.j
 **生成算子统计 CSV（按 forward_mode 分段，含 count/min/max/avg/total/percent）**：
 
 ```bash
-python scripts/cpu_kunpeng/analysis/stats_to_csv.py sglang_graph_rank0.jsonl graph_stats.csv
+python scripts/cpu_kunpeng/analysis/stats_to_csv.py sglang_graph_pp0_dp0_tp0.jsonl graph_stats.csv
+```
+
+日志文件名包含 PP/DP/TP rank；请使用 `/stop_profile` 实际生成的文件，旧版的 `sglang_graph_rank0.jsonl` 不再是当前命名。上例仅分析一个 rank 文件。若需合并同一 TP rank 的多个 PP/DP 文件，可运行：
+
+```bash
+python scripts/cpu_kunpeng/analysis/stats_to_csv.py /path/to/profile_output 0
+# 在当前目录生成 sglang_graph_tp0_<YYYYMMDDHHMM>.csv
 ```
 
 **对比两份 CSV 的 extend/decode 段差异**：

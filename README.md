@@ -152,7 +152,7 @@ python split_weights_glm5.py --moe \
 
 - `q_a_proj` + `kv_a_proj_with_mqa`融合为`fused_qkv_a_proj_with_mqa`，并按`--socket_tp_size`（默认8）沿dim0切分。
 - DSA indexer投影默认跟随模型侧attention-TP切分（`indexer.wq_b`沿dim0切分；`indexer.wk` / `indexer.weights_proj`沿dim1切分）。如需改为在每个rank上复制，请传入`--replicate-indexer`并在服务侧设置`SGLANG_KUNPENG_DISABLE_INDEXER_TP_SPLIT=1`。
-- 无scale的bf16张量（`kv_b_proj`、`indexer.wk`、`weights_proj`、`lm_head`、embedding等）原样拷贝。
+- bf16张量无需scale，但仍按模块的并行规则处理：`kv_b_proj`沿dim0切分，indexer投影遵循上一条的切分或复制设置；`lm_head`、embedding等未走并行切分分支的张量才复制到各rank。
 - 源分片为标准safetensors时，MoE专家走字节级快速路径（sendfile）；专家输出布局与DeepSeek脚本一致（`experts/layer_L/expert_E.safetensors`，`w13_weight` = 融合后的`[gate; up]`）。
 - MoE切分同时会把每层`mlp.shared_experts.*`输出为`experts/layer_L/expert_{n_routed}.safetensors`（GLM-5.3即`expert_256`，编号取该层已有路由专家最大id + 1），供flash-comm部署按与路由专家相同的布局加载（见下方flash-comm小节）；非flash-comm部署不读取该文件，不受影响。
 
@@ -223,7 +223,32 @@ python add_shared_expert_glm5.py \
 
 ### 3.3 非DeepSeek模型使用
 
-使用非DeepSeek模型时，需要注释掉`srt/models/registry.py`中第99\~114行的条件判断，这段逻辑会跳过白名单之外模型依赖的加载，其目的是提升启动加载速度。也可以将条件判断的值改成具体所用模型对应的值，例如`sglang.srt.models.qwen3`。当前白名单已包含DeepSeek系列与GLM-5.3（`sglang.srt.models.glm4_moe`，见3.2节，无需修改）；Qwen3.5系列（`qwen3_5`/`qwen3_5_mtp`）可通过设置`SGLANG_KUNPENG_QWEN=1`放行，Qwen3.8单节点部署请参考[Qwen3.8部署指南](docs/kunpeng/Qwen3.8_README.md)。
+启用`SGLANG_USE_CPU_920F`时，`python/sglang/srt/models/registry.py`中的`import_model_classes`按模块名过滤模型。当前白名单已包含DeepSeek系列与GLM-5.3（`sglang.srt.models.glm4_moe`，见3.2节，无需修改）；Qwen3.5系列（`qwen3_5`/`qwen3_5_mtp`）可通过设置`SGLANG_KUNPENG_QWEN=1`放行，Qwen3.8单节点部署请参考[Qwen3.8部署指南](docs/kunpeng/Qwen3.8_README.md)。
+
+对于其他已适配模型，可在该函数的过滤条件中为其完整模块名添加例外，并保留现有分支。例如精确放行Qwen3，不改变Qwen3.5的环境变量控制：
+
+```python
+if (
+    envs.SGLANG_USE_CPU_920F.get()
+    and name != "sglang.srt.models.qwen3"
+    and not any(
+        allowed in name
+        for allowed in (
+            # DeepSeek family (incl. V3.2 DSA) plus the DSA GLM MoE
+            # (GlmMoeDsaForCausalLM reuses the DeepseekV2 stack).
+            "sglang.srt.models.deepseek",
+            "sglang.srt.models.glm4_moe",
+        )
+    )
+    and not (
+        name.endswith((".qwen3_5", ".qwen3_5_mtp"))
+        and os.environ.get("SGLANG_KUNPENG_QWEN") == "1"
+    )
+):
+    continue
+```
+
+请按函数及完整条件块定位修改，不要注释固定行号范围，以免留下未闭合的括号或孤立的`continue`。示例保留了原有Qwen3.5环境变量分支；修改仅影响模块注册，模型仍需具备对应的鲲鹏适配实现。
 
 ### 3.4 部署模式
 

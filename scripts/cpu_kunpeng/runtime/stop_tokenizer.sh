@@ -50,7 +50,7 @@ cd "$SCRIPT_DIR"
 ports=()
 masters=()
 if [[ "$TOK_SIDE" == "all" ]]; then
-    SKIP_CONDA=1 source ./env.sh none
+    SKIP_CONDA=1 source ./env.sh none || exit 1
     IFS=',' read -ra _INST_LIST <<< "$INSTANCES"
     for _entry in "${_INST_LIST[@]}"; do
         _entry="${_entry//[[:space:]]/}"
@@ -62,7 +62,7 @@ if [[ "$TOK_SIDE" == "all" ]]; then
         # first entry's ports).
         unset PREFILL_TOK_PORT PREFILL_BOOTSTRAP_PORT PREFILL_NUMA_BASE PREFILL_MASTER_PORT
         unset DECODE_TOK_PORT DECODE_BOOTSTRAP_PORT DECODE_NUMA_BASE DECODE_MASTER_PORT
-        SKIP_CONDA=1 source ./env.sh tokenizer "$_entry" >/dev/null 2>&1
+        SKIP_CONDA=1 source ./env.sh tokenizer "$_entry" >/dev/null || exit 1
         if [[ "$_side" == "prefill" ]]; then
             ports+=("${PREFILL_TOK_PORT:-30001}")
             masters+=("${PREFILL_MASTER_PORT:-5000}")
@@ -77,7 +77,7 @@ if [[ "$TOK_SIDE" == "all" ]]; then
         masters=(5000 5010)
     fi
 else
-    SKIP_CONDA=1 source ./env.sh tokenizer "$TOK_ENTRY"
+    SKIP_CONDA=1 source ./env.sh tokenizer "$TOK_ENTRY" || exit 1
     if [[ "$TOK_SIDE" == "prefill" ]]; then
         ports+=("${PREFILL_TOK_PORT:-30001}")
         masters+=("${PREFILL_MASTER_PORT:-5000}")
