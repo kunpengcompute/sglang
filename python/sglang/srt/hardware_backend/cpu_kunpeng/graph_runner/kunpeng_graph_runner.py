@@ -541,6 +541,10 @@ class KunpengGraphRunner:
                 num_slots=full_index_k.shape[0],
                 index_head_dim=full_index_k.shape[1],
                 dtype=nsa_pool.index_k_dtype,
+                page_size=nsa_pool.page_size,
+                cp_eligible=not getattr(
+                    self.model_runner, "is_draft_worker", False
+                ),
                 has_scale=index_k_has_scale,
             )
             if self.swap_mgr.enable_swap_index_k_blockwise and index_k_has_scale:
@@ -2013,6 +2017,24 @@ class KunpengGraphRunner:
             inputs.append(self.swap_mgr._index_k_blockwise_hbw_block_ids)
             inputs.append(self.swap_mgr._index_k_blockwise_hbm_cache_loc)
 
+        if not forward_mode.is_idle() and self.swap_mgr.index_k_cp_active_for(
+            getattr(forward_batch, "token_to_kv_pool", None)
+        ):
+            # CP gather reads its run plan from these fixed-shape tensors at
+            # execution time.
+            inputs.append(self.swap_mgr._cp_plan_run_num)
+            inputs.append(self.swap_mgr._cp_plan_owners)
+            inputs.append(self.swap_mgr._cp_plan_src)
+            inputs.append(self.swap_mgr._cp_plan_dst)
+            inputs.append(self.swap_mgr._cp_plan_blocks)
+            # Compacted write positions for the post-gather patch write.
+            inputs.append(self.swap_mgr._cp_hbm_cache_loc)
+            if self.swap_mgr.index_k_cp_owner_write_active_for(
+                getattr(forward_batch, "token_to_kv_pool", None)
+            ):
+                # Owner-masked DDR write loc, built outside capture.
+                inputs.append(self.swap_mgr._cp_write_loc)
+
         # Direct-DDR leading full indexers (pool.index_k_direct_layers) score
         # against the full DDR pool and therefore consume the ORIGINAL indexer
         # page table, while every other full layer consumes the compacted
@@ -2193,6 +2215,23 @@ class KunpengGraphRunner:
         # mirrors and their SDMA event tables are already registered by the
         # enable_swap_index_k_in block, and the block swap-in op writes into
         # those same buffers.
+        if self.swap_mgr.enable_swap_index_k_cp:
+            # CP shard window + cross-rank barrier state are persistent SHM
+            # storages; the gather op takes them as non-return parameters. The
+            # per-phase SDMA event tables are non-return-value parameters of
+            # kupl_sdma_memcpy_chunked / kupl_sdma_wait_all, so both phases must
+            # be registered here or capture fails on the first CP shard copy.
+            # The scale shard / gathered scale row are the fp8 CP counterparts
+            # of the code shard / gathered codes.
+            for buf in (
+                self.swap_mgr._cp_shard,
+                *self.swap_mgr._cp_event_tensors,
+                *self.swap_mgr._cp_event_num_tensors,
+                self.swap_mgr._cp_scale_shard,
+                *self.swap_mgr._cp_scale_gather_bufs,
+            ):
+                if buf is not None:
+                    fixed.append(buf)
         if self.swap_mgr.enable_swap_kv_out:
             for buf in (
                 self.swap_mgr._kv_ddr_event_tensor,
@@ -2425,6 +2464,12 @@ class KunpengGraphRunner:
         # block-wise is a process-level static switch and never changes per
         # step, so it needs no entry here.
         index_k_blockwise_key = self.swap_mgr.index_k_blockwise_active()
+        # CP replaces the whole-layer/block copy with the per-layer shard +
+        # gather and adds run-plan inputs; a fallback step must get its own
+        # graph, exactly like block-wise above.
+        index_k_cp_key = self.swap_mgr.index_k_cp_active_for(
+            getattr(forward_batch, "token_to_kv_pool", None)
+        )
         graph_cache_key = (
             forward_batch.forward_mode,
             total_tokens,
@@ -2440,6 +2485,7 @@ class KunpengGraphRunner:
             mtp_carry_key,
             checkpoint_graph_key,
             index_k_blockwise_key,
+            index_k_cp_key,
         )
 
         # index_share_for_mtp_iteration: the incoming carry (the

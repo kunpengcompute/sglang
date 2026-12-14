@@ -688,6 +688,24 @@ class Envs:
     # the two pools live in separate shm segments and may use different group
     # sizes (the index-K rows are identical on every attn-TP rank).
     SGLANG_KUNPENG_INDEXER_SHARE_GROUP = EnvInt(0)
+    # Cross-rank (CP-style) index-K path: shard the global block space across
+    # the intra-node index-K group, SDMA only each rank's own 1/group_size
+    # shard into the on-package SHM window, then gather the local request's
+    # blocks from the peer shards into a local contiguous buffer with a plain
+    # memcpy kernel (NOT SDMA). There is no on-switch: CP only pays off when
+    # the index-K segment is shared (NUMA interleaved) across at least one
+    # socket, so it follows SGLANG_KUNPENG_SWAP_INDEX_K_IN=1 plus
+    # SGLANG_KUNPENG_INDEXER_SHARE_GROUP in {8, 16}. This variable is the kill
+    # switch only: the default leaves CP to those two conditions, and setting it
+    # to false / 0 forces the legacy whole-layer swap.
+    SGLANG_KUNPENG_INDEX_K_CP = EnvBool(True)
+    # Owner-only DDR write for CP-swapped layers: each rank writes only the
+    # global blocks it owns, so the 8 ranks together write one copy (instead of
+    # every rank writing the whole layer). Direct layers keep the full write
+    # because their scorer reads DDR directly. Off = legacy full write.
+    SGLANG_KUNPENG_INDEX_K_CP_OWNER_WRITE = EnvBool(False)
+    # Safety cap on gather runs (owner/contiguity changes) per layer.
+    SGLANG_KUNPENG_INDEX_K_CP_MAX_RUNS = EnvInt(4096)
     # DSA index-K cache FP8 (e4m3) storage: bf16 rows -> uint8 e4m3 codes +
     # one ue8m0 scale byte per token (129 vs 256 B/token); scoring
     # dequantizes in the kutacc kernel. All ranks of a shared index-K group

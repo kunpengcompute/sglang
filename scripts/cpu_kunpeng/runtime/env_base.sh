@@ -213,6 +213,28 @@ export SGLANG_KUNPENG_SWAP_KV_OUT=0
 export SGLANG_KUNPENG_SWAP_KV_BLOCKWISE=0
 export SGLANG_KUNPENG_SWAP_MAX_KV_BLOCKS=512
 export SGLANG_KUNPENG_SWAP_INDEX_K_IN=0
+# Direct-DDR FULL indexers: the config-derived leading run (GLM-5.3: layers
+# 0/1/2) plus the NEXT full indexer (GLM-5.3: layer 6) always stay in DDR, and
+# the first two index-K copies are deferred past that run so no DDR->HBM DMA
+# competes with the direct layers' DDR reads at the forward head.
+# Cross-rank CP index-K: shard the block space across the group, SDMA only
+# each rank's own 1/group_size into the KuPL SHM window, then gather the local
+# request's blocks from peer shards into a local contiguous buffer with plain
+# memcpy (the gather is NOT SDMA). The two-layer ping-pong prefetch schedule is
+# unchanged: the shard copy is issued two layers ahead (async) and the gather
+# runs at the layer's swap-in wait, so only the gather stays on the critical
+# path; this step's new tokens are patched into the gathered window afterwards.
+# CP has no on-switch: it follows SWAP_INDEX_K_IN=1 plus
+# SGLANG_KUNPENG_INDEXER_SHARE_GROUP in {8, 16}, because it only pays off when
+# the index-K segment is shared (NUMA interleaved) across at least one socket.
+# Export SGLANG_KUNPENG_INDEX_K_CP=0 to force the legacy whole-layer swap.
+# Works with bf16 and with SGLANG_KUNPENG_INDEXER_K_FP8=1: an fp8 pool also
+# shards and gathers its 1 B/token ue8m0 scale row so codes and scale share one
+# compacted page table. CP and SWAP_INDEX_K_BLOCKWISE are mutually exclusive
+# (CP wins).
+# Owner-only DDR write for CP layers (direct layers keep the full write).
+export SGLANG_KUNPENG_INDEX_K_CP_OWNER_WRITE=0
+export SGLANG_KUNPENG_INDEX_K_CP_MAX_RUNS=4096
 # Block-wise granularity for the DSA index-K swap (decode/verify only; in the
 # PD-separated deployment only the decode rank enables index-K swap). When
 # SGLANG_KUNPENG_SWAP_INDEX_K_IN=1 and this is 1, only the DDR pages the
