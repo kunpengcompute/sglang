@@ -688,20 +688,17 @@ class Envs:
     # the two pools live in separate shm segments and may use different group
     # sizes (the index-K rows are identical on every attn-TP rank).
     SGLANG_KUNPENG_INDEXER_SHARE_GROUP = EnvInt(0)
-    # Extra direct-DDR FULL indexers for the DSA index-K swap. The config
-    # derived leading run (GLM-5.3: layers 0/1/2) always stays in DDR; setting
-    # this to N > 0 extends it by the next N full indexers (GLM-5.3 with 1:
-    # layer 6), removing the first swap-in stall from the forward head. Only
-    # effective when a real leading run exists (leading_full_indexer_layers
-    # > 0); degenerate models keep their legacy all-swap behaviour.
-    SGLANG_KUNPENG_INDEX_K_EXTRA_DIRECT = EnvInt(0)
     # Cross-rank (CP-style) index-K path: shard the global block space across
     # the intra-node index-K group, SDMA only each rank's own 1/group_size
     # shard into the on-package SHM window, then gather the local request's
     # blocks from the peer shards into a local contiguous buffer with a plain
-    # memcpy kernel (NOT SDMA). Requires the shared HBW/KuPL window
-    # (SGLANG_KUNPENG_SHARED_HBW_BACKING=1/split), SGLANG_KUNPENG_SWAP_INDEX_K_IN=1
-    # and bf16 index-K. Off = legacy whole-layer swap.
+    # memcpy kernel (NOT SDMA). There is no on-switch: CP only pays off when
+    # the index-K segment is shared (NUMA interleaved) across at least one
+    # socket, so it follows SGLANG_KUNPENG_SWAP_INDEX_K_IN=1 plus
+    # SGLANG_KUNPENG_INDEXER_SHARE_GROUP in {8, 16}. This variable is the kill
+    # switch only -- exporting it as 0 forces the legacy whole-layer swap. It is
+    # read from os.environ in utils.common.is_kunpeng_index_k_cp; the registry
+    # default below is not consulted.
     SGLANG_KUNPENG_INDEX_K_CP = EnvBool(False)
     # Owner-only DDR write for CP-swapped layers: each rank writes only the
     # global blocks it owns, so the 8 ranks together write one copy (instead of

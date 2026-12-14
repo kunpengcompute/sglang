@@ -1127,6 +1127,328 @@ def test_index_k_cp_owner_write_mask():
     assert mgr.get_index_k_cp_write_loc(loc) is loc
 
 
+def _make_cp_mgr(num_slots, head_dim, page_size, shard_tokens, dtype):
+    from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import (
+        KunpengSwapManager,
+    )
+
+    mgr = object.__new__(KunpengSwapManager)
+    mgr.enable_swap_index_k_in = True
+    mgr.enable_swap_index_k_cp = True
+    mgr._idle_forward = False
+    mgr._ensure_index_k_state()
+    mgr._index_k_hbm_buffers = [
+        torch.zeros(num_slots, head_dim, dtype=dtype),
+        torch.zeros(num_slots, head_dim, dtype=dtype),
+    ]
+    mgr._cp_shard = torch.zeros(2, shard_tokens, head_dim, dtype=dtype)
+    mgr._cp_group_rank = 1
+    mgr._cp_group_size = 8
+    mgr._cp_page_size = page_size
+    mgr._cp_event_tensors = [torch.zeros(8, dtype=torch.int32) for _ in range(2)]
+    mgr._cp_event_num_tensors = [
+        torch.zeros(1, dtype=torch.int32) for _ in range(2)
+    ]
+    mgr._ensure_index_k_cp_plan_tensors()
+    return mgr
+
+
+def _cp_pool_stub(full_layers, direct_layers=frozenset()):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        start_layer=0,
+        index_k_buffer=[torch.zeros(1) if i in full_layers else None
+                        for i in range(max(full_layers) + 1)],
+        index_k_direct_layers=frozenset(direct_layers),
+    )
+
+
+def test_index_k_cp_fp8_issue_and_gather():
+    """M: an fp8 CP step shards and gathers codes AND the ue8m0 scale row."""
+    try:
+        from sglang.srt.graph import ops as kunpeng
+    except Exception:
+        print("  [skip] graph ops not importable")
+        return
+
+    page_size, head_dim, num_slots = 4, 8, 64
+    shard_tokens = 2 * page_size
+    mgr = _make_cp_mgr(num_slots, head_dim, page_size, shard_tokens, torch.uint8)
+    mgr._cp_scale_shard = torch.zeros(2, shard_tokens, 1, dtype=torch.uint8)
+    mgr._cp_scale_gather_bufs = [
+        torch.zeros(num_slots, dtype=torch.uint8) for _ in range(2)
+    ]
+    mgr._cp_has_scale = True
+    pool = _cp_pool_stub({0, 1})
+
+    ddr = torch.zeros(num_slots, head_dim, dtype=torch.uint8)
+    scale_ddr = torch.zeros(num_slots, dtype=torch.uint8)
+
+    calls = []
+    names = (
+        "shm_fence_kunpeng",
+        "kupl_sdma_memcpy_chunked",
+        "kupl_sdma_wait_all",
+        "shm_index_k_gather_kunpeng",
+    )
+    saved = {name: getattr(kunpeng, name) for name in names}
+    kunpeng.shm_fence_kunpeng = lambda size: calls.append(("fence", size))
+    kunpeng.kupl_sdma_memcpy_chunked = lambda *a: calls.append(("copy",) + a)
+    kunpeng.kupl_sdma_wait_all = lambda *a, **k: calls.append(("wait",))
+    kunpeng.shm_index_k_gather_kunpeng = lambda *a: calls.append(("gather",) + a)
+    try:
+        # Issue must not wait or fence: it is the prefetched half.
+        mgr._issue_index_k_cp_shard(0, pool, ddr, scale_ddr)
+        assert [c[0] for c in calls] == ["copy", "copy"], calls
+        calls.clear()
+        mgr._gather_index_k_cp_layer(0, pool, 1)
+    finally:
+        for name, fn in saved.items():
+            setattr(kunpeng, name, fn)
+
+    assert [c[0] for c in calls] == ["wait", "fence", "gather", "gather"], calls
+
+    start = mgr._cp_group_rank * shard_tokens
+    code_copy, scale_copy = calls[0], calls[1]
+    assert code_copy[1] is mgr._cp_shard and code_copy[2] is ddr
+    assert (code_copy[5], code_copy[6], code_copy[7]) == (
+        0,
+        start * head_dim,
+        shard_tokens * head_dim,
+    ), code_copy
+    assert scale_copy[1] is mgr._cp_scale_shard and scale_copy[2] is scale_ddr
+    assert (scale_copy[5], scale_copy[6], scale_copy[7]) == (
+        0,
+        start,
+        shard_tokens,
+    ), scale_copy
+
+    code_gather, scale_gather = calls[2], calls[3]
+    assert code_gather[1] is mgr._cp_shard
+    assert code_gather[2] is mgr._index_k_hbm_buffers[1]
+    assert code_gather[8] == page_size * head_dim, code_gather
+    assert scale_gather[1] is mgr._cp_scale_shard
+    assert scale_gather[2] is mgr._cp_scale_gather_bufs[1]
+    assert scale_gather[8] == page_size, scale_gather
+    # Both gathers consume the SAME run plan / phase / group.
+    assert scale_gather[3:8] == code_gather[3:8]
+    assert scale_gather[9:] == code_gather[9:]
+
+    try:
+        mgr._issue_index_k_cp_shard(0, pool, ddr)
+    except RuntimeError as exc:
+        assert "scale" in str(exc), exc
+    else:
+        raise AssertionError("a scaled CP pool must reject a missing scale row")
+
+
+def test_index_k_cp_phase_and_slot_remap():
+    """M: phases alternate per swapped layer; write locs land on gathered dst."""
+    try:
+        from sglang.srt.hardware_backend.cpu_kunpeng.index_k_cp import (
+            CpLayout,
+            CpRun,
+        )
+        from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import (
+            KunpengSwapManager,
+        )
+    except Exception:
+        print("  [skip] swap_manager not importable")
+        return
+
+    mgr = object.__new__(KunpengSwapManager)
+    mgr.enable_swap_index_k_in = True
+    mgr.enable_swap_index_k_cp = True
+    mgr._idle_forward = False
+    mgr._ensure_index_k_state()
+    mgr._cp_shard = torch.zeros(1, dtype=torch.uint8)
+
+    # Full layers 0..5, leading direct run 0/1 -> swapped 2,3,4,5.
+    pool = _cp_pool_stub({0, 1, 2, 3, 4, 5}, direct_layers={0, 1})
+    assert [mgr._index_k_cp_phase_for(pool, lid) for lid in (2, 3, 4, 5)] == [
+        0,
+        1,
+        0,
+        1,
+    ]
+
+    # ddr_to_local: block 0 -> dst 0, block 1 -> dst 1, block 2 foreign (-1).
+    page_size = 4
+    layout = CpLayout(
+        runs=(CpRun(0, 0, 0, 2),),
+        ddr_to_local=torch.tensor([0, 1, -1], dtype=torch.int32),
+        num_blocks=2,
+        shard_blocks=2,
+    )
+    mgr.set_index_k_cp_plan(pool, layout, page_size)
+    # slot 5 = block 1, offset 1 -> dst block 1 * page_size + 1 = 5.
+    loc = torch.tensor([5, 1, 9, -1], dtype=torch.int32)
+    assert mgr.remap_index_k_cp_slots(loc).tolist() == [5, 1, -1, -1]
+
+    mgr.set_index_k_cp_cache_loc(torch.tensor([7, 7, -1, -1], dtype=torch.int32))
+    assert mgr.get_index_k_cp_hbm_write_loc(loc).tolist() == [7, 7, -1, -1]
+
+    mgr.clear_index_k_cp_plan()
+    try:
+        mgr.remap_index_k_cp_slots(loc)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("no plan must fail loudly on a slot remap")
+
+
+def test_index_k_cp_fp8_init_allocates_scale_shard():
+    """M: fp8 CP stays enabled and allocates a scale shard + gather buffer."""
+    try:
+        import sglang.srt.layers.dp_attention as dp_attention
+        from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import (
+            KunpengSwapManager,
+        )
+    except Exception:
+        print("  [skip] swap_manager not importable")
+        return
+
+    class _FakeHbwPool:
+        def __init__(self):
+            self.allocs = []
+
+        def alloc(self, shape, dtype):
+            tensor = torch.zeros(shape, dtype=dtype)
+            self.allocs.append((tuple(shape), dtype))
+            return tensor
+
+    def make_mgr(num_slots, head_dim):
+        mgr = object.__new__(KunpengSwapManager)
+        mgr.enable_swap_index_k_in = True
+        mgr.enable_swap_index_k_cp = True
+        mgr._idle_forward = False
+        mgr._hbw_pool = _FakeHbwPool()
+        mgr._ensure_index_k_state()
+        mgr._index_k_hbm_buffers = [
+            torch.zeros(num_slots, head_dim, dtype=torch.uint8),
+            None,
+        ]
+        return mgr
+
+    page_size, head_dim, num_slots = 4, 8, 64
+    shard_tokens = 2 * page_size
+    created = []
+
+    def fake_create(dtype, shape):
+        tensor = torch.zeros(shape, dtype=dtype)
+        created.append((dtype, tuple(shape)))
+        return tensor
+
+    ns = torch.ops.sgl_kernel
+    patched = {
+        "create_shm_tensor_kunpeng": getattr(ns, "create_shm_tensor_kunpeng", None),
+        "shm_remaining_bytes_kunpeng": getattr(
+            ns, "shm_remaining_bytes_kunpeng", None
+        ),
+    }
+    ns.create_shm_tensor_kunpeng = fake_create
+    ns.shm_remaining_bytes_kunpeng = lambda: 1 << 30
+    saved_rank = dp_attention.get_attention_tp_rank
+    saved_size = dp_attention.get_attention_tp_size
+    dp_attention.get_attention_tp_rank = lambda: 1
+    dp_attention.get_attention_tp_size = lambda: 8
+    try:
+        fp8_mgr = make_mgr(num_slots, head_dim)
+        fp8_mgr._init_index_k_cp(
+            num_slots, head_dim, torch.uint8, page_size, has_scale=True
+        )
+        assert fp8_mgr.enable_swap_index_k_cp, "fp8 must not disable CP"
+        assert fp8_mgr._cp_has_scale is True
+        assert created == [
+            (torch.uint8, (2, shard_tokens, head_dim)),
+            (torch.uint8, (2, shard_tokens, 1)),
+        ], created
+        assert fp8_mgr._cp_scale_shard.shape == (2, shard_tokens, 1)
+        assert [tuple(b.shape) for b in fp8_mgr._cp_scale_gather_bufs] == [
+            (num_slots,),
+            (num_slots,),
+        ]
+        assert all(
+            b.dtype == torch.uint8 for b in fp8_mgr._cp_scale_gather_bufs
+        )
+        assert fp8_mgr._cp_event_tensors[0].numel() == 9, (
+            "bf16 sizing is 8; the scale chunk adds one event"
+        )
+
+        created.clear()
+        bf16_mgr = make_mgr(num_slots, head_dim)
+        bf16_mgr._index_k_hbm_buffers = [
+            torch.zeros(num_slots, head_dim, dtype=torch.bfloat16),
+            None,
+        ]
+        bf16_mgr._init_index_k_cp(
+            num_slots, head_dim, torch.bfloat16, page_size, has_scale=False
+        )
+        assert created == [(torch.bfloat16, (2, shard_tokens, head_dim))], created
+        assert bf16_mgr._cp_scale_shard is None
+        assert bf16_mgr._cp_scale_gather_bufs == [None, None]
+        assert bf16_mgr._cp_event_tensors[0].numel() == 8
+
+        created.clear()
+        bare_mgr = make_mgr(num_slots, head_dim)
+        bare_mgr._init_index_k_cp(
+            num_slots, head_dim, torch.uint8, page_size, has_scale=False
+        )
+        assert not bare_mgr.enable_swap_index_k_cp, (
+            "a uint8 pool without a scale row cannot be sharded"
+        )
+        assert created == []
+    finally:
+        for name, fn in patched.items():
+            if fn is None:
+                try:
+                    delattr(ns, name)
+                except AttributeError:
+                    pass
+            else:
+                setattr(ns, name, fn)
+        dp_attention.get_attention_tp_rank = saved_rank
+        dp_attention.get_attention_tp_size = saved_size
+
+
+def test_index_k_cp_scale_mirror_excluded_under_cp():
+    """M: CP and block-wise are exclusive -- CP never hands out the HBM mirror."""
+    try:
+        from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import (
+            KunpengSwapManager,
+        )
+    except Exception:
+        print("  [skip] swap_manager not importable")
+        return
+
+    mgr = object.__new__(KunpengSwapManager)
+    mgr.enable_swap_index_k_in = True
+    mgr.enable_swap_index_k_blockwise = True
+    mgr.enable_swap_index_k_cp = True
+    mgr._idle_forward = False
+    mgr._ensure_index_k_state()
+    mgr._index_k_has_scale = True
+    mgr._index_k_scale_hbm_buffers = [
+        torch.zeros(16, dtype=torch.uint8),
+        torch.zeros(16, dtype=torch.uint8),
+    ]
+    mgr._index_k_hbm_buffers = [
+        torch.zeros(16, 4, dtype=torch.uint8),
+        torch.zeros(16, 4, dtype=torch.uint8),
+    ]
+    mgr.set_index_k_blockwise_map(
+        torch.tensor([0, 1], dtype=torch.int32),
+        torch.tensor([0, 1], dtype=torch.int32),
+        torch.tensor([0, 1, -1, -1], dtype=torch.int32),
+        page_size=4,
+    )
+    assert mgr.index_k_blockwise_uses_scale_mirror() is True
+
+    mgr._cp_active_step = True
+    assert mgr.index_k_blockwise_uses_scale_mirror() is False
+
+
 def test_index_k_blockwise_swap():
     """M: block-wise index-K swap reuses the two ping-pong mirrors + remapping.
 

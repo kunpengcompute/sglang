@@ -377,9 +377,27 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
             return
 
         if swap_mgr.enable_swap_index_k_cp and swap_mgr.index_k_cp_active_for(self):
-            # CP: the shard prefetch runs AFTER this DDR write (so it includes
-            # this step's new tokens); no HBM double-write here.
-            swap_mgr.prepare_index_k_cp(layer_id, ddr_buf)
+            # CP: the shard was prefetched layers ahead, so drain it and gather
+            # this layer's window into its mirror first; the shard predates this
+            # step's DDR write, so the new tokens are patched into the gathered
+            # window at the compacted positions afterwards.
+            swap_mgr.wait_index_k_swap_in(layer_id, self)
+            hbm_loc = swap_mgr.get_index_k_cp_hbm_write_loc(loc)
+            if getattr(self, "index_k_is_fp8", False):
+                kunpeng.set_index_k_fp8_buffer_kunpeng(
+                    swap_mgr.get_index_k_cache(layer_id),
+                    swap_mgr.get_index_k_cp_scale_buffer(layer_id),
+                    hbm_loc,
+                    index_k,
+                    profile_name="set_index_k_fp8_buffer_kunpeng@index_k_cp_hbm",
+                )
+            else:
+                kunpeng.set_kv_buffer_kunpeng(
+                    swap_mgr.get_index_k_cache(layer_id),
+                    hbm_loc,
+                    index_k,
+                    profile_name="set_kv_buffer_kunpeng@index_k_cp_hbm",
+                )
             return
         if swap_mgr.enable_swap_index_k_in:
             # Drain the layer's pending DDR->HBM copy before writing this
@@ -452,9 +470,9 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
 
         swap_mgr = KunpengSwapManager.get_instance()
         if swap_mgr.enable_swap_index_k_cp and swap_mgr.index_k_cp_active_for(self):
-            # CP: the local contiguous buffer was filled by the per-layer
-            # gather (cross-rank memcpy, not SDMA).
-            return swap_mgr.get_index_k_cp_buffer()
+            # CP: this layer's mirror holds the window gathered from the peer
+            # shards (cross-rank memcpy, not SDMA).
+            return swap_mgr.get_index_k_cache(layer_id)
         if swap_mgr.enable_swap_index_k_in:
             return swap_mgr.get_index_k_cache(layer_id)
         return self._index_k_buf(layer_id)
@@ -469,7 +487,9 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
 
         - whole-layer swap and direct-DDR indexers -> authoritative DDR row;
         - block-wise fp8 swap -> the layer's compacted HBM scale mirror, since
-          the page table the scorer uses is remapped to compacted HBM ids.
+          the page table the scorer uses is remapped to compacted HBM ids;
+        - CP -> the gathered scale row, which shares the CP page table with
+          the gathered codes.
 
         The DDR row remains the source of truth for PD / shared / HiCache and
         is still updated on every store.
@@ -483,6 +503,8 @@ class KunpengNSATokenToKVPool(MLATokenToKVPool):
         )
 
         swap_mgr = KunpengSwapManager.get_instance()
+        if swap_mgr.enable_swap_index_k_cp and swap_mgr.index_k_cp_active_for(self):
+            return swap_mgr.get_index_k_cp_scale_buffer(layer_id)
         if swap_mgr.enable_swap_index_k_in:
             hbm_scale = swap_mgr.get_index_k_scale_cache(layer_id)
             if hbm_scale is not None:

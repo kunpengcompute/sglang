@@ -1871,6 +1871,8 @@ class KunpengGraphRunner:
             inputs.append(self.swap_mgr._cp_plan_src)
             inputs.append(self.swap_mgr._cp_plan_dst)
             inputs.append(self.swap_mgr._cp_plan_blocks)
+            # Compacted write positions for the post-gather patch write.
+            inputs.append(self.swap_mgr._cp_hbm_cache_loc)
             if self.swap_mgr.index_k_cp_owner_write_active_for(
                 getattr(forward_batch, "token_to_kv_pool", None)
             ):
@@ -2063,10 +2065,14 @@ class KunpengGraphRunner:
             # per-phase SDMA event tables are non-return-value parameters of
             # kupl_sdma_memcpy_chunked / kupl_sdma_wait_all, so both phases must
             # be registered here or capture fails on the first CP shard copy.
+            # The scale shard / gathered scale row are the fp8 CP counterparts
+            # of the code shard / gathered codes.
             for buf in (
                 self.swap_mgr._cp_shard,
                 *self.swap_mgr._cp_event_tensors,
                 *self.swap_mgr._cp_event_num_tensors,
+                self.swap_mgr._cp_scale_shard,
+                *self.swap_mgr._cp_scale_gather_bufs,
             ):
                 if buf is not None:
                     fixed.append(buf)

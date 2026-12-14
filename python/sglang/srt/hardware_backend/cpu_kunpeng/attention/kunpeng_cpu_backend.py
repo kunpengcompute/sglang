@@ -1948,7 +1948,7 @@ class KunpengCpuBackend(AttentionBackend):
     ) -> None:
         """Build this step's cross-rank gather plan.
 
-        Prefill, fp8, full-stream scoring and LC CP keep the legacy path by
+        Prefill, full-stream scoring and LC CP keep the legacy path by
         returning without a plan. An unserviceable plan raises: a silent
         per-rank fallback would deadlock the socket barrier.
         """
@@ -1962,7 +1962,6 @@ class KunpengCpuBackend(AttentionBackend):
             or table is None
             or table.numel() == 0
             or forward_batch.forward_mode.is_extend_without_speculative()
-            or getattr(pool, "index_k_is_fp8", False)
         ):
             return
 
@@ -2014,6 +2013,11 @@ class KunpengCpuBackend(AttentionBackend):
 
         swap_mgr.set_index_k_cp_plan(pool, layout, page_size)
         metadata.indexer_block_table_hbm = layout.ddr_to_local[table]
+        # Compacted write positions for this step's new tokens, built outside
+        # capture exactly like the block-wise hbm_cache_loc.
+        swap_mgr.set_index_k_cp_cache_loc(
+            swap_mgr.remap_index_k_cp_slots(forward_batch.out_cache_loc)
+        )
         write_loc = (
             swap_mgr.build_cp_owner_write_loc(
                 forward_batch.out_cache_loc, page_size

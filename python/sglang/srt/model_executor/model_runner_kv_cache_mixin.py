@@ -587,17 +587,13 @@ class ModelRunnerKVCacheMixin:
                     leading_count = leading_full_indexer_layers(
                         self.model_config.hf_config
                     )
-                    # Opt-in: extend the direct-DDR run by the next full
-                    # indexers so the first swap-in stall moves off the
-                    # forward head. Degenerate models (no leading run) must
-                    # keep their legacy all-swap behaviour rather than
-                    # silently turning layer 0 into a direct layer.
-                    extra_count = (
-                        int(envs.SGLANG_KUNPENG_INDEX_K_EXTRA_DIRECT.get())
-                        if leading_count > 0
-                        else 0
-                    )
-                    extra_count = max(extra_count, 0)
+                    # The direct-DDR run is the leading run plus the NEXT full
+                    # indexer (GLM-5.3: 0/1/2 + 6): that moves the first
+                    # swap-in stall off the forward head and defers both first
+                    # copies past the run. Degenerate models (no leading run)
+                    # keep their legacy all-swap behaviour rather than silently
+                    # turning layer 0 into a direct layer.
+                    extra_count = 1 if leading_count > 0 else 0
                     leading_ids = leading_indexer_layer_ids(
                         self.model_config.hf_config, leading_count
                     )

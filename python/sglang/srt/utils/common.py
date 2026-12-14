@@ -318,11 +318,24 @@ def is_kunpeng_swap_index_k_blockwise() -> bool:
 
 
 def is_kunpeng_index_k_cp() -> bool:
-    """Whether the DSA index-K cache uses the cross-rank shard + gather path."""
-    return (
-        is_kunpeng_swap_index_k_in()
-        and os.environ.get("SGLANG_KUNPENG_INDEX_K_CP") == "1"
-    )
+    """Whether the DSA index-K cache uses the cross-rank shard + gather path.
+
+    CP has no on-switch: it only pays off when the index-K segment is shared
+    (and therefore NUMA interleaved) across at least one socket, so it follows
+    the index-K swap switch plus ``SGLANG_KUNPENG_INDEXER_SHARE_GROUP`` in
+    {8, 16}. ``SGLANG_KUNPENG_INDEX_K_CP=0`` is the kill switch that forces the
+    legacy whole-layer swap.
+    """
+    if not is_kunpeng_swap_index_k_in():
+        return False
+    if os.environ.get("SGLANG_KUNPENG_INDEX_K_CP") == "0":
+        return False
+    raw = os.environ.get("SGLANG_KUNPENG_INDEXER_SHARE_GROUP")
+    try:
+        group = int(raw) if raw else 0
+    except ValueError:
+        return False
+    return group in (8, 16)
 
 
 def is_kunpeng_graph_capture() -> bool:

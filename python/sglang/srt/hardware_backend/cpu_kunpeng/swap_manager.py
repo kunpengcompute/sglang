@@ -46,11 +46,17 @@ Behavior (controlled by environment variables):
     overridable via SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS) the step
     automatically falls back to the whole-layer swap instead of overflowing
     the SDMA driver.
-    SGLANG_KUNPENG_INDEX_K_EXTRA_DIRECT=N keeps the next N FULL indexers after
-    the config-derived leading run in DDR too (GLM-5.3 with N=1: layer 6) and
-    defers the first two swap-in issues until that run ends (L10 after the
-    leading run, L14 after the first extra direct layer), so no index-K DMA
-    competes with the direct layers' DDR reads at the forward head.
+    The direct-DDR set is the config-derived leading run of FULL indexers plus
+    the NEXT full indexer (GLM-5.3: layers 0/1/2 + layer 6); the first two
+    swap-in issues are deferred until that run ends (L10 after the leading run,
+    L14 after the extra direct layer), so no index-K DMA competes with the
+    direct layers' DDR reads at the forward head.
+    Cross-rank CP replaces the whole-pool copy with a per-rank shard copy into
+    the KuPL SHM window plus a cross-rank gather of this rank's scoring window.
+    It rides the same two-layer ping-pong schedule (shard issued two layers
+    ahead, gather at the layer's swap-in wait) and follows
+    SGLANG_KUNPENG_INDEXER_SHARE_GROUP in {8, 16} instead of its own switch;
+    SGLANG_KUNPENG_INDEX_K_CP=0 forces the legacy whole-layer swap.
 
     fp8 additionally needs a SCALE mirror in block-wise mode. The pool keeps
     one ue8m0 scale byte per token in a separate ``[num_slots]`` uint8 row,
@@ -261,6 +267,14 @@ class KunpengSwapManager:
         self._cp_shard: Optional[torch.Tensor] = None
         self._cp_event_tensors = [None, None]
         self._cp_event_num_tensors = [None, None]
+        # Scaled pools only (today fp8 e4m3 + ue8m0): the one-byte-per-token
+        # scale shard and its full-pool local gather buffers (one per ping-pong
+        # mirror). The scorer resolves codes and scale through the SAME
+        # compacted page table, so both must be sharded and gathered into one
+        # coordinate system.
+        self._cp_has_scale: bool = False
+        self._cp_scale_shard: Optional[torch.Tensor] = None
+        self._cp_scale_gather_bufs = [None, None]
         self._cp_plan_run_num: Optional[torch.Tensor] = None
         self._cp_plan_owners: Optional[torch.Tensor] = None
         self._cp_plan_src: Optional[torch.Tensor] = None
@@ -270,6 +284,9 @@ class KunpengSwapManager:
         self._cp_pool = None
         self._cp_active_step = False
         self._cp_write_loc: Optional[torch.Tensor] = None
+        self._cp_ddr_to_local: Optional[torch.Tensor] = None
+        self._cp_hbm_cache_loc: Optional[torch.Tensor] = None
+        self._index_k_cp_phase_map = None
         self._cp_shard_blocks = 0
         self._cp_num_blocks = 0
         # Legacy alias (buffer 0) for introspection / external callers.
@@ -965,6 +982,18 @@ class KunpengSwapManager:
             self._cp_event_tensors = [None, None]
         if not hasattr(self, "_cp_event_num_tensors"):
             self._cp_event_num_tensors = [None, None]
+        if not hasattr(self, "_cp_has_scale"):
+            self._cp_has_scale = False
+        if not hasattr(self, "_cp_scale_shard"):
+            self._cp_scale_shard = None
+        if not hasattr(self, "_cp_scale_gather_bufs"):
+            self._cp_scale_gather_bufs = [None, None]
+        if not hasattr(self, "_cp_ddr_to_local"):
+            self._cp_ddr_to_local = None
+        if not hasattr(self, "_cp_hbm_cache_loc"):
+            self._cp_hbm_cache_loc = None
+        if not hasattr(self, "_index_k_cp_phase_map"):
+            self._index_k_cp_phase_map = None
         if not hasattr(self, "_cp_plan_run_num"):
             self._cp_plan_run_num = None
         if not hasattr(self, "_cp_plan_owners"):
@@ -1084,7 +1113,9 @@ class KunpengSwapManager:
             and self.enable_swap_index_k_cp
             and self._cp_shard is None
         ):
-            self._init_index_k_cp(num_slots, index_head_dim, dtype, page_size)
+            self._init_index_k_cp(
+                num_slots, index_head_dim, dtype, page_size, has_scale
+            )
 
     def _disable_index_k_cp(self, reason: str, *args) -> None:
         logger.warning("index-K CP disabled: " + reason, *args)
@@ -1096,9 +1127,18 @@ class KunpengSwapManager:
         index_head_dim: int,
         dtype: torch.dtype,
         page_size: Optional[int],
+        has_scale: bool = False,
     ) -> None:
         """Allocate the CP shard window; every rank must allocate it in the
-        same order so ``get_peer_shm_baseptr`` maps the same offset."""
+        same order so ``get_peer_shm_baseptr`` maps the same offset.
+
+        A scaled pool (``has_scale``, today fp8 e4m3 + ue8m0) also gets a
+        one-byte-per-token scale shard and a full-pool local scale gather
+        buffer: the scorer resolves codes and scale through the SAME compacted
+        page table, so both must be sharded and gathered into one coordinate
+        system. The scale shard is shaped ``[2, tokens, 1]`` so the existing
+        gather kernel's ``[2, tokens, dim]`` contract serves both.
+        """
         if not self.enable_swap_index_k_cp:
             return
         if page_size is None or page_size <= 0:
@@ -1114,9 +1154,9 @@ class KunpengSwapManager:
                 "index-K CP needs the target pool's full-size gather buffer; "
                 "initialize the target runner's index-K buffers first."
             )
-        if dtype == torch.uint8:
+        if dtype == torch.uint8 and not has_scale:
             self._disable_index_k_cp(
-                "fp8 scale rows are not sharded/gathered yet"
+                "uint8 index-K without a per-token scale row"
             )
             return
         try:
@@ -1148,7 +1188,8 @@ class KunpengSwapManager:
             INDEX_K_CP_GROUP_SIZE
         )
         shard_tokens = shard_blocks * int(page_size)
-        shard_bytes = shard_tokens * index_head_dim * 2
+        elem_size = int(torch.empty(0, dtype=dtype).element_size())
+        shard_bytes = shard_tokens * index_head_dim * elem_size
         try:
             self._cp_shard = torch.ops.sgl_kernel.create_shm_tensor_kunpeng(
                 dtype, [2, shard_tokens, index_head_dim]
@@ -1158,7 +1199,35 @@ class KunpengSwapManager:
                 "index-K CP is enabled but the SHM shard allocation failed "
                 f"({exc}); requested {shard_bytes / (1024 * 1024):.1f} MiB x2."
             ) from exc
-        max_events = max(8, shard_bytes // (14 * 1024 * 1024) + 2)
+        self._cp_has_scale = bool(has_scale)
+        self._cp_scale_shard = None
+        self._cp_scale_gather_bufs = [None, None]
+        if has_scale:
+            # Same allocation order on every rank: code shard first, scale
+            # shard second, so get_peer_shm_baseptr maps identical offsets.
+            try:
+                self._cp_scale_shard = (
+                    torch.ops.sgl_kernel.create_shm_tensor_kunpeng(
+                        torch.uint8, [2, shard_tokens, 1]
+                    )
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    "index-K CP is enabled but the SHM scale shard allocation "
+                    f"failed ({exc}); requested "
+                    f"{shard_tokens / (1024 * 1024):.1f} MiB x2."
+                ) from exc
+            # One gathered scale row per ping-pong mirror: the prefetch pipeline
+            # keeps two layers in flight, each with its own gathered window.
+            self._cp_scale_gather_bufs = [
+                self._hbw_pool.alloc((int(num_slots),), dtype=torch.uint8)
+                for _ in range(2)
+            ]
+        chunk_bytes = 14 * 1024 * 1024
+        max_events = max(8, shard_bytes // chunk_bytes + 2)
+        if has_scale:
+            # The scale shard adds one more chunked copy to the same table.
+            max_events += 1
         self._cp_event_tensors = [
             torch.zeros(max_events, dtype=torch.int32) for _ in range(2)
         ]
@@ -1173,12 +1242,13 @@ class KunpengSwapManager:
         self._ensure_index_k_cp_plan_tensors()
         logger.info(
             "index-K CP: group=%d rank=%d blocks=%d shard_blocks=%d "
-            "shard=%.1f MiB x2",
+            "shard=%.1f MiB x2 has_scale=%s",
             INDEX_K_CP_GROUP_SIZE,
             group_rank,
             num_blocks,
             shard_blocks,
             shard_bytes / (1024 * 1024),
+            self._cp_has_scale,
         )
 
     def _ensure_index_k_cp_plan_tensors(self) -> None:
@@ -1218,6 +1288,8 @@ class KunpengSwapManager:
         self._cp_active_step = False
         self._cp_pool = None
         self._cp_write_loc = None
+        self._cp_ddr_to_local = None
+        self._cp_hbm_cache_loc = None
         if self._cp_plan_run_num is not None:
             self._cp_plan_run_num.zero_()
 
@@ -1244,6 +1316,7 @@ class KunpengSwapManager:
             col[n_runs:].zero_()
         self._cp_plan_run_num[0] = n_runs
         self._cp_page_size = int(page_size)
+        self._cp_ddr_to_local = layout.ddr_to_local
         self._cp_pool = pool
         self._cp_active_step = True
 
@@ -1270,49 +1343,166 @@ class KunpengSwapManager:
     def get_index_k_cp_write_loc(self, loc: torch.Tensor) -> torch.Tensor:
         return loc if self._cp_write_loc is None else self._cp_write_loc
 
-    def get_index_k_cp_buffer(self) -> torch.Tensor:
-        buf = self._index_k_hbm_buffers[0]
+    def get_index_k_cp_scale_buffer(
+        self, layer_id: Optional[int] = None
+    ) -> torch.Tensor:
+        """Gathered ue8m0 scale row of ``layer_id``, in the codes' coordinates."""
+        buf_idx = self._index_k_buffer_for(layer_id)
+        if buf_idx is None:
+            buf_idx = self._index_k_next_buffer
+        buf = self._cp_scale_gather_bufs[buf_idx]
         if buf is None:
-            raise RuntimeError("index-K CP buffer not allocated.")
+            raise RuntimeError("index-K CP scale buffer not allocated.")
         return buf
 
-    def prepare_index_k_cp(self, layer_id: int, ddr_buf: torch.Tensor) -> None:
-        """Copy this rank's shard, then gather the local window from all shards."""
+    def _index_k_cp_phase_for(self, pool, layer_id: int) -> int:
+        """SHM phase of ``layer_id``: its position among the swapped layers.
+
+        Derived from the pool's layer topology alone, so every rank of the CP
+        group picks the same phase for the same layer and two in-flight layers
+        never share one.
+        """
+        key = id(pool)
+        cached = self._index_k_cp_phase_map
+        if cached is None or cached[0] != key:
+            swapped = [
+                lid
+                for lid in self._index_k_layer_ids(pool)
+                if not self._is_direct_index_k_layer(lid, pool)
+            ]
+            cached = (key, {lid: i % 2 for i, lid in enumerate(swapped)})
+            self._index_k_cp_phase_map = cached
+        return cached[1].get(layer_id, int(layer_id) % 2)
+
+    def remap_index_k_cp_slots(self, loc: torch.Tensor) -> torch.Tensor:
+        """Remap flat DDR slots to the gathered window's compacted positions.
+
+        Same contract as the block-wise remap: rows outside this rank's window
+        (padding / foreign blocks) stay ``-1`` so the store kernel skips them.
+        """
         self._ensure_index_k_state()
-        if not self.enable_swap_index_k_cp or self._cp_shard is None:
-            return
-        phase = (int(layer_id) // 4) % 2
+        ddr_to_local = self._cp_ddr_to_local
+        if ddr_to_local is None:
+            raise RuntimeError(
+                "index-K CP: no gather plan published for this step; "
+                "remap_index_k_cp_slots must run after set_index_k_cp_plan."
+            )
+        page_size = int(self._cp_page_size)
+        if int(ddr_to_local.numel()) == 0:
+            return torch.full_like(loc, -1)
+        safe = loc >= 0
+        clamped = loc.clamp(min=0)
+        block = clamped // page_size
+        offset = clamped % page_size
+        block = block.clamp(max=int(ddr_to_local.numel()) - 1)
+        local_block = ddr_to_local[block]
+        slot = local_block * page_size + offset
+        slot[~safe | (local_block < 0)] = -1
+        return slot
+
+    def set_index_k_cp_cache_loc(self, hbm_cache_loc: torch.Tensor) -> None:
+        """Store this step's compacted CP write loc (built outside capture)."""
+        self._ensure_index_k_state()
+        self._cp_hbm_cache_loc = hbm_cache_loc
+
+    def get_index_k_cp_hbm_write_loc(self, loc: torch.Tensor) -> torch.Tensor:
+        self._ensure_index_k_state()
+        cached = self._cp_hbm_cache_loc
+        if cached is None:
+            return self.remap_index_k_cp_slots(loc)
+        return cached
+
+    def _issue_index_k_cp_shard(
+        self,
+        layer_id: int,
+        pool,
+        ddr_buf: torch.Tensor,
+        scale_ddr: Optional[torch.Tensor] = None,
+    ) -> None:
+        """SDMA this rank's 1/group_size shard of ``layer_id`` into the SHM window.
+
+        Issued WITHOUT waiting: the ping-pong pipeline runs it while earlier
+        layers compute. The shard therefore holds the pool as of issue time --
+        this step's new tokens are patched into the gathered window instead.
+        """
+        if self._cp_has_scale and scale_ddr is None:
+            raise RuntimeError(
+                "index-K CP on a scaled pool needs the layer's DDR scale "
+                "row; pass pool.index_k_scale_buffer[layer] as scale_ddr."
+            )
+        if scale_ddr is not None and self._cp_scale_shard is None:
+            raise RuntimeError(
+                "index-K CP: a DDR scale row was passed but no scale shard was "
+                "allocated; init_index_k_buffer must run with has_scale=True."
+            )
+        if scale_ddr is not None and int(scale_ddr.shape[0]) != int(
+            ddr_buf.shape[0]
+        ):
+            raise RuntimeError(
+                "index-K CP: scale row length "
+                f"{int(scale_ddr.shape[0])} != code slot count "
+                f"{int(ddr_buf.shape[0])}; the scale shard shares the code "
+                "pool's flat slot space."
+            )
+        phase = self._index_k_cp_phase_for(pool, layer_id)
         shard_tokens = int(self._cp_shard.shape[1])
         start = int(self._cp_group_rank) * shard_tokens
         avail = max(0, min(shard_tokens, int(ddr_buf.shape[0]) - start))
+        if avail <= 0:
+            return
         row_bytes = ddr_buf.shape[1] * ddr_buf.element_size()
-        # New tokens may live in a peer's shard, so all DDR writes must land first.
-        kunpeng.shm_fence_kunpeng(INDEX_K_CP_GROUP_SIZE)
-        if avail > 0:
-            phase_bytes = (
-                self._cp_shard.numel() * self._cp_shard.element_size() // 2
+        max_pending = max(1, int(self._cp_event_tensors[phase].numel()))
+        phase_bytes = (
+            self._cp_shard.numel() * self._cp_shard.element_size() // 2
+        )
+        kunpeng.kupl_sdma_memcpy_chunked(
+            self._cp_shard,
+            ddr_buf,
+            self._cp_event_tensors[phase],
+            self._cp_event_num_tensors[phase],
+            int(phase) * phase_bytes,
+            int(start) * row_bytes,
+            int(avail) * row_bytes,
+            14 * 1024 * 1024,
+            max_pending,
+        )
+        if scale_ddr is not None:
+            scale_row_bytes = int(scale_ddr.element_size())
+            scale_phase_bytes = (
+                self._cp_scale_shard.numel()
+                * self._cp_scale_shard.element_size()
+                // 2
             )
             kunpeng.kupl_sdma_memcpy_chunked(
-                self._cp_shard,
-                ddr_buf,
+                self._cp_scale_shard,
+                scale_ddr,
                 self._cp_event_tensors[phase],
                 self._cp_event_num_tensors[phase],
-                int(phase) * phase_bytes,
-                int(start) * row_bytes,
-                int(avail) * row_bytes,
+                int(phase) * scale_phase_bytes,
+                int(start) * scale_row_bytes,
+                int(avail) * scale_row_bytes,
                 14 * 1024 * 1024,
-                max(1, int(self._cp_event_tensors[phase].numel())),
+                max_pending,
             )
-            kunpeng.kupl_sdma_wait_all(
-                self._cp_event_tensors[phase],
-                self._cp_event_num_tensors[phase],
-                profile_name="kupl_sdma_wait_all@index_k_cp_shard",
-            )
-        # Every rank enters the second fence, even with an empty tail shard.
+
+    def _gather_index_k_cp_layer(self, layer_id: int, pool, buf_idx: int) -> None:
+        """Drain this rank's shard copy, fence the group, gather into a mirror.
+
+        One collective fence per layer: every rank must have published its
+        shard before any rank reads a peer's window.
+        """
+        phase = self._index_k_cp_phase_for(pool, layer_id)
+        kunpeng.kupl_sdma_wait_all(
+            self._cp_event_tensors[phase],
+            self._cp_event_num_tensors[phase],
+            profile_name="kupl_sdma_wait_all@index_k_cp_shard",
+        )
         kunpeng.shm_fence_kunpeng(INDEX_K_CP_GROUP_SIZE)
+        hbm = self._index_k_hbm_buffers[buf_idx]
+        row_bytes = hbm.shape[1] * hbm.element_size()
         kunpeng.shm_index_k_gather_kunpeng(
             self._cp_shard,
-            self.get_index_k_cp_buffer(),
+            hbm,
             self._cp_plan_run_num,
             self._cp_plan_owners,
             self._cp_plan_src,
@@ -1323,6 +1513,21 @@ class KunpengSwapManager:
             int(self._cp_group_rank),
             int(self._cp_group_size),
         )
+        if self._cp_has_scale:
+            scale_buf = self._cp_scale_gather_bufs[buf_idx]
+            kunpeng.shm_index_k_gather_kunpeng(
+                self._cp_scale_shard,
+                scale_buf,
+                self._cp_plan_run_num,
+                self._cp_plan_owners,
+                self._cp_plan_src,
+                self._cp_plan_dst,
+                self._cp_plan_blocks,
+                int(self._cp_page_size) * int(scale_buf.element_size()),
+                phase,
+                int(self._cp_group_rank),
+                int(self._cp_group_size),
+            )
 
     def index_k_blockwise_uses_scale_mirror(self) -> bool:
         """Whether block-wise scoring must read a compacted HBM scale row.
@@ -1330,13 +1535,16 @@ class KunpengSwapManager:
         True only for a scaled index-K pool while block-wise swap is active
         this step. Whole-layer swap (compaction off / event-budget fallback)
         and direct DDR indexers keep reading the authoritative DDR scale row
-        instead.
+        instead. CP and block-wise are mutually exclusive: a CP step gathers
+        its own scale row into the compacted CP coordinates, so the block-wise
+        scale mirror must not be handed out.
         """
         self._ensure_index_k_state()
         return bool(
             self._index_k_has_scale
             and self._index_k_scale_hbm_buffers[0] is not None
             and self.index_k_blockwise_active()
+            and not (self.enable_swap_index_k_cp and self._cp_active_step)
         )
 
     def index_k_hbm_capacity_pages(self, page_size: int) -> int:
@@ -1522,6 +1730,7 @@ class KunpengSwapManager:
         layer_id: int,
         index_k_ddr: torch.Tensor,
         index_k_scale_ddr: Optional[torch.Tensor] = None,
+        pool=None,
     ) -> None:
         """Copy one FULL layer's index-K DDR cache into an HBM mirror via SDMA.
 
@@ -1585,7 +1794,11 @@ class KunpengSwapManager:
         if event_tensor is None or event_num_tensor is None:
             raise RuntimeError("index-K SDMA event tables not initialised.")
 
-        if self.index_k_blockwise_active():
+        if pool is not None and self.index_k_cp_active_for(pool):
+            self._issue_index_k_cp_shard(
+                layer_id, pool, index_k_ddr, index_k_scale_ddr
+            )
+        elif self.index_k_blockwise_active():
             scale_hbm = self._index_k_scale_hbm_buffers[buf_idx]
             if self._index_k_has_scale and scale_hbm is None:
                 raise RuntimeError(
@@ -1827,10 +2040,6 @@ class KunpengSwapManager:
         ):
             return
         pool = forward_batch.token_to_kv_pool
-        if self.index_k_cp_active_for(pool):
-            # CP does its own per-layer shard copy + gather; the ping-pong
-            # whole-layer prefetch must stay out of the way.
-            return
         # New forward: mirrors' events were drained by their consumers. Reset
         # bookkeeping; event counters are left untouched (appending to an
         # already-empty table is a no-op).
@@ -1841,6 +2050,7 @@ class KunpengSwapManager:
                 layer_id,
                 pool.index_k_buffer[layer_id - start],
                 self._index_k_scale_ddr_for(pool, layer_id),
+                pool=pool,
             )
 
     def swap_first_index_k_layer(self, forward_batch) -> None:
@@ -1866,8 +2076,6 @@ class KunpengSwapManager:
         ):
             return
         pool = forward_batch.token_to_kv_pool
-        if self.index_k_cp_active_for(pool):
-            return
         if not any(self._index_k_buffer_free):
             return
         start = getattr(pool, "start_layer", 0)
@@ -1880,7 +2088,10 @@ class KunpengSwapManager:
             if layer_id in self._index_k_buffer_layers:
                 continue
             self.swap_index_k_layer(
-                layer_id, buf, self._index_k_scale_ddr_for(pool, layer_id)
+                layer_id,
+                buf,
+                self._index_k_scale_ddr_for(pool, layer_id),
+                pool=pool,
             )
             return
 
@@ -1897,12 +2108,6 @@ class KunpengSwapManager:
         """
         self._ensure_index_k_state()
         if not self.enable_swap_index_k_in or self._idle_forward:
-            return
-        if self.index_k_cp_active_for(forward_batch.token_to_kv_pool):
-            # CP gathers per layer; no whole-layer prefetch schedule at all.
-            self._reset_index_k_pipeline()
-            self._index_k_armed = False
-            self._index_k_second_pending = False
             return
         self._compute_index_k_schedule(forward_batch)
         if self._index_k_warmup_after_layer is None:
@@ -1931,8 +2136,6 @@ class KunpengSwapManager:
         self._ensure_index_k_state()
         if not self.enable_swap_index_k_in or self._idle_forward:
             return
-        if self.index_k_cp_active_for(forward_batch.token_to_kv_pool):
-            return
         warmup = self._index_k_warmup_after_layer
         if warmup is None:
             self.swap_next_index_k_layer(layer_id, forward_batch)
@@ -1949,7 +2152,9 @@ class KunpengSwapManager:
         if self._index_k_armed and not self._index_k_second_pending:
             self.swap_next_index_k_layer(layer_id, forward_batch)
 
-    def wait_index_k_swap_in(self, layer_id: Optional[int] = None) -> None:
+    def wait_index_k_swap_in(
+        self, layer_id: Optional[int] = None, pool=None
+    ) -> None:
         """Drain the DDR→HBM copy events of ``layer_id``'s mirror.
 
         Must run before the pool double-writes new tokens into that mirror,
@@ -1961,10 +2166,30 @@ class KunpengSwapManager:
         block-wise mode the same per-mirror event table carries the page DMAs,
         so the wait likewise only drains the mirror of ``layer_id`` and leaves
         the other mirror's in-flight copy alone.
+
+        Under CP the shard copy was issued layers ahead, so this hook drains
+        that copy, fences the group and gathers ``layer_id``'s window into its
+        mirror instead.
         """
         if not self.enable_swap_index_k_in:
             return
         self._ensure_index_k_state()
+
+        if pool is not None and self.index_k_cp_active_for(pool):
+            buf_idx = self._index_k_buffer_for(layer_id)
+            if buf_idx is None:
+                # The gather is collective: every rank must enter it for the
+                # same layer. A layer that was never issued would leave this
+                # rank out of the fence and hang the socket group, so fail
+                # loudly instead.
+                raise RuntimeError(
+                    f"index-K CP: layer {layer_id} has no shard prefetch in "
+                    "flight; the ping-pong schedule must issue every swapped "
+                    "full layer before its indexer runs."
+                )
+            self._gather_index_k_cp_layer(layer_id, pool, buf_idx)
+            self._index_k_buffer_free[buf_idx] = True
+            return
 
         buf_idx = self._index_k_buffer_for(layer_id)
         indices = (
