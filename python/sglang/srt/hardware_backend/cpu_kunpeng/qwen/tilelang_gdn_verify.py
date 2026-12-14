@@ -35,7 +35,7 @@ import torch
 import tilelang
 import tilelang.language as T
 
-from .tilelang_common import precompile_jobs
+from .tilelang_common import affinity_cpus, affinity_summary, precompile_jobs
 
 _PASS_CONFIGS = {
     tilelang.PassConfigKey.TL_ASCEND_AUTO_SYNC: False,
@@ -51,10 +51,10 @@ _registered = set()
 _precompiling = False
 
 # Startup precompilation (SGLANG_KUNPENG_TL_OP_PRECOMPILE=1): rank 0 of the TP
-# group compiles every batch size ahead of the first request. The pool size is
-# the deployment node's logical CPU count; it is only an upper bound, since one
-# shape per worker is submitted.
-_PRECOMPILE_JOBS = 608
+# group compiles every batch size ahead of the first request. The default pool
+# is the process's affinity CPU count (a scheduler is usually pinned to a
+# subset of the node, not all 608 cores) unless the shared
+# SGLANG_KUNPENG_TL_OP_PRECOMPILE_JOBS overrides it.
 
 
 def _parse_fallback_batches(value):
@@ -427,9 +427,9 @@ def precompile_batches(*, state, checkpoints, q_heads, v_heads, key_dim,
     from compiling different shapes concurrently. Threads exit when the pool is
     closed. Returns the sorted list of batch sizes that failed.
     """
-    # The shared env overrides the 608 default for every TileLang operator.
+    # The shared env overrides the affinity default for every TileLang operator.
     if jobs is None:
-        jobs = precompile_jobs(_PRECOMPILE_JOBS)
+        jobs = precompile_jobs()
     wanted = [b for b in range(1, max_batch + 1) if b not in set(skip)]
     if not wanted:
         return []
@@ -445,8 +445,10 @@ def precompile_batches(*, state, checkpoints, q_heads, v_heads, key_dim,
     indices = torch.arange(max_batch, dtype=torch.int32)
     ckpt_indices = torch.arange(max_batch, dtype=torch.int32)
 
-    total_cpus = os.cpu_count() or 1
-    workers = max(1, min(int(jobs), len(wanted), total_cpus))
+    # Pin each build inside this process's cpuset; os.cpu_count() is the whole
+    # node (608) and would bind outside the scheduler's mask.
+    allowed = affinity_cpus()
+    workers = max(1, min(int(jobs), len(wanted), len(allowed)))
     started = time.perf_counter()
     failures = []
     bind_error = []
@@ -496,8 +498,8 @@ def precompile_batches(*, state, checkpoints, q_heads, v_heads, key_dim,
     try:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = [
-                pool.submit(_compile_one, batch, (batch - 1) % total_cpus)
-                for batch in wanted
+                pool.submit(_compile_one, batch, allowed[i % len(allowed)])
+                for i, batch in enumerate(wanted)
             ]
             for future in as_completed(futures):
                 batch, cache_hit, elapsed_ms = future.result()
@@ -632,16 +634,19 @@ def precompile_gdn_verify(runner) -> None:
     if max_batch <= 0:
         skip(f"max_batch={max_batch}")
         return
+    jobs = precompile_jobs()
     if verbose:
         print(
             "[QwenVerify] precompile start: tp_rank=%d rin_in_node=%d "
             "batches=1..%d steps=%d hq=%d hv=%d kd=%d vd=%d "
-            "state_slots=%d ckpt_slots=%d cpp_fallback=%s"
+            "state_slots=%d ckpt_slots=%d cpp_fallback=%s "
+            "affinity_cpus=%s jobs=%d"
             % (
                 int(getattr(runner, "tp_rank", 0)), rin_in_node, max_batch,
                 int(checkpoints.shape[1]), q_heads, v_heads, key_dim,
                 value_dim, int(state.shape[0]), int(checkpoints.shape[0]),
                 sorted(_CONFIGURED_FALLBACK_BATCHES),
+                affinity_summary(), jobs,
             ),
             flush=True,
         )
@@ -664,6 +669,7 @@ def precompile_gdn_verify(runner) -> None:
                 key_dim=key_dim,
                 value_dim=value_dim,
                 max_batch=max_batch,
+                jobs=jobs,
                 skip=_CONFIGURED_FALLBACK_BATCHES,
             )
             if failures:

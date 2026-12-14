@@ -533,7 +533,7 @@ def prefill_shapes(chunk: int, max_seqs: int, explicit_tokens=()) -> list:
     ]
 
 
-def _precompile_shapes(shapes, geometry, jobs):
+def _precompile_shapes(shapes, geometry, jobs, cpus):
     """Compile and register every shape; returns the failed ``(tokens, seqs)``."""
     hq, hv, dk, dv, grain = geometry
     max_tokens = max(token for token, _ in shapes)
@@ -549,12 +549,7 @@ def _precompile_shapes(shapes, geometry, jobs):
     state = torch.empty((max_seqs, hv, dk, dv), dtype=torch.float32)
     qsl = torch.zeros((max_seqs + 1,), dtype=torch.int32)
 
-    try:
-        allowed = sorted(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        allowed = []
-    if not allowed:
-        allowed = list(range(max(1, os.cpu_count() or 1)))
+    allowed = list(cpus) or list(range(max(1, os.cpu_count() or 1)))
     workers = max(1, min(int(jobs), len(shapes), len(allowed)))
     bind_error = []
 
@@ -673,7 +668,8 @@ def precompile_gdn_prefill(runner) -> None:
 
     from .capabilities import get_capabilities
     from .tilelang_common import (
-        affinity_cpu_count,
+        affinity_cpus,
+        affinity_summary,
         first_gdn_layer,
         precompile_jobs,
     )
@@ -770,7 +766,8 @@ def precompile_gdn_prefill(runner) -> None:
         int(getattr(runner, "tp_rank", 0)),
         pp_size,
     )
-    jobs = precompile_jobs(affinity_cpu_count())
+    jobs = precompile_jobs()
+    cpus = affinity_cpus()
     if rin_in_node == 0:
         pad_on = _extend_pad_enabled()
         token_desc = explicit if explicit else (
@@ -779,11 +776,11 @@ def precompile_gdn_prefill(runner) -> None:
         print(
             "[QwenPrefill] precompile start: tp_rank=%d rin_in_node=%d "
             "chunk=%d seqs=1..%d shapes=%d hq=%d hv=%d dk=%d dv=%d grain=%d "
-            "jobs=%d padding=%s tokens=%s"
+            "jobs=%d affinity_cpus=%s padding=%s tokens=%s"
             % (
                 int(getattr(runner, "tp_rank", 0)), rin_in_node, chunk,
                 max_seqs, len(shapes), hq, hv, dk, dv, grain, jobs,
-                "on" if pad_on else "off", token_desc,
+                affinity_summary(), "on" if pad_on else "off", token_desc,
             ),
             flush=True,
         )
@@ -793,7 +790,7 @@ def precompile_gdn_prefill(runner) -> None:
     if rin_in_node == 0:
         try:
             failures = _precompile_shapes(
-                shapes, (hq, hv, dk, dv, grain), jobs
+                shapes, (hq, hv, dk, dv, grain), jobs, cpus
             )
             if len(failures) == len(shapes):
                 failure = (

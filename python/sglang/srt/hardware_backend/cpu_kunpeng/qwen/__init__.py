@@ -72,6 +72,23 @@ def precompile_ops(model_runner):
     """
     if not enabled():
         return
+    if (
+        os.environ.get("SGLANG_KUNPENG_GDN_VERIFY_TILELANG") == "1"
+        or os.environ.get("SGLANG_KUNPENG_GDN_PREFILL_TILELANG") == "1"
+    ):
+        # One line per rank: a scheduler process is usually pinned to a subset
+        # of the node (e.g. 32 of 608 cores), so this is the number the
+        # precompilers actually parallelize over.
+        from .tilelang_common import affinity_summary, precompile_jobs
+
+        print(
+            "[QwenTL] precompile affinity_cpus=%s jobs=%d tp_rank=%d"
+            % (
+                affinity_summary(), precompile_jobs(),
+                int(getattr(model_runner, "tp_rank", 0)),
+            ),
+            flush=True,
+        )
     from .tilelang_gdn_prefill import precompile_gdn_prefill
     from .tilelang_gdn_verify import precompile_gdn_verify
 
