@@ -397,6 +397,35 @@ class ModelRunner(ModelRunnerKVCacheMixin):
         # Parse args
         self.mem_fraction_static = mem_fraction_static
         self.device = server_args.device
+        # FlagGems/Triton-CPU 算子替换（opt-in）：仅当 SGLANG_ENABLE_FLAGGEMS=1 时激活。
+        # GraphOp/adapters 层集成：把 kuTACC 未覆盖小算子的 eager_fn
+        # （tensor_unary/binary/scalar、last_tokens、cat/contiguous 等）
+        # 替换为 FlagGems 实现。shape_infer 与图捕获结构不变；
+        # 粒度开关 SGLANG_FLAGGEMS_GRAPH_OPS（all|逗号列表|none）。
+        # 注：不做类级 forward_cpu patch——画像与 dispatch 路径分析结论：
+        # Qwen3.8-27B 热路径全部走融合 GraphOp，类 patch 验证为 dormant
+        # 代码；非融合路径模型（Llama 类）如需储备再引入。
+        if (
+            self.device == "cpu"
+            and get_bool_env_var("SGLANG_ENABLE_FLAGGEMS", "false")
+        ):
+            try:
+                from sglang.srt.graph.flaggems_adapters import (
+                    apply_flaggems_graph_adapters,
+                )
+
+                applied = apply_flaggems_graph_adapters(verbose=True)
+                if applied:
+                    logger.info(
+                        "FlagGems GraphOp adapters active for %d ops: %s",
+                        len(applied),
+                        ", ".join(applied),
+                    )
+            except Exception as graph_adapters_exc:
+                logger.warning(
+                    "FlagGems GraphOp adapters 激活失败，保持原 eager_fn: %r",
+                    graph_adapters_exc,
+                )
         self.gpu_id = gpu_id
         self.tp_rank = tp_rank
         self.tp_size = tp_size

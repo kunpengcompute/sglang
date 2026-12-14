@@ -23,6 +23,7 @@
 
 #include "capture.h"
 #include "graph.h"
+#include "cpu_kunpeng/gems_replay/gem_plan.h"
 
 namespace py = pybind11;
 
@@ -257,4 +258,58 @@ void init_graph_cpp(py::module& m)
     m.def("storage_base", &tensor_storage_base);
     m.def("storage_offset", &tensor_storage_offset);
     m.def("tensor_to_buf_and_view", &tensor_to_buf_and_view);
+
+    // --- gems replay (Triton-CPU in graph replay) ---
+    // Plans must be loaded and frozen BEFORE any graph capture/precompute;
+    // runtime reload is not supported.
+    m.def("gems_replay_enabled", []() { return gems_replay::gems_replay_enabled(); });
+    m.def("gems_plans_load", [](const std::string& manifest_path) {
+        // Returns "" on success, otherwise the error description (caller
+        // decides policy; no throw so tests can assert on the message).
+        return gems_replay::GemPlanCache::instance().load_manifest(manifest_path);
+    });
+    m.def("gems_plans_freeze", []() { gems_replay::GemPlanCache::instance().freeze(); });
+    m.def("gems_plans_frozen", []() { return gems_replay::GemPlanCache::instance().frozen(); });
+    m.def("gems_stats", []() {
+        py::dict out;
+        for (const auto& row : gems_replay::stats_snapshot()) {
+            py::dict node;
+            node["triton"] = row.triton;
+            // `native` 无累加点（REPLAY=0 路径不触碰
+            // stats_for；REPLAY=1 的 native 执行计入 fallback/fb_*），导出
+            // 恒为 0。字段与导出保留，累加点在 adapters/*.cpp（见
+            // gem_plan.h NodeStats 注释）。
+            node["native"] = row.native;
+            node["fallback"] = row.fallback;
+            node["fb_noplan"] = row.fb_noplan;
+            node["fb_launch"] = row.fb_launch;
+            out[py::str(row.node)] = node;
+        }
+        return out;
+    });
+    m.def("gems_stats_reset", []() { gems_replay::stats_reset(); });
+    m.def("gems_launch_diag", []() {
+        py::dict out;
+        out["align_fail"] = gems_replay::launch_diag().align_fail.load(std::memory_order_relaxed);
+        out["dyn_n_fail"] = gems_replay::launch_diag().dyn_n_fail.load(std::memory_order_relaxed);
+        return out;
+    });
+    m.def("gems_miss_census", []() {
+        py::dict out;
+        for (const auto& [node, geoms] : gems_replay::miss_census_snapshot()) {
+            py::dict inner;
+            for (const auto& [key, count] : geoms) inner[py::str(key)] = count;
+            out[py::str(node)] = inner;
+        }
+        return out;
+    });
+    m.def("gems_hit_census", []() {
+        py::dict out;
+        for (const auto& [node, geoms] : gems_replay::hit_census_snapshot()) {
+            py::dict inner;
+            for (const auto& [key, count] : geoms) inner[py::str(key)] = count;
+            out[py::str(node)] = inner;
+        }
+        return out;
+    });
 }

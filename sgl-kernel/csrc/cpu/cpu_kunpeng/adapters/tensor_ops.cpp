@@ -1,5 +1,6 @@
 #include "register_graph_kernels.h"
 #include <ATen/ATen.h>
+#include <cpu_kunpeng/gems_replay/gem_plan.h>
 
 // Explicit out contracts: outputs and scratch are owned by the graph planner.
 void tensor_unary(at::Tensor x, at::Tensor out, int64_t kind) {
@@ -40,16 +41,220 @@ void tensor_where(at::Tensor condition, at::Tensor x, at::Tensor y, at::Tensor o
     at::where_out(out, condition, x, y);
 }
 #define GRAPH_REGISTER(name) static KernelRegistrar r_##name(#name, make_dispatch_v<decltype(&name), &name>);
-GRAPH_REGISTER(tensor_unary)
-GRAPH_REGISTER(tensor_binary)
+// NOTE: tensor_binary 由 gems-aware wrapper 注册（r_tensor_binary_gems）——
+// 此处不得再加同名 GRAPH_REGISTER（emplace 同名不覆盖）。
+// tensor_where / tensor_select 同理改由下方 gems wrapper 注册。
 GRAPH_REGISTER(tensor_scalar)
 GRAPH_REGISTER(tensor_mean_last)
-GRAPH_REGISTER(tensor_softplus)
-GRAPH_REGISTER(tensor_select)
 GRAPH_REGISTER(tensor_scatter)
-GRAPH_REGISTER(tensor_where)
+
+// ---------------------------------------------------------------------------
+// tensor_softplus: gems-aware dispatch.
+// Same pattern as tensor_unary: keep the native entry verbatim as the
+// fallback, wrap it in a static DispatchFn that consults GemPlanCache first.
+// Softplus carries two fp32 scalars (beta, threshold) — exact-matched in the
+// PlanKey float slots and forwarded to the kernel by value.
+static void tensor_softplus_native(std::vector<at::Tensor>& tensors,
+                                   const std::vector<ScalarArg>& scalars)
+{
+    TORCH_CHECK(tensors.size() >= 2 && scalars.size() >= 2 &&
+                    std::holds_alternative<double>(scalars[0]) &&
+                    std::holds_alternative<double>(scalars[1]),
+                "tensor_softplus replay: expected [x, out] + double (beta, threshold), got ",
+                tensors.size(), " tensors / ", scalars.size(), " scalars");
+    tensor_softplus(tensors[0], tensors[1],
+                    std::get<double>(scalars[0]), std::get<double>(scalars[1]));
+}
+
+static void tensor_softplus_graph(std::vector<at::Tensor>& tensors,
+                                  const std::vector<ScalarArg>& scalars)
+{
+    if (!gems_replay::gems_replay_enabled() || scalars.size() < 2 ||
+        !std::holds_alternative<double>(scalars[0]) ||
+        !std::holds_alternative<double>(scalars[1])) {
+        // REPLAY=0 路径不再触碰 stats_for（mutex+map，每次 gem 派发
+        // µs 级锁）；native 计数仅在 REPLAY=1 时维护（三态计数只对 replay
+        // 口径有意义）。
+        return tensor_softplus_native(tensors, scalars);
+    }
+    static auto& stats = gems_replay::stats_for("tensor_softplus");
+    const auto* plan =
+        gems_replay::GemPlanCache::instance().lookup("tensor_softplus", tensors, scalars);
+    if (plan != nullptr &&
+        gems_replay::launch_pointwise_softplus(*plan, tensors,
+                                               std::get<double>(scalars[0]),
+                                               std::get<double>(scalars[1]))) {
+        stats.triton.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (plan != nullptr)  // launch 失败清 last-hit memo（恢复 census 可见性）
+        gems_replay::GemPlanCache::instance().invalidate_memo("tensor_softplus");
+    stats.fallback.fetch_add(1, std::memory_order_relaxed);
+    (plan == nullptr ? stats.fb_noplan : stats.fb_launch).fetch_add(1, std::memory_order_relaxed);
+    tensor_softplus_native(tensors, scalars);
+}
+static KernelRegistrar r_tensor_softplus_gems("tensor_softplus", &tensor_softplus_graph);
+
+// ---------------------------------------------------------------------------
+// tensor_unary: gems-aware dispatch.
+//   - native entry `tensor_unary` above is kept verbatim as the fallback;
+//   - `tensor_unary_native` is the unwrapped DispatchFn adapter so the
+//     fallback never re-enters the gems wrapper;
+//   - `tensor_unary_graph` is the registered DispatchFn: static function
+//     (no capturing lambdas — DispatchFn is a bare function pointer).
+// The registrar below replaces the previous GRAPH_REGISTER(tensor_unary);
+// same name, same KernelRegistrar slot (emplace semantics: do NOT add a
+// second same-name registrar).
+static void tensor_unary_native(std::vector<at::Tensor>& tensors,
+                                const std::vector<ScalarArg>& scalars)
+{
+    TORCH_CHECK(tensors.size() >= 2 && scalars.size() >= 1 &&
+                    std::holds_alternative<int64_t>(scalars[0]),
+                "tensor_unary replay: expected [x, out] + int64 kind scalar, got ",
+                tensors.size(), " tensors / ", scalars.size(), " scalars");
+    tensor_unary(tensors[0], tensors[1], std::get<int64_t>(scalars[0]));
+}
+
+static void tensor_unary_graph(std::vector<at::Tensor>& tensors,
+                               const std::vector<ScalarArg>& scalars)
+{
+    if (!gems_replay::gems_replay_enabled()) {
+        // REPLAY=0 路径不触碰 stats_for（理由见 tensor_softplus_graph）。
+        return tensor_unary_native(tensors, scalars);
+    }
+    static auto& stats = gems_replay::stats_for("tensor_unary");
+    const auto* plan =
+        gems_replay::GemPlanCache::instance().lookup("tensor_unary", tensors, scalars);
+    // square/sqrt/reciprocal 产物为手写 11 参无 dead ABI（silu
+    // 产物为 14 参带 dead）——按 plan 命中行区分 ABI：无 dead ABI 行（abi=p4
+    // 标记）的 kernel 符号不是 silu_forward_kernel，统一走 unary_p4 launcher
+    // 由 plan 挂钩的 symbol 决定；silu 行仍走 silu launcher。产物 ABI 由
+    // manifest 行决定（silu/sigmoid 动态行 block>0 时也走 silu ABI）。
+    if (plan != nullptr) {
+        // ABI 由 manifest 解析侧决定（GemPlan::p4_abi）：p4 = 无 dead 11 参
+        // 产物；否则 silu 14 参。wrapper 不再按 kind 自行猜测。
+        bool ok = plan->p4_abi
+                      ? gems_replay::launch_pointwise_unary_p4(*plan, tensors)
+                      : gems_replay::launch_pointwise_silu(*plan, tensors);
+        if (ok) {
+            stats.triton.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    if (plan != nullptr)  // launch 失败清 last-hit memo（恢复 census 可见性）
+        gems_replay::GemPlanCache::instance().invalidate_memo("tensor_unary");
+    stats.fallback.fetch_add(1, std::memory_order_relaxed);
+    (plan == nullptr ? stats.fb_noplan : stats.fb_launch).fetch_add(1, std::memory_order_relaxed);
+    tensor_unary_native(tensors, scalars);
+}
+static KernelRegistrar r_tensor_unary_gems("tensor_unary", &tensor_unary_graph);
+
+// ---------------------------------------------------------------------------
+// tensor_binary: gems-aware dispatch. 2-in/1-out mul ABI closed
+// from the mul_func llir define; same wrapper pattern as tensor_unary.
+// Plan rows carry kind scalars (0=add, 1=mul) — the artifact is keyed by the
+// row's own kind, so the launcher itself is kind-agnostic.
+static void tensor_binary_native(std::vector<at::Tensor>& tensors,
+                                 const std::vector<ScalarArg>& scalars)
+{
+    TORCH_CHECK(tensors.size() >= 3 && scalars.size() >= 1 &&
+                    std::holds_alternative<int64_t>(scalars[0]),
+                "tensor_binary replay: expected [x, y, out] + int64 kind scalar, got ",
+                tensors.size(), " tensors / ", scalars.size(), " scalars");
+    tensor_binary(tensors[0], tensors[1], tensors[2], std::get<int64_t>(scalars[0]));
+}
+
+static void tensor_binary_graph(std::vector<at::Tensor>& tensors,
+                                const std::vector<ScalarArg>& scalars)
+{
+    if (!gems_replay::gems_replay_enabled()) {
+        return tensor_binary_native(tensors, scalars);
+    }
+    static auto& stats = gems_replay::stats_for("tensor_binary");
+    const auto* plan =
+        gems_replay::GemPlanCache::instance().lookup("tensor_binary", tensors, scalars);
+    if (plan != nullptr && gems_replay::launch_pointwise_binary_mul(*plan, tensors)) {
+        stats.triton.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (plan != nullptr)  // launch 失败清 last-hit memo（恢复 census 可见性）
+        gems_replay::GemPlanCache::instance().invalidate_memo("tensor_binary");
+    stats.fallback.fetch_add(1, std::memory_order_relaxed);
+    (plan == nullptr ? stats.fb_noplan : stats.fb_launch).fetch_add(1, std::memory_order_relaxed);
+    tensor_binary_native(tensors, scalars);
+}
+static KernelRegistrar r_tensor_binary_gems("tensor_binary", &tensor_binary_graph);
 
 void tensor_mm(at::Tensor x, at::Tensor weight, at::Tensor out) {
     at::mm_out(out, x, weight.t());
 }
 GRAPH_REGISTER(tensor_mm)
+
+// ---------------------------------------------------------------------------
+// tensor_where gems-aware dispatch（15 参 ABI：
+// fn(off_c, mr_c, off_x, mr_x, off_y, mr_y, off_out, mr_out, n, grid×3,
+// pid×3)，cond 广播为编译期特化）。4 tensors [cond, x, y, out]。
+static void tensor_where_native(std::vector<at::Tensor>& tensors,
+                                const std::vector<ScalarArg>& scalars)
+{
+    (void)scalars;
+    TORCH_CHECK(tensors.size() >= 4,
+                "tensor_where replay: expected [cond, x, y, out], got ",
+                tensors.size());
+    tensor_where(tensors[0], tensors[1], tensors[2], tensors[3]);
+}
+
+static void tensor_where_graph(std::vector<at::Tensor>& tensors,
+                               const std::vector<ScalarArg>& scalars)
+{
+    if (!gems_replay::gems_replay_enabled() || tensors.size() < 4) {
+        return tensor_where_native(tensors, scalars);
+    }
+    static auto& stats = gems_replay::stats_for("tensor_where");
+    const auto* plan =
+        gems_replay::GemPlanCache::instance().lookup("tensor_where", tensors, scalars);
+    if (plan != nullptr && gems_replay::launch_pointwise_where_p4(*plan, tensors)) {
+        stats.triton.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (plan != nullptr)  // launch 失败清 last-hit memo（恢复 census 可见性）
+        gems_replay::GemPlanCache::instance().invalidate_memo("tensor_where");
+    stats.fallback.fetch_add(1, std::memory_order_relaxed);
+    (plan == nullptr ? stats.fb_noplan : stats.fb_launch).fetch_add(1, std::memory_order_relaxed);
+    tensor_where_native(tensors, scalars);
+}
+static KernelRegistrar r_tensor_where_gems("tensor_where", &tensor_where_graph);
+
+// ---------------------------------------------------------------------------
+// tensor_select gems-aware dispatch（13 参 3-MemRef ABI，indices 为
+// 张量数据、kernel 运行时读指针；dim0 index_select）。3 tensors [x, idx, out]。
+static void tensor_select_native(std::vector<at::Tensor>& tensors,
+                                 const std::vector<ScalarArg>& scalars)
+{
+    (void)scalars;
+    TORCH_CHECK(tensors.size() >= 3,
+                "tensor_select replay: expected [x, indices, out], got ",
+                tensors.size());
+    tensor_select(tensors[0], tensors[1], tensors[2]);
+}
+
+static void tensor_select_graph(std::vector<at::Tensor>& tensors,
+                                const std::vector<ScalarArg>& scalars)
+{
+    if (!gems_replay::gems_replay_enabled() || tensors.size() < 3) {
+        return tensor_select_native(tensors, scalars);
+    }
+    static auto& stats = gems_replay::stats_for("tensor_select");
+    const auto* plan =
+        gems_replay::GemPlanCache::instance().lookup("tensor_select", tensors, scalars);
+    if (plan != nullptr && gems_replay::launch_pointwise_tri_memref_p4(*plan, tensors)) {
+        stats.triton.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (plan != nullptr)  // launch 失败清 last-hit memo（恢复 census 可见性）
+        gems_replay::GemPlanCache::instance().invalidate_memo("tensor_select");
+    stats.fallback.fetch_add(1, std::memory_order_relaxed);
+    (plan == nullptr ? stats.fb_noplan : stats.fb_launch).fetch_add(1, std::memory_order_relaxed);
+    tensor_select_native(tensors, scalars);
+}
+static KernelRegistrar r_tensor_select_gems("tensor_select", &tensor_select_graph);

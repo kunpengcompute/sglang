@@ -1,3 +1,4 @@
+import inspect
 import os
 
 import torch
@@ -107,11 +108,35 @@ class GraphOp:
         # Shape-only parameters and keyword/default values may not match the
         # native kernel's scalar signature. Let those adapters specify exactly
         # which scalars replay must receive, leaving shape inference unchanged.
-        scalar_args = (
-            self.capture_scalar_args(*args, **kwargs)
-            if self.capture_scalar_args is not None
-            else non_tensor_args
-        )
+        if self.capture_scalar_args is not None:
+            scalar_args = self.capture_scalar_args(*args, **kwargs)
+        else:
+            # Positional scalars keep the legacy record-all-types semantics
+            # and only cover what the call site actually passed: shape_infer
+            # defaults (e.g. alloc_buffer's alignment=0) never reach the
+            # kernel call, so injecting them would pollute the recorded
+            # scalar_args and the plan key.
+            scalar_args = non_tensor_args
+            if kwargs:
+                # Scalar args passed by keyword would otherwise be silently
+                # dropped (non_tensor_args only sees positional args) and
+                # replay would receive an empty/garbled scalar list. Bind the
+                # call against the shape_infer signature so kwarg scalars are
+                # recorded in the kernel's parameter order.
+                # Only C++-supported scalar types are recorded (bool/int/
+                # float/str); non-scalar kwargs (e.g. torch.dtype for
+                # alloc_buffer) keep the legacy drop semantics.
+                sig = inspect.signature(self.shape_infer)
+                bound = sig.bind(*args, **kwargs)
+                # No apply_defaults(): shape_infer defaults never reach the
+                # kernel call (ops needing one declare capture_scalar_args).
+                # Append only kwarg-provided scalars, in parameter order;
+                # positional scalars keep the legacy all-types semantics.
+                scalar_args = scalar_args + [
+                    v for name, v in bound.arguments.items()
+                    if name in kwargs
+                    and isinstance(v, (bool, int, float, str))
+                ]
         record_op(self.name, inputs, outputs, scalar_args, profile_name)
 
         if len(output_tensors) == 1:
