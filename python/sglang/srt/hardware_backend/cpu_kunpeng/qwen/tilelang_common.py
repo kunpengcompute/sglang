@@ -21,12 +21,39 @@ def affinity_cpu_count() -> int:
     return max(1, len(affinity_cpus()))
 
 
+def machine_cpu_count() -> int:
+    """Physical/logical CPUs on the machine, independent of the cpuset."""
+    return max(1, os.cpu_count() or 1)
+
+
+def precompile_cpus() -> list:
+    """CPU list the precompile workers pin to, worker ``i`` -> ``cpus[i]``.
+
+    The scheduler process is often restricted to a tiny affinity mask (observed:
+    a single CPU) while the machine has hundreds of cores, and clamping the
+    worker count by the mask would serialize every build.  Use the mask CPUs
+    first (always bindable), then extend with the remaining machine CPUs in
+    ascending order; a bind outside the cpuset fails and is ignored, which is
+    the intended "try it anyway" behaviour.
+    """
+    total = machine_cpu_count()
+    affinity = affinity_cpus()
+    if len(affinity) >= total:
+        return affinity[:total]
+    chosen = list(affinity)
+    allowed = set(affinity)
+    for cpu in range(total):
+        if cpu not in allowed:
+            chosen.append(cpu)
+    return chosen
+
+
 def affinity_summary() -> str:
     """``count/span (first..last)`` for the startup log.
 
-    ``can_run`` is what the precompiler can use concurrently; ``span`` shows
-    whether the cpuset is contiguous (``32/32 (0..31)``) or has gaps
-    (``32/64 (0..63)``), which is the thing to eyeball against the deployment.
+    ``count`` is how many CPUs the mask holds and ``span`` is
+    ``last - first + 1``: ``32/32 (0..31)`` is contiguous and
+    ``32/64 (0..63)`` has gaps -- the thing to eyeball against the deployment.
     """
     cpus = affinity_cpus()
     if not cpus:
@@ -42,12 +69,13 @@ def precompile_jobs(default: int = None) -> int:
 
     ``SGLANG_KUNPENG_TL_OP_PRECOMPILE_JOBS`` overrides the default for every
     TileLang operator (gdn_verify, gdn_prefill, ...).  Empty or unset uses the
-    operator's default, which is the process's affinity CPU count unless the
-    operator explicitly says otherwise.  An invalid value fails closed at
+    machine's CPU count, not the process affinity mask: a scheduler pinned to
+    one core must still be able to start one worker per real core (the caller
+    caps this by the number of shapes).  An invalid value fails closed at
     startup rather than silently compiling every shape one at a time.
     """
     if default is None:
-        default = affinity_cpu_count()
+        default = machine_cpu_count()
     raw = os.environ.get("SGLANG_KUNPENG_TL_OP_PRECOMPILE_JOBS", "").strip()
     if not raw:
         return max(1, int(default))

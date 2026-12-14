@@ -76,15 +76,20 @@ def precompile_ops(model_runner):
         os.environ.get("SGLANG_KUNPENG_GDN_VERIFY_TILELANG") == "1"
         or os.environ.get("SGLANG_KUNPENG_GDN_PREFILL_TILELANG") == "1"
     ):
-        # One line per rank: a scheduler process is usually pinned to a subset
-        # of the node (e.g. 32 of 608 cores), so this is the number the
-        # precompilers actually parallelize over.
-        from .tilelang_common import affinity_summary, precompile_jobs
+        # One line per rank.  ``affinity_cpus`` is the scheduler's own mask
+        # (often one core); ``machine_cpus``/``jobs`` is what the precompilers
+        # parallelize over, since workers may widen the mask per thread.
+        from .tilelang_common import (
+            affinity_summary,
+            machine_cpu_count,
+            precompile_jobs,
+        )
 
         print(
-            "[QwenTL] precompile affinity_cpus=%s jobs=%d tp_rank=%d"
+            "[QwenTL] precompile affinity_cpus=%s machine_cpus=%d jobs=%d "
+            "tp_rank=%d"
             % (
-                affinity_summary(), precompile_jobs(),
+                affinity_summary(), machine_cpu_count(), precompile_jobs(),
                 int(getattr(model_runner, "tp_rank", 0)),
             ),
             flush=True,

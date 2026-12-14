@@ -668,9 +668,10 @@ def precompile_gdn_prefill(runner) -> None:
 
     from .capabilities import get_capabilities
     from .tilelang_common import (
-        affinity_cpus,
         affinity_summary,
         first_gdn_layer,
+        machine_cpu_count,
+        precompile_cpus,
         precompile_jobs,
     )
 
@@ -767,7 +768,7 @@ def precompile_gdn_prefill(runner) -> None:
         pp_size,
     )
     jobs = precompile_jobs()
-    cpus = affinity_cpus()
+    cpus = precompile_cpus()
     if rin_in_node == 0:
         pad_on = _extend_pad_enabled()
         token_desc = explicit if explicit else (
@@ -776,11 +777,12 @@ def precompile_gdn_prefill(runner) -> None:
         print(
             "[QwenPrefill] precompile start: tp_rank=%d rin_in_node=%d "
             "chunk=%d seqs=1..%d shapes=%d hq=%d hv=%d dk=%d dv=%d grain=%d "
-            "jobs=%d affinity_cpus=%s padding=%s tokens=%s"
+            "jobs=%d affinity_cpus=%s machine_cpus=%d padding=%s tokens=%s"
             % (
                 int(getattr(runner, "tp_rank", 0)), rin_in_node, chunk,
                 max_seqs, len(shapes), hq, hv, dk, dv, grain, jobs,
-                affinity_summary(), "on" if pad_on else "off", token_desc,
+                affinity_summary(), machine_cpu_count(),
+                "on" if pad_on else "off", token_desc,
             ),
             flush=True,
         )

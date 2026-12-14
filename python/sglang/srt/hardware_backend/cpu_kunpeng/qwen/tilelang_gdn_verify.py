@@ -35,7 +35,13 @@ import torch
 import tilelang
 import tilelang.language as T
 
-from .tilelang_common import affinity_cpus, affinity_summary, precompile_jobs
+from .tilelang_common import (
+    affinity_cpus,
+    affinity_summary,
+    machine_cpu_count,
+    precompile_cpus,
+    precompile_jobs,
+)
 
 _PASS_CONFIGS = {
     tilelang.PassConfigKey.TL_ASCEND_AUTO_SYNC: False,
@@ -52,9 +58,9 @@ _precompiling = False
 
 # Startup precompilation (SGLANG_KUNPENG_TL_OP_PRECOMPILE=1): rank 0 of the TP
 # group compiles every batch size ahead of the first request. The default pool
-# is the process's affinity CPU count (a scheduler is usually pinned to a
-# subset of the node, not all 608 cores) unless the shared
-# SGLANG_KUNPENG_TL_OP_PRECOMPILE_JOBS overrides it.
+# is the machine's CPU count; the scheduler's own affinity mask is often much
+# smaller (observed: one core), and using it would serialize every build.
+# SGLANG_KUNPENG_TL_OP_PRECOMPILE_JOBS overrides the pool size for all ops.
 
 
 def _parse_fallback_batches(value):
@@ -445,9 +451,10 @@ def precompile_batches(*, state, checkpoints, q_heads, v_heads, key_dim,
     indices = torch.arange(max_batch, dtype=torch.int32)
     ckpt_indices = torch.arange(max_batch, dtype=torch.int32)
 
-    # Pin each build inside this process's cpuset; os.cpu_count() is the whole
-    # node (608) and would bind outside the scheduler's mask.
-    allowed = affinity_cpus()
+    # Worker count is capped by the machine, not by the scheduler's affinity
+    # mask: a process pinned to one core still starts one build per real core
+    # (binds outside the mask fail and are ignored).
+    allowed = precompile_cpus()
     workers = max(1, min(int(jobs), len(wanted), len(allowed)))
     started = time.perf_counter()
     failures = []
@@ -640,13 +647,13 @@ def precompile_gdn_verify(runner) -> None:
             "[QwenVerify] precompile start: tp_rank=%d rin_in_node=%d "
             "batches=1..%d steps=%d hq=%d hv=%d kd=%d vd=%d "
             "state_slots=%d ckpt_slots=%d cpp_fallback=%s "
-            "affinity_cpus=%s jobs=%d"
+            "affinity_cpus=%s machine_cpus=%d jobs=%d"
             % (
                 int(getattr(runner, "tp_rank", 0)), rin_in_node, max_batch,
                 int(checkpoints.shape[1]), q_heads, v_heads, key_dim,
                 value_dim, int(state.shape[0]), int(checkpoints.shape[0]),
                 sorted(_CONFIGURED_FALLBACK_BATCHES),
-                affinity_summary(), jobs,
+                affinity_summary(), machine_cpu_count(), jobs,
             ),
             flush=True,
         )
