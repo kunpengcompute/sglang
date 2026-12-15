@@ -361,7 +361,23 @@ def pd_kv_shard_spec() -> Optional[Tuple[int, int]]:
 
 
 def pd_indexer_shard_spec() -> Optional[Tuple[int, int]]:
-    """PD index-K/state shard of this rank (``None`` when index-K is private)."""
+    """PD index-K/state shard of this rank (``None`` when index-K is private).
+
+    Returns ``None`` under PRIVATE index-K sharding
+    (``SGLANG_KUNPENG_INDEXER_SLICE_GROUP``): there the transfer is split by
+    PAGE OWNER -- the decode side maps its destination pages to the local shard
+    and leaves ``-1`` for foreign pages -- so a layer shard on top of it would
+    drop pages nobody transfers. Indexer sharing and sharding are mutually
+    exclusive, so ``pd_shard_spec`` is already ``None``; this makes the
+    invariant explicit instead of relying on that.
+    """
+    # Imported lazily: index_k_shard imports this module at import time.
+    from sglang.srt.hardware_backend.cpu_kunpeng.index_k_shard import (
+        get_slice_group,
+    )
+
+    if get_slice_group() > 0:
+        return None
     return pd_shard_spec(POOL_KIND_INDEXER)
 
 

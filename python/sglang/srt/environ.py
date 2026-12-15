@@ -706,6 +706,30 @@ class Envs:
     SGLANG_KUNPENG_INDEX_K_CP_OWNER_WRITE = EnvBool(False)
     # Safety cap on gather runs (owner/contiguity changes) per layer.
     SGLANG_KUNPENG_INDEX_K_CP_MAX_RUNS = EnvInt(4096)
+    # CP is disabled automatically on a privately sharded index-K pool
+    # (SGLANG_KUNPENG_INDEXER_SLICE_GROUP=8): CP plans against the global block
+    # space of a shared pool, which a private 1/N shard does not have.
+    # Kunpeng 920F DSA index-K cache: private sharding instead of sharing.
+    #   0 / 1 = disabled (1 keeps the whole pool on the rank's own node, which
+    #            is bit-identical to SGLANG_KUNPENG_INDEXER_SHARE_GROUP=0).
+    #   8     = every rank of the group keeps only 1/8 of the index-K rows
+    #            (owner(slot) = (slot // page_size) % 8, page granular),
+    #            MPOL_BIND to its own NUMA node, so the indexer scan is
+    #            NUMA-local; the global top-k is recovered by the distributed
+    #            radix selection over the per-rank scores.
+    # ONLY 0 / 1 / 8 are valid. The round histograms are all-gathered over the
+    # attention-TP group with ``shm_allgather_rows_kunpeng``, whose layout is
+    # fixed intra-node rank-major and which asserts ``comm_size ==
+    # intra_node_size`` (8 on 920F) -- so 4 / 16 have no gather to run on and
+    # are rejected at startup instead of failing mid-decode.
+    # Mutually exclusive with SGLANG_KUNPENG_INDEXER_SHARE_GROUP (> 1) -- a
+    # segment cannot be both shared and private.
+    SGLANG_KUNPENG_INDEXER_SLICE_GROUP = EnvInt(0)
+    # Kunpeng 920F DSA index-K sharding: the global top-k is recovered from the
+    # per-rank partial scores by the distributed radix selection. A row stops
+    # the rounds once its split bucket holds at most this many keys (the ties
+    # are then exchanged directly). 0 = always run all four rounds.
+    SGLANG_KUNPENG_INDEXER_RADIX_TIE_CAP = EnvInt(512)
     # DSA index-K cache FP8 (e4m3) storage: bf16 rows -> uint8 e4m3 codes +
     # one ue8m0 scale byte per token (129 vs 256 B/token); scoring
     # dequantizes in the kutacc kernel. All ranks of a shared index-K group

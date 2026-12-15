@@ -92,6 +92,18 @@ class GraphOp:
         if self.shm_fn is not None:
             shm_tensors = self.shm_fn(
                 *tensor_args, *output_tensors, *non_tensor_args, **kwargs) or []
+            for t in shm_tensors:
+                # A shm_fn written in the op's signature order binds scalars to
+                # tensor parameters and returns them here; nothing is upgraded
+                # then and the replay dies in the collective's eager fallback
+                # ("Not enough shared memory"). Fail at capture instead.
+                if t is not None and not isinstance(t, torch.Tensor):
+                    raise TypeError(
+                        f"{self.name}: shm_fn must return tensors, got "
+                        f"{type(t).__name__}. It is called with (tensor args, "
+                        f"output tensors, scalar args), not in the op's "
+                        f"signature order."
+                    )
             shm_ids = {id(t) for t in shm_tensors if t is not None}
 
         outputs = []

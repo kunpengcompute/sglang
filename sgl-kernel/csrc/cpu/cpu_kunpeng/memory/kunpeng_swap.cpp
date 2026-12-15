@@ -34,9 +34,11 @@ constexpr int64_t kSwapChunkBytes = 14 * 1024 * 1024;  // 14 MB
 
 // Follow the runtime SDMA event pool (SGLANG_KUNPENG_SDMA_MAX_EVENTS, capped
 // at the driver's 1024-event limit) instead of a hard-coded 512. Block-wise
-// index-K swap issues one event per 64-token page but is limited to 512 pages
+// index-K swap issues one event per 64-token page but is limited to 256 pages
 // per layer by the swap manager (the two ping-pong mirrors then need at most
-// 1024 events); larger page sets fall back to the whole-layer chunked copy.
+// half of the pool, leaving the other half to the KV store / KV swap / draft
+// residency of the same step); larger page sets fall back to the whole-layer
+// chunked copy.
 inline int64_t swap_max_pending_events()
 {
     return static_cast<int64_t>(utils::sdma_event_num());

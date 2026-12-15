@@ -1596,8 +1596,9 @@ def test_index_k_blockwise_swap():
 def test_index_k_blockwise_event_budget_fallback():
     """Over-limit page sets must fall back to whole-layer swap, not block-wise.
 
-    The SDMA driver caps in-flight events at 1024 and two ping-pong mirrors
-    stay in flight, so one layer may block-wise swap at most 512 pages. Past
+    The SDMA driver caps in-flight events at 1024, two ping-pong mirrors
+    stay in flight, and index-K shares that pool with the rest of the step,
+    so one layer may block-wise swap at most 256 pages (half the pool). Past
     that the manager reports block-wise inactive and swap_index_k_layer must
     issue the whole-layer chunked copy instead of the per-page block op.
     """
@@ -1633,19 +1634,19 @@ def test_index_k_blockwise_event_budget_fallback():
             torch.tensor([0], dtype=torch.int32) for _ in range(2)
         ]
 
-        # Default budget is 512 blocks.
-        assert mgr.index_k_blockwise_max_blocks() == 512
-        assert mgr.index_k_blockwise_supported(512)
-        assert not mgr.index_k_blockwise_supported(513)
+        # Default budget is 256 blocks (half the 1024-event driver pool).
+        assert mgr.index_k_blockwise_max_blocks() == 256
+        assert mgr.index_k_blockwise_supported(256)
+        assert not mgr.index_k_blockwise_supported(257)
 
         # An over-limit map is treated as inactive even though it is set,
         # which is the per-step flag the graph cache key uses to keep a
         # whole-layer fallback step from replaying a block-wise graph.
-        over = torch.arange(513, dtype=torch.int32)
+        over = torch.arange(257, dtype=torch.int32)
         mgr.set_index_k_blockwise_map(
             over,
-            torch.arange(513, dtype=torch.int32),
-            torch.arange(513, dtype=torch.int32),
+            torch.arange(257, dtype=torch.int32),
+            torch.arange(257, dtype=torch.int32),
             page_size,
         )
         assert not mgr.index_k_blockwise_active()
@@ -1682,11 +1683,11 @@ def test_index_k_blockwise_event_budget_fallback():
 
         # Back under the budget (or via env override) block-wise is active again.
         mgr.reset_index_k_blockwise_map()
-        under = torch.arange(512, dtype=torch.int32)
+        under = torch.arange(256, dtype=torch.int32)
         mgr.set_index_k_blockwise_map(
             under,
-            torch.arange(512, dtype=torch.int32),
-            torch.arange(512, dtype=torch.int32),
+            torch.arange(256, dtype=torch.int32),
+            torch.arange(256, dtype=torch.int32),
             page_size,
         )
         assert mgr.index_k_blockwise_active()
@@ -3430,8 +3431,8 @@ def test_index_k_blockwise_fp8_scale_swap():
         assert code_only_mgr._index_k_events_per_page() == 1
         assert scaled_mgr._index_k_events_per_page() == 2
         base_cap = code_only_mgr.index_k_blockwise_max_blocks()
-        assert base_cap == 512, base_cap
-        assert scaled_mgr.index_k_blockwise_max_blocks() == 256, (
+        assert base_cap == 256, base_cap
+        assert scaled_mgr.index_k_blockwise_max_blocks() == 128, (
             scaled_mgr.index_k_blockwise_max_blocks()
         )
         assert scaled_mgr.index_k_blockwise_max_blocks() == max(1, base_cap // 2)

@@ -150,23 +150,32 @@ class ModelRunnerKVCacheMixin:
         )
 
     def _shared_pool_available_bytes(self: ModelRunner) -> Optional[int]:
-        """Budget for the group-shared KV pool, or ``None`` when disabled.
+        """Budget for the group-shared KV pool / index-K shard, else ``None``.
 
         One segment serves the whole group, so the ceiling is the free memory
         of the group's NUMA nodes -- not the per-rank figure profiled above,
         which would otherwise clamp ``--max-total-tokens`` back to a single
         rank's share and cancel the benefit of sharing.
 
+        In index-K slice mode the pool is NOT shared: every rank's shard sits
+        entirely on its own node, so the ceiling is that single node's free
+        memory (see ``index_k_shard.slice_pool_budget_bytes``).
+
         All ranks must agree (the pools are built with identical geometry and
         the header check compares them), so take a MIN over the same tp group
         ``get_available_gpu_memory`` uses: every rank ends up with the tightest
         group on the host instead of its own number.
         """
+        from sglang.srt.hardware_backend.cpu_kunpeng.index_k_shard import (
+            slice_pool_budget_bytes,
+        )
         from sglang.srt.hardware_backend.cpu_kunpeng.shared_kv_pool import (
             group_pool_budget_bytes,
         )
 
         budget = group_pool_budget_bytes(self)
+        if budget is None:
+            budget = slice_pool_budget_bytes(self)
         if budget is None:
             return None
         if get_tp_group().world_size > 1:
@@ -635,6 +644,19 @@ class ModelRunnerKVCacheMixin:
                     kunpeng_kwargs["shared_pool_requests"] = shared_pool_requests(
                         self
                     )
+
+                # --- private index-K sharding (920F GLM-5) ----------------
+                # SGLANG_KUNPENG_INDEXER_SLICE_GROUP>1: every rank keeps only
+                # its own 1/N of the index-K rows in a private MPOL_BIND-ed
+                # segment instead of sharing one interleaved segment. Built
+                # before the pool so a misconfiguration aborts before any
+                # memory is touched; mutually exclusive with the shared
+                # index-K segment above (the request builder rejects that).
+                from sglang.srt.hardware_backend.cpu_kunpeng.index_k_shard import (
+                    index_k_slice_request,
+                )
+
+                kunpeng_kwargs["index_k_slice_request"] = index_k_slice_request(self)
 
                 self.token_to_kv_pool = KunpengNSATokenToKVPool(**kunpeng_kwargs)
             else:

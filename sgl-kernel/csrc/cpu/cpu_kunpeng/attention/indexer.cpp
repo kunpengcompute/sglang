@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 #include "fp8_quant.h"
@@ -73,13 +74,16 @@
 //                 call is element-for-element identical to the full call's
 //                 corresponding rows (see kutacc.h attention_schedule).
 // ---------------------------------------------------------------------------
-void paged_mqa_logits_topk_kunpeng(at::Tensor q, at::Tensor cur_kv_cache,
-                                   at::Tensor weight, at::Tensor block_tables,
-                                   at::Tensor seq_lens, at::Tensor cur_lens,
-                                   at::Tensor output, at::Tensor workspace,
-                                   int64_t topk, int64_t output_coord,
-                                   int64_t mode, int64_t row_start,
-                                   int64_t row_rows)
+
+// ---------------------------------------------------------------------------
+// bf16 scoring op (kutacc adapter). The index-K sharded path uses the
+// scores-only overloads below instead; this one is the plain top-k scoring.
+// ---------------------------------------------------------------------------
+static void paged_mqa_logits_topk_kunpeng_impl(
+    const at::Tensor &q, const at::Tensor &cur_kv_cache, const at::Tensor &weight,
+    const at::Tensor &block_tables, const at::Tensor &seq_lens, const at::Tensor &cur_lens,
+    const at::Tensor &output, const at::Tensor &workspace,
+    int64_t topk, int64_t output_coord, int64_t mode, int64_t row_start, int64_t row_rows)
 {
 #if SGLANG_KUTACC_HAS_DSA_INDEXER
     auto kt_q = to_kutacc<bfloat16_t, 3>(q);
@@ -119,6 +123,19 @@ void paged_mqa_logits_topk_kunpeng(at::Tensor q, at::Tensor cur_kv_cache,
     TORCH_CHECK(false, "This KuTACC build does not provide SGLANG_KUTACC_HAS_DSA_INDEXER; install a matching KuTACC release to use paged_mqa_logits_topk_kunpeng");
 
 #endif
+}
+
+void paged_mqa_logits_topk_kunpeng(at::Tensor q, at::Tensor cur_kv_cache,
+                                   at::Tensor weight, at::Tensor block_tables,
+                                   at::Tensor seq_lens, at::Tensor cur_lens,
+                                   at::Tensor output, at::Tensor workspace,
+                                   int64_t topk, int64_t output_coord,
+                                   int64_t mode, int64_t row_start,
+                                   int64_t row_rows)
+{
+    paged_mqa_logits_topk_kunpeng_impl(q, cur_kv_cache, weight, block_tables, seq_lens, cur_lens,
+                                       output, workspace, topk, output_coord,
+                                       mode, row_start, row_rows);
 }
 
 // Workspace bytes for paged_mqa_logits_topk_kunpeng, sized by kutacc: one
@@ -174,13 +191,11 @@ int64_t get_paged_mqa_logits_topk_workspace_size(int64_t max_k_end, int64_t row_
 // uint8 code tensor [num_blocks, block_size, D] and one extra uint8 k_scale
 // [num_slots] of ue8m0 scale bytes (scale = 2^(b-127), indexed by absolute
 // slot; byte 0 decodes to 0.0f).
-void paged_mqa_logits_topk_fp8_kunpeng(at::Tensor q, at::Tensor cur_kv_cache,
-                                       at::Tensor k_scale, at::Tensor weight,
-                                       at::Tensor block_tables, at::Tensor seq_lens,
-                                       at::Tensor cur_lens, at::Tensor output,
-                                       at::Tensor workspace, int64_t topk,
-                                       int64_t output_coord, int64_t mode,
-                                       int64_t row_start, int64_t row_rows)
+static void paged_mqa_logits_topk_fp8_kunpeng_impl(
+    const at::Tensor &q, const at::Tensor &cur_kv_cache, const at::Tensor &k_scale,
+    const at::Tensor &weight, const at::Tensor &block_tables, const at::Tensor &seq_lens,
+    const at::Tensor &cur_lens, const at::Tensor &output, const at::Tensor &workspace, int64_t topk,
+    int64_t output_coord, int64_t mode, int64_t row_start, int64_t row_rows)
 {
 #if SGLANG_KUTACC_HAS_DSA_INDEXER_FP8
     auto kt_q = to_kutacc<bfloat16_t, 3>(q);
@@ -215,6 +230,20 @@ void paged_mqa_logits_topk_fp8_kunpeng(at::Tensor q, at::Tensor cur_kv_cache,
 #else
     TORCH_CHECK(false, "This KuTACC build does not provide the fp8 index-K overload (KUTACC_FEATURE_INDEXER_FP8); install a matching KuTACC release to use paged_mqa_logits_topk_fp8_kunpeng");
 #endif
+}
+
+void paged_mqa_logits_topk_fp8_kunpeng(at::Tensor q, at::Tensor cur_kv_cache,
+                                       at::Tensor k_scale, at::Tensor weight,
+                                       at::Tensor block_tables, at::Tensor seq_lens,
+                                       at::Tensor cur_lens, at::Tensor output,
+                                       at::Tensor workspace, int64_t topk,
+                                       int64_t output_coord, int64_t mode,
+                                       int64_t row_start, int64_t row_rows)
+{
+    paged_mqa_logits_topk_fp8_kunpeng_impl(q, cur_kv_cache, k_scale, weight, block_tables,
+                                           seq_lens, cur_lens, output,
+                                           workspace, topk, output_coord, mode, row_start,
+                                           row_rows);
 }
 
 // Store-side quantization: bf16 index-K rows [T, D] -> e4m3 codes written
@@ -329,4 +358,119 @@ void set_index_k_fp8_buffer_kunpeng(at::Tensor kv_buffer, at::Tensor k_scale_buf
     } else {
         quant_range(0, tokens);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Scores-only scoring (KUTACC_FEATURE_INDEXER_RADIX_SELECT): the kutacc
+// paged_mqa_logits_scores overloads write the dense LOCAL score vector
+// [T, C] fp32 and run no selection; the distributed radix selection ops in
+// attention/indexer_radix_select.cpp consume it.
+//
+// Tensor contract: q / cur_kv_cache / weight / block_tables / seq_lens /
+// cur_lens / workspace / page_shard_pos_pages as in the score-emitting ops
+// above (block_tables and page_shard_pos_pages are LOCAL, the ids are global
+// positions), all_scores [T, C] fp32 contiguous direct-write. -inf marks the
+// padding columns, the positions past the causal window and the rows outside
+// the scored window.
+// ---------------------------------------------------------------------------
+#if defined(KUTACC_FEATURE_INDEXER_RADIX_SELECT) && SGLANG_KUTACC_HAS_DSA_INDEXER
+#define SGLANG_KUTACC_HAS_DSA_INDEXER_SCORES 1
+#else
+#define SGLANG_KUTACC_HAS_DSA_INDEXER_SCORES 0
+#endif
+
+static void paged_mqa_logits_scores_kunpeng_impl(
+    const at::Tensor &q, const at::Tensor &cur_kv_cache, const at::Tensor *k_scale,
+    const at::Tensor &weight, const at::Tensor &block_tables, const at::Tensor &seq_lens,
+    const at::Tensor &cur_lens, const at::Tensor &all_scores, const at::Tensor &slot_counts,
+    const at::Tensor &round0_hist, const at::Tensor &workspace, int64_t mode, int64_t row_start,
+    int64_t row_rows, const at::Tensor &page_shard_pos_pages)
+{
+#if SGLANG_KUTACC_HAS_DSA_INDEXER_SCORES
+    TORCH_CHECK(all_scores.dim() == 2 && all_scores.scalar_type() == at::kFloat,
+                "all_scores must be a 2D float32 tensor");
+    TORCH_CHECK(all_scores.is_contiguous(), "all_scores must be contiguous");
+    TORCH_CHECK(slot_counts.dim() == 1 && slot_counts.scalar_type() == at::kInt,
+                "slot_counts must be a 1D int32 tensor");
+    TORCH_CHECK(slot_counts.is_contiguous(), "slot_counts must be contiguous");
+    TORCH_CHECK(round0_hist.dim() == 2 && round0_hist.scalar_type() == at::kInt,
+                "round0_hist must be a 2D int32 tensor");
+    TORCH_CHECK(round0_hist.is_contiguous(), "round0_hist must be contiguous");
+    TORCH_CHECK(page_shard_pos_pages.dim() == 2 && page_shard_pos_pages.scalar_type() == at::kInt,
+                "page_shard_pos_pages must be a 2D int32 tensor");
+    TORCH_CHECK(page_shard_pos_pages.is_contiguous(), "page_shard_pos_pages must be contiguous");
+    TORCH_CHECK(page_shard_pos_pages.size(0) == block_tables.size(0),
+                "page_shard_pos_pages batch ", page_shard_pos_pages.size(0),
+                " must match block_tables batch ", block_tables.size(0));
+    if (k_scale == nullptr) {
+        TORCH_CHECK(cur_kv_cache.scalar_type() == at::kBFloat16, "cur_kv_cache must be bfloat16");
+    } else {
+        TORCH_CHECK(cur_kv_cache.scalar_type() == at::kByte, "cur_kv_cache must be uint8 (e4m3 codes)");
+        TORCH_CHECK(k_scale->dim() == 1 && k_scale->scalar_type() == at::kByte,
+                    "k_scale must be a 1D uint8 tensor");
+    }
+
+    auto kt_q = to_kutacc<bfloat16_t, 3>(q);
+    auto kt_weight = to_kutacc<bfloat16_t, 2>(weight);
+    auto kt_block_tables = to_kutacc<int, 2>(block_tables);
+    auto kt_seq = to_kutacc<int, 1>(seq_lens);
+    auto kt_cur = to_kutacc<int, 1>(cur_lens);
+    auto kt_scores = to_kutacc<float, 2>(all_scores);
+    auto kt_slot_counts = to_kutacc<int, 1>(slot_counts);
+    auto kt_round0_hist = to_kutacc<int, 2>(round0_hist);
+    auto kt_workspace = to_kutacc<uint8_t, 1>(workspace);
+    auto kt_pos_pages = to_kutacc<int, 2>(page_shard_pos_pages);
+
+    kutacc::attention_schedule schedule;
+    schedule.mode = mode == 1 ? kutacc::attention_schedule::Mode::kSplitKV
+                              : kutacc::attention_schedule::Mode::kTokenBalance;
+    // The selection ops consume GLOBAL positions; the scores themselves carry
+    // no ids, the page table maps local slots to positions.
+    schedule.output_coord = kutacc::attention_schedule::OutputCoord::kPosition;
+    schedule.row_start = static_cast<int32_t>(row_start);
+    schedule.row_rows = static_cast<int32_t>(row_rows);
+
+    if (k_scale == nullptr) {
+        auto kt_kv = to_kutacc<bfloat16_t, 3>(cur_kv_cache);
+        kutacc::paged_mqa_logits_scores(kt_q, kt_kv, kt_weight, kt_block_tables, kt_seq, kt_cur,
+                                        kt_scores, schedule, kt_workspace, kt_pos_pages, kt_slot_counts,
+                                        kt_round0_hist);
+    } else {
+        auto kt_kv = to_kutacc<uint8_t, 3>(cur_kv_cache);
+        auto kt_ks = to_kutacc<uint8_t, 1>(*k_scale);
+        kutacc::paged_mqa_logits_scores(kt_q, kt_kv, kt_ks, kt_weight, kt_block_tables, kt_seq,
+                                        kt_cur, kt_scores, schedule, kt_workspace, kt_pos_pages,
+                                        kt_slot_counts, kt_round0_hist);
+    }
+#else
+    TORCH_CHECK(false, "This KuTACC build does not provide the scores-only indexer scoring (KUTACC_FEATURE_INDEXER_RADIX_SELECT); install a matching KuTACC release to use paged_mqa_logits_scores_kunpeng");
+#endif
+}
+
+// Scores-only scoring, bf16 index-K cache. Direct-write into all_scores,
+// slot_counts (valid local slots per row) and round0_hist (top-byte histogram).
+void paged_mqa_logits_scores_kunpeng(at::Tensor q, at::Tensor cur_kv_cache, at::Tensor weight,
+                                     at::Tensor block_tables, at::Tensor seq_lens,
+                                     at::Tensor cur_lens, at::Tensor all_scores,
+                                     at::Tensor slot_counts, at::Tensor round0_hist,
+                                     at::Tensor workspace, int64_t mode, int64_t row_start,
+                                     int64_t row_rows, at::Tensor page_shard_pos_pages)
+{
+    paged_mqa_logits_scores_kunpeng_impl(q, cur_kv_cache, nullptr, weight, block_tables, seq_lens,
+                                         cur_lens, all_scores, slot_counts, round0_hist, workspace, mode,
+                                         row_start, row_rows, page_shard_pos_pages);
+}
+
+// Scores-only scoring, fp8 (e4m3) index-K cache with per-slot ue8m0 scales.
+void paged_mqa_logits_scores_fp8_kunpeng(at::Tensor q, at::Tensor cur_kv_cache, at::Tensor k_scale,
+                                         at::Tensor weight, at::Tensor block_tables,
+                                         at::Tensor seq_lens, at::Tensor cur_lens,
+                                         at::Tensor all_scores, at::Tensor slot_counts,
+                                         at::Tensor round0_hist, at::Tensor workspace, int64_t mode,
+                                         int64_t row_start, int64_t row_rows,
+                                         at::Tensor page_shard_pos_pages)
+{
+    paged_mqa_logits_scores_kunpeng_impl(q, cur_kv_cache, &k_scale, weight, block_tables, seq_lens,
+                                         cur_lens, all_scores, slot_counts, round0_hist, workspace, mode,
+                                         row_start, row_rows, page_shard_pos_pages);
 }

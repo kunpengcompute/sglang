@@ -1329,6 +1329,13 @@ class MooncakeKVManager(CommonKVManager):
                     f"PD Disaggregation does NOT support PD different TP sizes for non-MLA {state_type.upper()} hybrid models yet."
                 )
             dst_state_indices = req.dst_state_indices
+            # With private index-K sharding (SGLANG_KUNPENG_INDEXER_SLICE_GROUP)
+            # the decode side mapped its destination pages to the LOCAL shard
+            # and left -1 for the pages another rank owns. NEVER compact those
+            # placeholders here: the length alignment below pairs prefill and
+            # decode entries 1:1, and _send_kvcache_generic drops the -1 entries
+            # on BOTH sides (dst_data_indices >= 0), so only the owner's pages
+            # are transferred.
             if len(prefill_state_indices) > len(dst_state_indices):
                 logger.warning(
                     f"len(prefill_state_indices) = {len(prefill_state_indices)}, len(dst_state_indices) = {len(dst_state_indices)}"
