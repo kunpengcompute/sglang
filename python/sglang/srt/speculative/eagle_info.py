@@ -492,6 +492,7 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
         unfinished_index = []
         num_accepted_drafts_list = []
         num_accepted_tokens_list = []
+        think_end_id = batch.model_config.think_end_id
 
         for i, req in enumerate(batch.reqs):
             num_acc = num_accepted_cpu[i]
@@ -500,6 +501,8 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
             tok = accepted_tokens_cpu[off0 : off0 + num_acc]
             if tok:
                 req.output_ids.extend(tok)
+                if req.require_reasoning and think_end_id is not None:
+                    req.update_reasoning_tokens(tok, think_end_id)
             if finished_cpu[i]:
                 has_finished = True
                 reason = finish_reason_cpu[i]
@@ -664,9 +667,9 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
 
         # ── Kunpeng 920F pure-token MTP: fused single-C-kernel verify. ──
         # Active only for the same guard as the removed `_finish_check_cpu`:
-        # topk==1 chain, single speculative step, no grammar / stop-strs /
-        # regex / reasoning.  Greedy batches run the argmax chain inside the
-        # kernel; non-greedy batches run the target-only rejection sampler
+        # topk==1 chain, no grammar / stop-strs / regex.  Greedy batches run
+        # the argmax chain inside the kernel; non-greedy batches run the
+        # target-only rejection sampler
         # (draft probability treated as 1, rejection resamples from the anchor
         # row excluding the draft token).  The whole pipeline (finish
         # detection, evict page alignment, compact gathers, req_to_token
@@ -679,7 +682,6 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
             is_cpu_920f()
             and self.topk == 1
             and not any(r.grammar is not None for r in batch.reqs)
-            and not any(r.require_reasoning for r in batch.reqs)
             and not any(
                 r.sampling_params.stop_strs or r.sampling_params.stop_regex_strs
                 for r in batch.reqs
