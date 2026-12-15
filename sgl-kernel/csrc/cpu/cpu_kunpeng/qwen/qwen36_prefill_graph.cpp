@@ -1,6 +1,8 @@
 // Record-only GraphOp adapters for segmented prefill using the existing math.
 // No model sequence, allocator, executor, or numerical kernel is duplicated.
 #include <ATen/ATen.h>
+#include <algorithm>
+#include <c10/util/SmallVector.h>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -12,6 +14,10 @@
 #include <vector>
 
 using ScalarArg = std::variant<bool, int64_t, double, std::string>;
+void qwen_conv_w4_segments(const uint16_t *input, const float *weight, uint16_t *state,
+                           const bool *initial, const int32_t *qsl, const int64_t *slots,
+                           uint16_t *output, int64_t sequences, int64_t channels, int64_t m,
+                           int64_t sc, int64_t st);
 extern "C" int qwen36_gdn_prefill_parallel_with_workspace(const uint16_t *, const uint16_t *,
                                                           const uint16_t *, const float *,
                                                           const float *, float *, const int32_t *,
@@ -27,10 +33,14 @@ extern "C" int qwen36_gdn_prefill_parallel_with_multi_track_workspace(
     const uint16_t *, const uint16_t *, const uint16_t *, const float *, const float *, float *,
     const int32_t *, uint16_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
     float *, const int32_t *, const int32_t *, float *, int64_t);
+#include "qwen_prefill_kv_major.h"
 void qwen_prefill_flash_shared_gather(at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor,
                                       at::Tensor, at::Tensor, at::Tensor, int64_t, double);
 
+void qwen_prefill_flash_shared_gather_indices_checked(at::Tensor,at::Tensor,at::Tensor,at::Tensor,
+    at::Tensor,at::Tensor,at::Tensor,at::Tensor,int64_t,double);
 namespace {
+bool metadata_fast() {static const bool v=[] {const auto*p=std::getenv("SGLANG_KUNPENG_QWEN_PREFILL_META_FAST");return p && !std::strcmp(p,"1");}();return v;}
 void check(const at::Tensor &t, at::ScalarType dtype) {
     TORCH_CHECK(t.device().is_cpu() && t.scalar_type() == dtype && t.is_contiguous(),
                 "Prefill graph requires contiguous CPU tensors of exact dtype");
@@ -86,63 +96,43 @@ void validate_extend_metadata(const at::Tensor &qsl, const at::Tensor &indices, 
 }
 
 void conv(std::vector<at::Tensor> &t, bool metadata_validated = false) {
-    TORCH_CHECK(t.size() == 10, "Segmented conv prefill graph ABI");
-    for (int i : {2, 6, 9}) check(t[i], at::kBFloat16);
-    for (int i : {1, 7, 8}) check(t[i], at::kFloat);
+    TORCH_CHECK(t.size() == 7, "Segmented conv prefill graph ABI");
+    check(t[1], at::kFloat);
+    check(t[2], at::kBFloat16);
     check(t[3], at::kBool);
+    check(t[6], at::kBFloat16);
     TORCH_CHECK(t[0].device().is_cpu() && t[0].scalar_type() == at::kBFloat16 &&
                     t[0].dim() == 2 && (t[0].is_contiguous() ||
                     (t[0].stride(0) == 1 && t[0].stride(1) == t[0].size(0))),
-                "Segmented conv input requires dense CPU BF16 channel/token layout");
-    const auto channels = t[0].size(0), m = t[0].size(1);
+                "Segmented conv requires dense or transposed input");
+    const int64_t channels = t[0].size(0), m = t[0].size(1);
     TORCH_CHECK(channels > 0 && m > 0 && m <= 4096 &&
                     t[1].sizes() == at::IntArrayRef({channels, 4}) && t[2].dim() == 3 &&
                     t[2].size(1) == channels && t[2].size(2) == 3 &&
-                    t[9].sizes() == t[0].sizes(), "Segmented conv shapes");
+                    t[6].sizes() == t[0].sizes(), "Segmented conv shapes");
     if (!metadata_validated)
         validate_extend_metadata(t[5], t[4], t[2].size(0));
     const auto sequences = t[5].numel() - 1;
-    TORCH_CHECK(t[3].dim() == 1 && t[3].numel() == sequences &&
-                    t[6].dim() == 1 && t[6].numel() >= channels * (m + 3) &&
-                    t[7].dim() == 1 && t[7].numel() >= channels * m * 4 &&
-                    t[8].dim() == 1 && t[8].numel() >= channels * m,
-                "Segmented conv explicit workspace/initial-state metadata");
-    // Every live boundary/slot/alias is checked before the first state write.
-    for (int64_t seq = 0; seq < sequences; ++seq)
-        TORCH_CHECK(integer(t[5], seq + 1) > integer(t[5], seq),
-                    "Segmented conv requires nonempty requests");
-    isolated(t, {2, 6, 7, 8, 9});
-    const auto weight = t[1].view({1, channels, 1, 4});
-    for (int64_t seq = 0; seq < sequences; ++seq) {
-        const auto start = integer(t[5], seq), count = integer(t[5], seq + 1) - start;
-        const auto slot = integer(t[4], seq);
-        auto joined = t[6].narrow(0, 0, channels * (count + 3)).view({1, channels, count + 3});
-        auto prefix = joined.narrow(2, 0, 3);
-        if (t[3].data_ptr<bool>()[seq]) prefix.copy_(t[2].select(0, slot).unsqueeze(0));
-        else prefix.zero_();
-        joined.narrow(2, 3, count).copy_(t[0].narrow(1, start, count).unsqueeze(0));
-        auto windows = joined.as_strided({1, channels, count, 4},
-                                        {channels * (count + 3), count + 3, 1, 1});
-        auto product = t[7].narrow(0, 0, channels * count * 4).view({1, channels, count, 4});
-        auto reduced = t[8].narrow(0, 0, channels * count).view({1, channels, count});
-        // FP32 weight promotes the exact BF16 inputs to FP32 before multiply.
-        // Keep the original ATen four-term sum, BF16 boundary and BF16 SiLU.
-        at::mul_out(product, windows, weight);
-        at::sum_out(reduced, product, at::IntArrayRef{-1}, false, at::kFloat);
-        t[2].select(0, slot).copy_(joined.select(0, 0).narrow(1, count, 3));
-        // The last consumer of joined's state tail has finished. Reuse only
-        // this explicit scratch for the BF16 activation, never a state alias.
-        auto activation = t[6].narrow(0, 0, channels * count).view({1, channels, count});
-        activation.copy_(reduced);
-        at::silu_out(activation, activation);
-        t[9].narrow(1, start, count).copy_(activation.select(0, 0));
+    TORCH_CHECK(sequences > 0 && sequences <= m && t[3].dim() == 1 &&
+                t[3].numel() == sequences && integer(t[5], sequences) <= m,
+                "Segmented conv sequence bounds");
+    c10::SmallVector<int64_t, 8> slots;
+    for (int64_t i = 0; i < sequences; ++i) {
+        TORCH_CHECK(integer(t[5], i+1) > integer(t[5], i), "Empty conv segment");
+        slots.push_back(integer(t[4], i));
     }
+    isolated(t, {2, 6});
+    qwen_conv_w4_segments(static_cast<const uint16_t *>(t[0].data_ptr()), t[1].data_ptr<float>(),
+        static_cast<uint16_t *>(t[2].data_ptr()), t[3].data_ptr<bool>(), t[5].data_ptr<int32_t>(),
+        slots.data(), static_cast<uint16_t *>(t[6].data_ptr()), sequences, channels, m,
+        t[0].stride(0), t[0].stride(1));
 }
 
 int64_t attention_segments(const at::Tensor &table, const at::Tensor &req,
                            const at::Tensor &seq, const at::Tensor &prefix,
                            const at::Tensor &count, const at::Tensor &start,
-                           int64_t m, int64_t slots, int64_t capacity) {
+                           int64_t m, int64_t slots, int64_t capacity,
+                           bool check_indices = true) {
     check(table, at::kInt);
     TORCH_CHECK(table.dim() == 2 && m > 0 && m <= 4096 && slots > 0 && capacity > 0 &&
                     capacity % 1024 == 0 && req.dim() == 1 && req.numel() > 0 &&
@@ -163,10 +153,12 @@ int64_t attention_segments(const at::Tensor &table, const at::Tensor &req,
                         length == p + n && length <= table.size(1) && length <= capacity &&
                         integer(start, batch) == covered,
                     "Shared prefill invalid request/length/partition metadata");
-        const auto *indices = table.data_ptr<int32_t>() + r * table.size(1);
-        for (int64_t row = 0; row < length; ++row)
-            TORCH_CHECK(indices[row] >= 0 && indices[row] < slots,
-                        "Shared prefill KV index out of range");
+        if (check_indices) {
+            const auto *indices = table.data_ptr<int32_t>() + r * table.size(1);
+            for (int64_t row = 0; row < length; ++row)
+                TORCH_CHECK(indices[row] >= 0 && indices[row] < slots,
+                            "Shared prefill KV index out of range");
+        }
         covered += n;
     }
     TORCH_CHECK(covered <= m, "Shared prefill segments overflow the token count");
@@ -177,7 +169,10 @@ int64_t attention_segments(const at::Tensor &table, const at::Tensor &req,
 void validate_prefill_kv(std::vector<at::Tensor> &t, int64_t m, int64_t slots,
                          int64_t capacity, bool write_cache) {
     TORCH_CHECK(t.size() == 7, "Prefill KV validation graph ABI");
-    const auto batches = attention_segments(t[0], t[1], t[2], t[3], t[4], t[5], m, slots, capacity);
+    // With stores, validate historical slots in the conflict scan below.
+    // Each tail entry must equal an already bounds-checked output slot.
+    const auto batches = attention_segments(t[0], t[1], t[2], t[3], t[4], t[5],
+                                            m, slots, capacity, !write_cache);
     TORCH_CHECK(t[6].dim() == 1 && t[6].numel() == m, "Prefill KV output locations");
     (void)integer(t[6]);
     if (!write_cache) return;
@@ -197,9 +192,14 @@ void validate_prefill_kv(std::vector<at::Tensor> &t, int64_t m, int64_t slots,
     for (int64_t batch = 0; batch < batches; ++batch)
         live += integer(t[4], batch);
     TORCH_CHECK(live <= m, "Prefill KV live coverage exceeds the token count");
+    const int64_t base = slot_at(0);
+    bool contiguous = metadata_fast() && base >= 0 && live <= slots && base <= slots - live;
+    if (contiguous)
+        for (int64_t row = 1; row < live; ++row)
+            if (slot_at(row) != base + row) { contiguous = false; break; }
     std::unordered_set<int64_t> written;
-    written.reserve(live);
-    for (int64_t row = 0; row < live; ++row) {
+    if (!contiguous) written.reserve(live);
+    if (!contiguous) for (int64_t row = 0; row < live; ++row) {
         const auto slot = slot_at(row);
         TORCH_CHECK(slot >= 0 && slot < slots && written.insert(slot).second,
                     "Prefill KV writes require unique valid output locations");
@@ -208,9 +208,12 @@ void validate_prefill_kv(std::vector<at::Tensor> &t, int64_t m, int64_t slots,
         const auto req = integer(t[1], batch), prefix = integer(t[3], batch);
         const auto count = integer(t[4], batch), start = integer(t[5], batch);
         const auto *indices = t[0].data_ptr<int32_t>() + req * t[0].size(1);
-        for (int64_t row = 0; row < prefix; ++row)
-            TORCH_CHECK(written.count(indices[row]) == 0,
+        for (int64_t row = 0; row < prefix; ++row) {
+            const int64_t slot = indices[row];
+            TORCH_CHECK(slot >= 0 && slot < slots, "Shared prefill KV index out of range");
+            TORCH_CHECK(contiguous ? (slot < base || slot >= base + live) : !written.count(slot),
                         "Prefill KV write would overwrite a request's live prefix");
+        }
         for (int64_t row = 0; row < count; ++row)
             TORCH_CHECK(indices[prefix + row] == slot_at(start + row),
                         "Prefill KV output locations disagree with request table");
@@ -267,7 +270,8 @@ void gdn(std::vector<at::Tensor> &t, int64_t grain) {
     // The boundary is recomputed from qsl on every execution, like the
     // shared() tail.
     if (m < t[8].size(1))
-        t[8].narrow(1, m, t[8].size(1) - m).zero_();
+        std::memset(static_cast<uint16_t *>(t[8].data_ptr()) + m * hv * dv, 0,
+                    (t[8].size(1) - m) * hv * dv * sizeof(uint16_t));
 }
 void gdn_multi_checkpoint(std::vector<at::Tensor> &t, int64_t grain) {
     // Replay hands over inputs first and the fresh output last, so the output
@@ -324,15 +328,16 @@ void gdn_multi_checkpoint(std::vector<at::Tensor> &t, int64_t grain) {
         TORCH_CHECK(start + width <= m, "GDN multi-checkpoint conv snapshot window");
     }
     isolated(t, {5, 7, 9, 12, 15});
-    // conv rows are (channels, width) while mixed_qkv is (tokens, channels).
-    // Copy each window through ATen's strided kernel: a scalar transpose here
-    // would issue channels*width cache-missing single-element loads per row.
+    const auto channels = t[8].size(1);
+    const auto *src = static_cast<const uint16_t *>(t[8].data_ptr());
+    auto *dst = static_cast<uint16_t *>(t[9].data_ptr());
     for (int64_t row = 0; row < rows; ++row) {
         const auto start = integer(t[11], row);
-        if (start < 0)
-            continue;
-        t[9].select(0, integer(t[10], row))
-            .copy_(t[8].narrow(0, start, width).transpose(0, 1));
+        if (start < 0) continue;
+        auto *snapshot = dst + integer(t[10], row) * channels * width;
+        for (int64_t c = 0; c < channels; ++c)
+            for (int64_t j = 0; j < width; ++j)
+                snapshot[c * width + j] = src[(start+j)*channels+c];
     }
     const auto rc = qwen36_gdn_prefill_parallel_with_multi_track_workspace(
         reinterpret_cast<const uint16_t *>(t[0].data_ptr()),
@@ -348,7 +353,8 @@ void gdn_multi_checkpoint(std::vector<at::Tensor> &t, int64_t grain) {
     // stream and the finiteness-checked rmsnorm/quant kernels downstream.
     // The boundary is recomputed from qsl on every execution, like gdn().
     if (m < t[15].size(1))
-        t[15].narrow(1, m, t[15].size(1) - m).zero_();
+        std::memset(static_cast<uint16_t *>(t[15].data_ptr()) + m * hv * dv, 0,
+                    (t[15].size(1) - m) * hv * dv * sizeof(uint16_t));
     // A target equal to the request's extend length snapshots the state after
     // its last token, which the recurrence has just produced in place.
     float *track = t[12].data_ptr<float>();
@@ -387,11 +393,8 @@ void shared(std::vector<at::Tensor> &t, double scale, bool metadata_validated = 
     const auto threads = kutacc::get_thread_num();
     const auto blocks = kutacc::get_flash_attention_block();
     const auto br = std::get<0>(blocks), bc = std::get<1>(blocks);
-    int64_t scratch_bytes = 0;
-    for (auto bytes : {threads * br * dim * 2, threads * bc * br * 4, threads * br * dim * 4,
-                       threads * br * dim * 4, threads * br * 4, threads * br * 4, threads * br * 4,
-                       threads * br * 4})
-        scratch_bytes += (bytes + 63) / 64 * 64;
+    auto scratch_bytes = qwen_prefill_flash_scratch_bytes(threads, br, bc, dim);
+    scratch_bytes = std::max(scratch_bytes, qwen_prefill_kv_major_workspace(4096, heads, dim));
     TORCH_CHECK(threads == 32 && br > 0 && bc > 0 && std::isfinite(scale) && scale > 0,
                 "Shared prefill kernel configuration");
     TORCH_CHECK(capacity > 0 && capacity % 1024 == 0 && t[14].dim() == 1 &&
@@ -409,16 +412,11 @@ void shared(std::vector<at::Tensor> &t, double scale, bool metadata_validated = 
     for (int64_t batch = 0; batch < batches; ++batch) {
         const auto req = integer(t[4], batch), length = integer(t[5], batch);
         const auto count = integer(t[7], batch), start = integer(t[8], batch);
-        // Bind the live segment as views instead of copying it into qbuf/outbuf:
-        // a dim-0 narrow of the contiguous q/out tensors is itself contiguous,
-        // and the attention kernel only touches the `count` live rows. This
-        // removes two single-threaded staging copies per segment
-        // (count * heads * dim * 2 bytes each) that the op used to pay.
-        qwen_prefill_flash_shared_gather(
-            t[0].narrow(0, start, count), t[1], t[2],
-            t[3].select(0, req).narrow(0, 0, length),
-            t[9].narrow(0, start, count), t[11], t[12], t[14], count,
-            scale);
+        auto gather = metadata_fast() ? qwen_prefill_flash_shared_gather_indices_checked
+                                      : qwen_prefill_flash_shared_gather;
+        gather(t[0].narrow(0, start, count), t[1], t[2],
+               t[3].select(0, req).narrow(0, 0, length),
+               t[9].narrow(0, start, count), t[11], t[12], t[14], count, scale);
         covered += count;
     }
     // Only the live prefix [0, covered) was produced by the segments; zero
@@ -427,7 +425,8 @@ void shared(std::vector<at::Tensor> &t, double scale, bool metadata_validated = 
     // captured graph replays correctly for any live count in its bucket (a
     // Python-side slice here would freeze the capture batch's boundary).
     if (covered < m)
-        t[9].narrow(0, covered, m - covered).zero_();
+        std::memset(static_cast<uint16_t *>(t[9].data_ptr()) + covered * heads * dim, 0,
+                    (m - covered) * heads * dim * sizeof(uint16_t));
 }
 } // namespace
 
@@ -495,10 +494,9 @@ static void eager_shared(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor ta
     shared(t, scale);
 }
 static at::Tensor eager_conv(at::Tensor x, at::Tensor weight, at::Tensor state, at::Tensor initial,
-                              at::Tensor indices, at::Tensor qsl, at::Tensor joined,
-                              at::Tensor product, at::Tensor reduced) {
+                              at::Tensor indices, at::Tensor qsl) {
     auto out = at::empty(x.sizes(), x.options());
-    std::vector<at::Tensor> t{x, weight, state, initial, indices, qsl, joined, product, reduced, out};
+    std::vector<at::Tensor> t{x, weight, state, initial, indices, qsl, out};
     conv(t);
     return out;
 }
@@ -510,8 +508,7 @@ static void eager_validate_kv(at::Tensor table, at::Tensor req, at::Tensor seq, 
 }
 TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
     m.def("qwen_registered_conv_prefill(Tensor x, Tensor weight, Tensor(a!) state, Tensor initial, "
-          "Tensor indices, Tensor qsl, Tensor(b!) joined, Tensor(c!) product, "
-          "Tensor(d!) reduced) -> Tensor", &eager_conv);
+          "Tensor indices, Tensor qsl) -> Tensor", &eager_conv);
     m.def("qwen_registered_validate_prefill_kv(Tensor table, Tensor req, Tensor seq, Tensor prefix, "
           "Tensor count, Tensor start, Tensor locations, int tokens, int slots, int capacity, "
           "bool write_cache) -> ()", &eager_validate_kv);

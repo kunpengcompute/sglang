@@ -4,7 +4,7 @@ export DEPLOY_TOOLS
 DEPLOY_TOOLS=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 action=${1:-help}
 if [[ "$action" == help ]]; then
-  echo 'Usage: bash run.sh build|pack|plan|deps|verify|check|start|request|bench|status|stop|prune /path/to/config.sh [--instance INSTANCE_ID | --apply]'
+  echo 'Usage: bash run.sh build|pack|update|plan|deps|verify|check|start|request|bench|status|stop|prune /path/to/config.sh [--from PARENT_DEPLOY_DIR | --full | --instance INSTANCE_ID]'
   echo 'DEPLOY_MODE=single|pd in config selects node or PD cluster lifecycle; default: single.'
   exit 0
 fi
@@ -66,8 +66,8 @@ if [[ "$mode" == pd ]]; then
       exec "${PD_CONTROL_PYTHON:-${CLIENT_PYTHON:-/usr/bin/python3}}" -u -B -S \
         "$DEPLOY_TOOLS/tools/pd_cluster.py" "$action"
       ;;
-    build|pack) ;;
-    *) echo 'PD mode supports build|pack|plan|check|start|status|stop|prune; send requests to the router.' >&2; exit 2 ;;
+    build|pack|update) ;;
+    *) echo 'PD mode supports build|pack|update|plan|check|start|status|stop|prune; send requests to the router.' >&2; exit 2 ;;
   esac
 elif [[ "$action" == plan ]]; then
   echo 'plan requires DEPLOY_MODE=pd in config' >&2
@@ -77,13 +77,13 @@ fi
 export WORK_ROOT="$DEPLOY_DIR/instances"
 export TILING_FILE="$DEPLOY_TOOLS/tools/gemm_tiling.plan"
 export CHAT_TEMPLATE="$DEPLOY_TOOLS/tools/chat_template_no_think_default.jinja"
-if [[ "$action" == build || "$action" == pack ]]; then
+if [[ "$action" == build || "$action" == pack || "$action" == update ]]; then
   if [[ -f "$DEPLOY_TOOLS/RUNTIME_LOCK.json" ]]; then
     echo '已冻结的release不能构建；请使用SGLang源码中的部署工具和新的版本目录' >&2
     exit 1
   fi
   export KERNEL_BUILD_RECEIPT="${KERNEL_BUILD_RECEIPT:-$DEPLOY_DIR/KERNEL_BUILD.json}"
-  export KERNEL_PACKAGE_ROOT="$DEPLOY_DIR/build/kernel"
+  export KERNEL_PACKAGE_ROOT="${BUILD_CACHE_DIR:-$DEPLOY_DIR/build}/kernel"
   if [[ "$action" == pack && -f "$KERNEL_BUILD_RECEIPT" ]]; then
     KERNEL_PACKAGE_ROOT=$("$CLIENT_PYTHON" -B -S -c 'import json,sys; print(json.load(open(sys.argv[1]))["kernel_root"])' "$KERNEL_BUILD_RECEIPT")
   fi
@@ -98,8 +98,9 @@ else
 fi
 start_driver_log
 case "$action" in
-  build) exec "$CLIENT_PYTHON" -u -B -S "$DEPLOY_TOOLS/tools/build_kernel.py" ;;
-  pack) exec "$CLIENT_PYTHON" -u -B -S "$DEPLOY_TOOLS/tools/package.py" ;;
+  build) exec "$CLIENT_PYTHON" -u -B -S "$DEPLOY_TOOLS/tools/build_kernel.py" "${@:3}" ;;
+  pack) exec "$CLIENT_PYTHON" -u -B -S "$DEPLOY_TOOLS/tools/package.py" "${@:3}" ;;
+  update) exec "$CLIENT_PYTHON" -u -B -S "$DEPLOY_TOOLS/tools/package.py" --update "${@:3}" ;;
   deps|verify|check|start|request|bench|status|stop)
     exec "$CLIENT_PYTHON" -u -B -S "$DEPLOY_TOOLS/start.py" "$action" "${@:3}" ;;
   *) echo "Unknown action: $action" >&2; exit 2 ;;

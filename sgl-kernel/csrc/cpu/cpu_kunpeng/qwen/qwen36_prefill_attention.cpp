@@ -2,10 +2,14 @@
 // buffers between query tiles through KuTACC's existing kv_is_packed API.
 #include "../utils/utils.h"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
+#include <vector>
 #include <torch/library.h>
+#include "qwen_prefill_kv_major.h"
 
 static void shared_from_packed(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor out,
                                at::Tensor packed_k, at::Tensor packed_v, at::Tensor workspace,
@@ -25,7 +29,9 @@ static void shared_from_packed(at::Tensor q, at::Tensor k, at::Tensor v, at::Ten
     auto pq = alloc(at::kBFloat16, {threads, br * dim});
     auto s = alloc(at::kFloat, {threads, bc * br});
     auto old_o = alloc(at::kFloat, {threads, br, v.size(2)});
-    auto new_o = alloc(at::kFloat, {threads, br, v.size(2)});
+    // Larger Q tiles reuse the old O allocation in place; each PV microtile
+    // consumes only its own previous O values before writing them.
+    auto new_o = br == 256 ? old_o : alloc(at::kFloat, {threads, br, v.size(2)});
     auto old_m = alloc(at::kFloat, {threads, br});
     auto new_m = alloc(at::kFloat, {threads, br});
     auto old_l = alloc(at::kFloat, {threads, br});
@@ -66,9 +72,9 @@ void qwen_prefill_flash_shared(at::Tensor q, at::Tensor k, at::Tensor v, at::Ten
 
 // Indexed gather writes the exact existing Pack layouts without an L*D staging
 // tensor. Only integer/BF16 bit copies occur here; attention arithmetic is reused.
-void qwen_prefill_flash_shared_gather(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor indices,
+static void shared_gather_impl(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor indices,
                                       at::Tensor out, at::Tensor packed_k, at::Tensor packed_v,
-                                      at::Tensor workspace, int64_t count, double scale) {
+                                      at::Tensor workspace, int64_t count, double scale, bool indices_checked) {
     for (const auto &x : {q, k, v, out, packed_k, packed_v})
         TORCH_CHECK(x.device().is_cpu() && x.scalar_type() == at::kBFloat16 && x.is_contiguous(),
                     "Indexed shared prefill requires dense CPU BF16 tensors");
@@ -96,21 +102,44 @@ void qwen_prefill_flash_shared_gather(at::Tensor q, at::Tensor k, at::Tensor v, 
     const auto head_span = (capacity / 1024) * 1024 / heads * heads;
     const auto blocks = (length + bc - 1) / bc;
     TORCH_CHECK(head_span >= blocks * bc, "Indexed shared prefill packed head capacity");
-    int64_t scratch_bytes = 0;
-    for (auto bytes : {threads * br * dim * 2, threads * bc * br * 4, threads * br * dim * 4,
-                       threads * br * dim * 4, threads * br * 4, threads * br * 4, threads * br * 4,
-                       threads * br * 4})
-        scratch_bytes += (bytes + 63) / 64 * 64;
+    auto scratch_bytes = qwen_prefill_flash_scratch_bytes(threads, br, bc, dim);
     TORCH_CHECK(workspace.numel() >= scratch_bytes, "Indexed shared prefill scratch too small");
-    std::vector<at::Tensor> tensors{q, k, v, indices, out, packed_k, packed_v, workspace};
-    for (size_t write : {4, 5, 6, 7})
-        for (size_t other = 0; other < tensors.size(); ++other)
-            if (write != other) {
-                const auto a = reinterpret_cast<uintptr_t>(tensors[write].data_ptr());
-                const auto b = reinterpret_cast<uintptr_t>(tensors[other].data_ptr());
-                TORCH_CHECK(a + tensors[write].nbytes() <= b || b + tensors[other].nbytes() <= a,
-                            "Indexed shared prefill mutated buffers must not overlap");
+    // Read-only inputs come first. Check each pair involving a write once.
+    const at::Tensor *tensors[] = {&q, &k, &v, &indices, &out, &packed_k, &packed_v, &workspace};
+    for (size_t write = 4; write < std::size(tensors); ++write) {
+        const auto a = reinterpret_cast<uintptr_t>(tensors[write]->data_ptr());
+        const auto end = a + tensors[write]->nbytes();
+        for (size_t other = 0; other < write; ++other) {
+            const auto b = reinterpret_cast<uintptr_t>(tensors[other]->data_ptr());
+            TORCH_CHECK(end <= b || b + tensors[other]->nbytes() <= a,
+                        "Indexed shared prefill mutated buffers must not overlap");
+        }
+    }
+    // Runtime live lengths choose the leaf, not Python capture-time metadata.
+    // Retain the first pure-causal chunk and partial chunks on the parent path.
+    if (count == 4096 && length >= 2 * count && heads == 2 && dim == 256 &&
+        k.size(1) == 1 && qwen_prefill_kv_major_enabled()) {
+        const auto required = qwen_prefill_kv_major_workspace(count, heads, dim);
+        TORCH_CHECK(required > 0 && workspace.numel() >= required, "KV-major scratch too small");
+        if (!indices_checked) {
+            const void *data = indices.data_ptr();
+            const bool i32 = indices.scalar_type() == at::kInt;
+            for (int64_t row = 0; row < length; ++row) {
+                const auto slot = i32 ? static_cast<const int32_t *>(data)[row]
+                                      : static_cast<const int64_t *>(data)[row];
+                TORCH_CHECK(slot >= 0 && slot < k.size(0), "Indexed shared prefill KV index");
             }
+        }
+        const auto rc = kutacc_prefill_kv_major_bf16(
+            reinterpret_cast<const uint16_t *>(q.data_ptr()),
+            reinterpret_cast<const uint16_t *>(k.data_ptr()),
+            reinterpret_cast<const uint16_t *>(v.data_ptr()), indices.data_ptr(),
+            indices.element_size(), reinterpret_cast<uint16_t *>(out.data_ptr()),
+            workspace.data_ptr(), workspace.numel(), count, length, k.size(0),
+            heads, dim, static_cast<float>(scale));
+        TORCH_CHECK(rc == 0, "KV-major native error ", rc);
+        return;
+    }
     const auto *keys = static_cast<const uint8_t *>(k.data_ptr());
     const auto *values = static_cast<const uint8_t *>(v.data_ptr());
     auto *pk = static_cast<uint8_t *>(packed_k.data_ptr());
@@ -126,7 +155,8 @@ void qwen_prefill_flash_shared_gather(at::Tensor q, at::Tensor k, at::Tensor v, 
     for (int64_t row = 0; row < length; ++row) {
         const auto slot = index_i32 ? static_cast<const int32_t *>(index_data)[row]
                                     : static_cast<const int64_t *>(index_data)[row];
-        TORCH_CHECK(slot >= 0 && slot < kv_rows, "Indexed shared prefill KV index");
+        if (!indices_checked)
+            TORCH_CHECK(slot >= 0 && slot < kv_rows, "Indexed shared prefill KV index");
         k_row[row] = keys + slot * k_stride0 * 2;
         v_row[row] = values + slot * v_stride0 * 2;
     }
@@ -185,7 +215,27 @@ void qwen_prefill_flash_shared_gather(at::Tensor q, at::Tensor k, at::Tensor v, 
     shared_from_packed(q, k, v, out, packed_k, packed_v, workspace, count, length, scale);
 }
 
+// Only the graph composition passes indices_checked after checking this exact
+// table slice on this replay. The public eager ABI always keeps its own scan.
+void qwen_prefill_flash_shared_gather(at::Tensor q,at::Tensor k,at::Tensor v,at::Tensor indices,
+    at::Tensor out,at::Tensor pk,at::Tensor pv,at::Tensor ws,int64_t count,double scale) {
+    shared_gather_impl(q,k,v,indices,out,pk,pv,ws,count,scale,false);
+}
+void qwen_prefill_flash_shared_gather_indices_checked(at::Tensor q,at::Tensor k,at::Tensor v,at::Tensor indices,
+    at::Tensor out,at::Tensor pk,at::Tensor pv,at::Tensor ws,int64_t count,double scale) {
+    shared_gather_impl(q,k,v,indices,out,pk,pv,ws,count,scale,true);
+}
+
+static int64_t qwen_prefill_workspace_bytes(int64_t rows, int64_t heads, int64_t dim) {
+    const auto [br, bc] = kutacc::get_flash_attention_block();
+    const auto threads = kutacc::get_thread_num();
+    return std::max(qwen_prefill_flash_scratch_bytes(threads, br, bc, dim),
+                    qwen_prefill_kv_major_workspace(rows, heads, dim));
+}
+
 TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
+    m.def("qwen_prefill_workspace_bytes(int rows, int heads, int dim) -> int",
+          &qwen_prefill_workspace_bytes);
     m.def("qwen_prefill_flash_shared(Tensor q, Tensor k, Tensor v, Tensor(a!) out, Tensor(b!) "
           "packed_k, Tensor(c!) packed_v, Tensor(d!) workspace, int count, float scale) -> ()",
           &qwen_prefill_flash_shared);

@@ -368,6 +368,7 @@ class KunpengGraphRunner:
         self._graph_provider = None
         self._graph_provider_resolved = False
         self._graph_bindings = None
+        self._qwen_graph_resources = None
         self._sglang_graph_cache: OrderedDict = OrderedDict()
         self._graph_capture_count = 0
         self._graph_replay_count = 0
@@ -807,6 +808,12 @@ class KunpengGraphRunner:
         from sglang.srt.graph.collect_weights import collect_model_weights
 
         self.graph_fixed_weights = collect_model_weights(self.model_runner.model)
+        from sglang.srt.hardware_backend.cpu_kunpeng.qwen import enabled as qwen_enabled
+
+        if qwen_enabled():
+            from sglang.srt.hardware_backend.cpu_kunpeng.qwen.prefill_graph import GraphResources
+
+            self._qwen_graph_resources = GraphResources(self.model_runner)
 
     def init_after_model_load(self):
         """Post model-load initialization (HBW weight move + graph capture).
@@ -1663,23 +1670,9 @@ class KunpengGraphRunner:
 
         if row is not None:
             row["supported"] += 1
-        from sglang.srt.hardware_backend.cpu_kunpeng.qwen import single_decode_priority
-
         use_hbw = not self.model_runner.is_draft_worker
-        if single_decode_priority():
-            # Target prompt and all Draft modes share the existing HBW graph
-            # backing. Large packed Prefill KV has its own placement policy.
-            use_hbw = True
-            if self.model_runner.is_draft_worker and forward_batch.forward_mode == ForwardMode.EXTEND:
-                from sglang.srt.hardware_backend.cpu_kunpeng.qwen.prefill import draft_prefill_hidden_staging
-
-                hidden = forward_batch.spec_info.hidden_states
-                staging = draft_prefill_hidden_staging(
-                    int(os.environ.get("SGLANG_KUNPENG_MAX_CUR_LEN", "4096")),
-                    self.model_runner.model_config.hidden_size,
-                )[:hidden.shape[0]]
-                staging.copy_(hidden)
-                forward_batch.spec_info.hidden_states = staging
+        if self._qwen_graph_resources:
+            use_hbw = self._qwen_graph_resources.extend_hbw(forward_batch, use_hbw)
         inputs = self._build_kunpeng_graph_inputs(forward_batch, kwargs)
         return self._graph_forward(
             forward_batch,
@@ -2538,6 +2531,8 @@ class KunpengGraphRunner:
             index_k_blockwise_key,
             index_k_cp_key,
         )
+        if self._qwen_graph_resources:
+            graph_cache_key += (bool(use_hbw),)
 
         # index_share_for_mtp_iteration: the incoming carry (the
         # draft-extend seed for the chain's step 0, or the previous
@@ -2578,23 +2573,8 @@ class KunpengGraphRunner:
             while len(self._sglang_graph_cache) >= self._sglang_graph_max_cache:
                 self._sglang_graph_cache.popitem(last=False)
 
-            if (
-                os.environ.get("SGLANG_KUNPENG_QWEN_PREFILL_SMALL_WORKSPACE_HBM") == "1"
-                and os.environ.get("SGLANG_KUNPENG_QWEN") == "1"
-            ):
-                # Reserve fixed buffers before the first graph claims all free
-                # HBW, even if a Draft graph is captured before Target Prefill.
-                from sglang.srt.hardware_backend.cpu_kunpeng.qwen.prefill_graph import resources
-                from sglang.srt.hardware_backend.cpu_kunpeng.qwen import single_decode_priority
-
-                resources()
-                if single_decode_priority():
-                    from sglang.srt.hardware_backend.cpu_kunpeng.qwen.prefill import draft_prefill_hidden_staging
-
-                    draft_prefill_hidden_staging(
-                        int(os.environ.get("SGLANG_KUNPENG_MAX_CUR_LEN", "4096")),
-                        self.model_runner.model_config.hidden_size,
-                    )
+            if self._qwen_graph_resources:
+                self._qwen_graph_resources.prepare_capture()
             fixed = self._build_graph_fixed_tensors(forward_batch)
 
             provider = self._provider_for_forward()
@@ -2718,6 +2698,8 @@ class KunpengGraphRunner:
                     # scale row of num_slots uint8 bytes -- turned the next
                     # graph capture into "HBW pool exhausted".
                     remaining = self.weight_hbw_pool.largest_allocatable_bytes
+                    if self._qwen_graph_resources:
+                        remaining = self._qwen_graph_resources.allocation_bytes(remaining)
                     if remaining < 4 * 1024 * 1024:
                         pool = self.weight_hbw_pool
                         raise RuntimeError(
@@ -2743,7 +2725,10 @@ class KunpengGraphRunner:
                     # equals absolute-address alignment.
                     _align = 2 * 1024 * 1024
                     off = (_align - (raw.data_ptr() % _align)) % _align
-                    KunpengGraphRunner._graph_hbw_tensor = raw[off:]
+                    graph_pool = raw[off:]
+                    if self._qwen_graph_resources:
+                        graph_pool = self._qwen_graph_resources.bind_pool(graph_pool)
+                    KunpengGraphRunner._graph_hbw_tensor = graph_pool
                     logger.info(
                         "[HBW graph] claimed %d MB for graph capture buffers",
                         remaining // (1024 * 1024),

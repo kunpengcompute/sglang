@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from typing import TYPE_CHECKING, Optional
 
 import torch
@@ -327,13 +328,17 @@ class ModelRunnerKVCacheMixin:
                     HybridMambaDecodeReqToTokenPool,
                 )
 
-                # subscribe memory for pre-allocated requests
-                # if max_num_reqs <= 32, we pre-allocate 2x requests
-
                 pre_alloc_size = envs.SGLANG_DISAGGREGATION_NUM_PRE_ALLOCATE_REQS.get()
-                pre_alloc_size = (
-                    max_num_reqs * 2 if max_num_reqs <= 32 else pre_alloc_size
+                # Only the opt-in Kunpeng Qwen recipe changes the small-pool
+                # override. Other models retain the upstream 2x rule.
+                qwen_capacity = (
+                    _is_cpu_920f and os.environ.get("SGLANG_KUNPENG_QWEN") == "1"
+                    and envs.SGLANG_DISAGGREGATION_NUM_PRE_ALLOCATE_REQS.is_set()
                 )
+                if max_num_reqs <= 32 and not qwen_capacity:
+                    pre_alloc_size = max_num_reqs * 2
+                if qwen_capacity and pre_alloc_size < 0:
+                    raise ValueError("SGLANG_DISAGGREGATION_NUM_PRE_ALLOCATE_REQS must be nonnegative")
                 if config := self.mambaish_config:
                     self.req_to_token_pool = HybridMambaDecodeReqToTokenPool(
                         size=max_num_reqs,

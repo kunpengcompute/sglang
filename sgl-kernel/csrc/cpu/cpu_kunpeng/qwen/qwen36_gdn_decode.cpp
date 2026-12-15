@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <arm_sve.h>
+#include <arm_sme.h>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <cstdlib>
 #include <vector>
 
 #include <kutacc.h>
@@ -84,6 +86,8 @@ inline void snapshot_tracked_state(TrackCursor &track, int64_t token, const floa
         track.head += track.head_stride;
     }
 }
+
+#include "qwen_gdn_prefill_sme.h"
 
 inline void gdn_prefill_columns32_register(const uint16_t *q, const uint16_t *k, const uint16_t *v,
                                            const float *g, const float *beta, float *head_state,
@@ -664,6 +668,11 @@ int qwen36_gdn_prefill_parallel_track_impl(
     }
     const int64_t groups = v_heads / q_heads;
     const float scale = 1.0f / std::sqrt(static_cast<float>(key_dim));
+    const bool use_sme16 = total_tokens > 32 && total_tokens <= 4096 && q_heads == 1 &&
+                           v_heads == 3 && key_dim == 128 && value_dim == 128 &&
+                           column_grain == 32 && gdn_sme_vl512();
+    if (use_sme16)
+        column_grain = 16; // same total ABI scratch; independent value columns
     if (column_grain <= 0) {
         const int64_t workers = std::max<int64_t>(1, kutacc::get_thread_num());
         const int64_t slices = std::max<int64_t>(1, (workers + num_sequences * v_heads - 1) /
@@ -673,21 +682,54 @@ int qwen36_gdn_prefill_parallel_track_impl(
     const int64_t slices = (value_dim + column_grain - 1) / column_grain;
     const int64_t tasks = num_sequences * v_heads * slices;
     const int64_t scales_size = total_tokens * q_heads;
-    const int64_t required = 2 * scales_size + tasks * 3 * column_grain;
+    static const bool c2 = [] {
+        const auto *p = std::getenv("SGLANG_KUNPENG_QWEN_C2_INTEGRATED");
+        return p && !std::strcmp(p, "1");
+    }();
+    // Known-token complete sequence only. Tracking preserves the original
+    // exact checkpoint boundaries and private preparation; no snapshot is lost.
+    const bool shared = c2 && use_sme16 && num_sequences == 1 &&
+                        cu_seqlens[0] == 0 && cu_seqlens[1] == total_tokens &&
+                        !multi_track && track_states == nullptr;
+    const auto common_blocks = (total_tokens + 15) / 16;
+    const int64_t original_required = 2 * scales_size + tasks * 3 * column_grain;
+    const int64_t extra = shared ? common_blocks * 512 + total_tokens * v_heads : 0;
+    const int64_t required = original_required + extra;
     if (!workspace || workspace_numel < required)
         return 3;
     float *qs = workspace;
     float *ks = qs + scales_size;
-    for (int64_t row = 0; row < total_tokens * q_heads; ++row) {
-        float qsum = 0.0f, ksum = 0.0f;
-        for (int64_t d = 0; d < key_dim; ++d) {
-            float qv = bf16_to_float(q[row * key_dim + d]);
-            float kv = bf16_to_float(k[row * key_dim + d]);
-            qsum += qv * qv;
-            ksum += kv * kv;
+    auto prepare_scales = [&](int64_t begin, int64_t end) {
+        for (int64_t row = begin; row < end; ++row) {
+            float qsum = 0.0f, ksum = 0.0f;
+            for (int64_t d = 0; d < key_dim; ++d) {
+                float qv = bf16_to_float(q[row * key_dim + d]);
+                float kv = bf16_to_float(k[row * key_dim + d]);
+                qsum += qv * qv;
+                ksum += kv * kv;
+            }
+            qs[row] = scale / std::sqrt(qsum + 1e-6f);
+            ks[row] = 1.0f / std::sqrt(ksum + 1e-6f);
         }
-        qs[row] = scale / std::sqrt(qsum + 1e-6f);
-        ks[row] = 1.0f / std::sqrt(ksum + 1e-6f);
+    };
+    // Independent token rows; keep the original per-row reduction order.
+    // Reuse qs/ks and the existing worker pool, with no per-token barrier.
+    if (use_sme16 && total_tokens >= 128)
+        kutacc::parallel_for(0, scales_size, 1, prepare_scales);
+    else
+        prepare_scales(0, scales_size);
+    float *common = shared ? workspace + original_required : nullptr;
+    float *decays = shared ? common + common_blocks * 512 : nullptr;
+    if (shared) {
+        kutacc::parallel_for(0, common_blocks, 1, [&](int64_t begin, int64_t end) {
+            for (auto block = begin; block < end; ++block) {
+                const auto first = block * 16, count = std::min<int64_t>(16, total_tokens - first);
+                for (int64_t i = 0; i < count; ++i)
+                    for (int64_t h = 0; h < v_heads; ++h)
+                        decays[(first + i) * v_heads + h] = std::exp(g[(first + i) * v_heads + h]);
+                gdn_prepare_common_call(q, k, qs, ks, first, count, common + block * 512);
+            }
+        });
     }
     kutacc::parallel_for(0, tasks, 1, [&](int64_t begin, int64_t end) {
         for (int64_t task = begin; task < end; ++task) {
@@ -720,6 +762,12 @@ int qwen36_gdn_prefill_parallel_track_impl(
                     track.single_token = static_cast<int64_t>(cu_seqlens[seq]) +
                                          static_cast<int64_t>(track_chunk_idx) * track_chunk;
                 }
+            }
+            if (use_sme16) {
+                gdn_prefill_columns16_sme(q, k, v, g, beta, head_state, output, qs, ks,
+                                         cu_seqlens[seq], cu_seqlens[seq + 1], q_heads,
+                                         v_heads, value_dim, qh, vh, first, track, common, decays, c2);
+                continue;
             }
             if (total_tokens > 32 && total_tokens <= 4096 && q_heads == 1 && v_heads == 3 &&
                 key_dim == 128 && value_dim == 128 && column_grain == 32 && width == 32 &&

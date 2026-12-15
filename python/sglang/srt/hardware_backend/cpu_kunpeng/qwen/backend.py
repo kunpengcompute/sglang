@@ -375,6 +375,8 @@ class QwenGDNKernel(LinearAttnKernelBase):
                 2 * q.shape[1] * q.shape[2]
                 + sequences * v.shape[2] * slices * 3 * grain
             )
+            if prefill_graph.gdn_supported(q, k, v):
+                size = max(size, prefill_graph.gdn_workspace_numel(q.shape[1], sequences))
         else:
             size = 2 * q.shape[2] + 3 * v.shape[3]
         workspace = ops.alloc_buffer(size, dtype=torch.float32)
@@ -678,7 +680,9 @@ def prepare_gqa_swap(runner):
         from .kv_swap import QwenKVSwap
 
         swap = QwenKVSwap(manager)
-    swap.register_gqa_kv_pool(pool, layers, is_target=not runner.is_draft_worker)
+    swap.register_gqa_kv_pool(
+        pool, layers, is_target=not runner.is_draft_worker,
+        request_table=runner.req_to_token_pool.req_to_token)
     if runner.is_draft_worker:
         swap.register_draft_mirror_reuse(pool, runner.req_to_token_pool, runner.server_args)
     _GQA_SWAP_MANAGER = swap

@@ -9,13 +9,22 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 
 namespace {
 constexpr int64_t kDim = 256;
 constexpr int64_t kBatch = 32;
 constexpr int64_t kQueries = 4;  // register reuse, not a service M restriction
-constexpr int64_t kKVTile = 128;
+int64_t kv_tile() {
+    // One process-static setting is shared by graph sizing and execution.
+    static const int64_t tile = [] {
+        const char *v = std::getenv("SGLANG_KUNPENG_QWEN_DECODE_KV_TILE");
+        return v && !std::strcmp(v, "256") ? int64_t(256) : int64_t(128);
+    }();
+    return tile;
+}
 constexpr int64_t kRecord = 272; // max, sum, padding, then 256 FP32 numerator values
 constexpr int64_t kNumerator = 16;
 constexpr float kNegativeInfinity = -std::numeric_limits<float>::infinity();
@@ -36,7 +45,7 @@ Layout layout(int64_t batch, int64_t heads, int64_t capacity) {
         return {};
     Layout p{};
     p.workers = std::max<int64_t>(1, kutacc::get_thread_num());
-    p.tile = std::min(kKVTile, capacity);
+    p.tile = std::min(kv_tile(), capacity);
     const int64_t blocks = ceil_div(capacity, p.tile);
     p.task_slots = std::min(std::max(batch, p.workers), batch * blocks);
     p.tile_stride = align_floats(std::min(batch, kQueries) * heads * p.tile);
@@ -68,40 +77,64 @@ inline svfloat32x2_t qk_pair(svfloat32x2_t acc, const uint16_t *q,
             reinterpret_cast<const bfloat16_t *>(q + kDim)), key));
 }
 
+// Two history keys share the same Q vector loads. Each key retains the
+// original BF16-dot accumulation and horizontal-reduction order.
+template <bool FullVisible>
 void qk_tile_sve(const uint16_t *q, const uint16_t *k, const int32_t *indices,
              const Group &g, const int32_t *lengths, int64_t heads, float scale,
              int64_t first, int64_t count, int64_t stride, float *scores) {
     const auto all32 = svptrue_b32();
-    for (int64_t t = 0; t < count; ++t) {
-        const auto *key = k + int64_t(indices[first + t]) * kDim;
+    for (int64_t t = 0; t < count; t += 2) {
+        const auto slot0 = indices[first+t];
+        const auto *key0 = k + int64_t(slot0) * kDim;
+        const bool second = t + 1 < count;
+        const auto slot1 = second ? indices[first+t+1] : slot0;
+        const auto *key1 = k + int64_t(slot1) * kDim;
         for (int64_t h = 0; h < heads; h += 2) {
             const auto zero = svdup_f32(0.0f);
             auto a0 = svcreate2_f32(zero, zero), a1 = svcreate2_f32(zero, zero);
             auto a2 = svcreate2_f32(zero, zero), a3 = svcreate2_f32(zero, zero);
+            auto b0 = svcreate2_f32(zero, zero), b1 = svcreate2_f32(zero, zero);
+            auto b2 = svcreate2_f32(zero, zero), b3 = svcreate2_f32(zero, zero);
             for (int64_t c = 0; c < kDim; c += svcnth()) {
                 const auto pg = svwhilelt_b16(c, kDim);
-                const auto kv = svld1_bf16(pg,
-                    reinterpret_cast<const bfloat16_t *>(key + c));
-                if (g.count > 0 && first + t < lengths[g.rows[0]])
-                    a0 = qk_pair(a0, q + (int64_t(g.rows[0]) * heads + h) * kDim + c, kv, pg);
-                if (g.count > 1 && first + t < lengths[g.rows[1]])
-                    a1 = qk_pair(a1, q + (int64_t(g.rows[1]) * heads + h) * kDim + c, kv, pg);
-                if (g.count > 2 && first + t < lengths[g.rows[2]])
-                    a2 = qk_pair(a2, q + (int64_t(g.rows[2]) * heads + h) * kDim + c, kv, pg);
-                if (g.count > 3 && first + t < lengths[g.rows[3]])
-                    a3 = qk_pair(a3, q + (int64_t(g.rows[3]) * heads + h) * kDim + c, kv, pg);
+                const auto kv0 = svld1_bf16(pg, reinterpret_cast<const bfloat16_t *>(key0 + c));
+                const auto kv1 = svld1_bf16(pg, reinterpret_cast<const bfloat16_t *>(key1 + c));
+#define DOT_QUERY(I, A, B)                                                     \
+                if (g.count > I) {                                            \
+                    const auto *qr = q + (int64_t(g.rows[I]) * heads + h) * kDim + c; \
+                    const auto q0 = svld1_bf16(pg, reinterpret_cast<const bfloat16_t *>(qr)); \
+                    const auto q1 = svld1_bf16(pg, reinterpret_cast<const bfloat16_t *>(qr + kDim)); \
+                    if (FullVisible || first + t < lengths[g.rows[I]])                        \
+                        A = svcreate2_f32(svbfdot_f32(svget2_f32(A, 0), q0, kv0), \
+                                          svbfdot_f32(svget2_f32(A, 1), q1, kv0)); \
+                    if (second && (FullVisible || first + t + 1 < lengths[g.rows[I]]))          \
+                        B = svcreate2_f32(svbfdot_f32(svget2_f32(B, 0), q0, kv1), \
+                                          svbfdot_f32(svget2_f32(B, 1), q1, kv1)); \
+                }
+                DOT_QUERY(0, a0, b0);
+                DOT_QUERY(1, a1, b1);
+                DOT_QUERY(2, a2, b2);
+                DOT_QUERY(3, a3, b3);
+#undef DOT_QUERY
             }
-#define STORE_PAIR(I, A)                                                        \
-            if (g.count > I) {                                                  \
-                scores[((I) * heads + h) * stride + t] =                        \
-                    svaddv_f32(all32, svget2_f32(A, 0)) * scale;                 \
-                scores[((I) * heads + h + 1) * stride + t] =                    \
-                    svaddv_f32(all32, svget2_f32(A, 1)) * scale;                 \
+#define STORE_PAIR(I, A, B)                                                   \
+            if (g.count > I) {                                                \
+                scores[((I) * heads + h) * stride + t] =                      \
+                    svaddv_f32(all32, svget2_f32(A, 0)) * scale;               \
+                scores[((I) * heads + h + 1) * stride + t] =                  \
+                    svaddv_f32(all32, svget2_f32(A, 1)) * scale;               \
+                if (second) {                                                \
+                    scores[((I) * heads + h) * stride + t + 1] =              \
+                        svaddv_f32(all32, svget2_f32(B, 0)) * scale;           \
+                    scores[((I) * heads + h + 1) * stride + t + 1] =          \
+                        svaddv_f32(all32, svget2_f32(B, 1)) * scale;           \
+                }                                                            \
             }
-            STORE_PAIR(0, a0);
-            STORE_PAIR(1, a1);
-            STORE_PAIR(2, a2);
-            STORE_PAIR(3, a3);
+            STORE_PAIR(0, a0, b0);
+            STORE_PAIR(1, a1, b1);
+            STORE_PAIR(2, a2, b2);
+            STORE_PAIR(3, a3, b3);
 #undef STORE_PAIR
         }
     }
@@ -216,6 +249,7 @@ void online_weights(float *scores, int64_t stride, int64_t count, int64_t first,
 
 // Four ZA32 tiles cover four streaming FP32 column vectors. Row/column tails
 // follow each worker's streaming VL. Scores stay FP32; V widens exactly BF16->F32.
+template <bool FullVisible>
 __arm_new("za") __attribute__((target("sme")))
 void pv_tile_sme(const uint16_t *v, const int32_t *indices,
                  const float *weights, int64_t stride, int64_t row_count,
@@ -234,13 +268,14 @@ void pv_tile_sme(const uint16_t *v, const int32_t *indices,
             const auto p3 = svwhilelt_b32(c + 3 * lanes, kDim);
             svzero_za();
             for (int64_t t = 0; t < count; ++t) {
-                const auto active = svcmpgt_n_s32(pr, limits, int32_t(first + t));
+                const auto active = FullVisible ? pr : svcmpgt_n_s32(pr, limits, int32_t(first + t));
                 // Base SME streaming mode does not admit SVE gather loads.
 #pragma clang loop vectorize(disable) interleave(disable)
                 for (int64_t i = 0; i < nr; ++i)
                     probabilities[i] = weights[(rb + i) * stride + t];
                 const auto probability = svld1_f32(pr, probabilities);
-                const auto *value = v + int64_t(indices[first + t]) * kDim + c;
+                const auto slot=indices[first+t];
+                const auto *value = v + int64_t(slot) * kDim + c;
 #define PV_TILE(T, P, OFFSET)                                                    \
                 if (c + OFFSET < kDim) {                                       \
                     const auto vv = svreinterpret_f32(svlsl_n_u32_x(P,          \
@@ -278,8 +313,11 @@ void pv_tile_sme(const uint16_t *v, const int32_t *indices,
 __attribute__((target("sme")))
 void pv_tile(const uint16_t *v, const int32_t *indices, const float *weights,
               int64_t stride, int64_t rows, const int32_t *lengths,
-              const float *alpha, int64_t first, int64_t count, float *records) {
-    pv_tile_sme(v, indices, weights, stride, rows, lengths, alpha, first, count, records);
+              const float *alpha, int64_t first, int64_t count, float *records, bool full_visible) {
+    if (full_visible)
+        pv_tile_sme<true>(v, indices, weights, stride, rows, lengths, alpha, first, count, records);
+    else
+        pv_tile_sme<false>(v, indices, weights, stride, rows, lengths, alpha, first, count, records);
 }
 
 void merge_row(const Group &g, int64_t local_row, int64_t heads, float *partials,
@@ -400,19 +438,26 @@ extern "C" int qwen36_gqa_flash_decode_validated_with_workspace(
             const auto *indices = table + int64_t(g.request) * capacity;
             const int64_t first_block = g.blocks * split / g.splits;
             const int64_t last_block = g.blocks * (split + 1) / g.splits;
+            int64_t shared_prefix = g.maximum;
+            for (int64_t r = 0; r < g.count; ++r)
+                shared_prefix = std::min<int64_t>(shared_prefix, lengths[g.rows[r]]);
             for (int64_t block = first_block; block < last_block; ++block) {
                 const int64_t first = block * p.tile;
                 const int64_t live = std::min(p.tile, g.maximum - first);
+                const bool full_visible = first + live <= shared_prefix;
                 #if QWEN_FLASH_QK_SME
                 auto *pack = reinterpret_cast<uint32_t *>(workspace + p.task_slots * p.tile_stride + task * p.pack_stride);
                 qk_tile_sme(q, k, indices, g, heads, scale, first, live, p.tile, scores, pack);
 #else
-                qk_tile_sve(q, k, indices, g, lengths, heads, scale, first, live, p.tile, scores);
+                if (full_visible)
+                    qk_tile_sve<true>(q, k, indices, g, lengths, heads, scale, first, live, p.tile, scores);
+                else
+                    qk_tile_sve<false>(q, k, indices, g, lengths, heads, scale, first, live, p.tile, scores);
 #endif
                 online_weights(scores, p.tile, live, first, g, heads, lengths,
                                records, alpha, row_lengths);
                 pv_tile(v, indices, scores, p.tile, rh, row_lengths,
-                        alpha, first, live, records);
+                        alpha, first, live, records, full_visible);
             }
         }
     });

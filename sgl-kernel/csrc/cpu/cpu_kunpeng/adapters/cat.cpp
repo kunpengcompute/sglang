@@ -17,10 +17,12 @@
 #include <ATen/Tensor.h>
 
 #include "cpu_kunpeng/gems_replay/gem_plan.h"
+#include "dense_cpu.h"
 #include "register_graph_kernels.h"
 
 void cat_kunpeng(at::Tensor a, at::Tensor b, at::Tensor out, int64_t dim)
 {
+    if (dense_cpu::cat(a, b, out, dim)) return;
     at::cat_out(out, {a, b}, dim);
 }
 

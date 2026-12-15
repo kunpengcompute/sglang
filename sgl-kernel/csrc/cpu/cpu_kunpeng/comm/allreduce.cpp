@@ -32,6 +32,15 @@
 #include "../memory/kunpeng_shm.h"
 #include <kutacc.h>
 
+namespace {
+bool prefill_hierarchical_ready() {
+    static const bool value=[] {
+        const char *qwen=std::getenv("SGLANG_KUNPENG_QWEN");
+        const char *p=std::getenv("SGLANG_KUNPENG_QWEN_PREFILL_HIERARCHICAL_READY");
+        return qwen && std::strcmp(qwen,"1")==0 && p && std::strcmp(p,"1")==0;
+    }();return value;
+}
+}
 static kutacc::shm_allreduce_request_h g_ar_request = nullptr;
 static std::vector<bfloat16_t *> extra_buffers;
 static size_t extra_buffer_size = 0;
@@ -218,20 +227,32 @@ void shm_allreduce_kunpeng(at::Tensor input)
     // build remote peer pointers for the SHM buffer
     bfloat16_t *remote_buffers_ptr[intra_node_size];
 
+    // Both branches above have already resolved a local SHM allocation.
+    // The same byte offset identifies the payload in every peer window.
+    const auto offset = reinterpret_cast<const char *>(local_buffer_ptr) -
+                        static_cast<const char *>(kupl_shm_group_baseptr[intra_node_rank]);
     for (int i = 0; i < intra_node_size; ++i) {
-        get_peer_shm_baseptr(i, local_buffer_ptr, (void **)&remote_buffers_ptr[i]);
+        auto *base = static_cast<char *>(kupl_shm_group_baseptr[i]);
+        remote_buffers_ptr[i] = reinterpret_cast<bfloat16_t *>(base + offset);
     }
     // ensure all peers have finished copying their input into SHM before allreduce reads them
-    kupl_shm_fence(kupl_win_intra_node);
+    static const bool use_naive = [] {
+        const char *env = std::getenv("SGLANG_KUNPENG_ALLREDUCE_NAIVE");
+        return env != nullptr && std::strcmp(env, "1") == 0;
+    }();
+    const bool eligible=input_in_shm && intra_node_size==16 && batch==4096 && dim==5120 &&
+        input.scalar_type()==at::kBFloat16 && input.is_contiguous() &&
+        kutacc::get_thread_num()==32 && input.numel()%(8*32)==0 && !use_naive;
+    // The qualified comm16 path publishes local inputs with its die fence
+    // and remote partials via ready flags. All other paths need the node fence.
+    if (!(eligible && prefill_hierarchical_ready())) {
+        kupl_shm_fence(kupl_win_intra_node);
+    }
 
     // allreduce in-place on the SHM buffer
     size_t num_elements = input.numel();
     // TEMP: SGLANG_KUNPENG_ALLREDUCE_NAIVE=1 dispatches to the equivalent
     // non-kutacc implementation instead of kutacc::shm_allreduce.
-    static const bool use_naive = [] {
-        const char *env = std::getenv("SGLANG_KUNPENG_ALLREDUCE_NAIVE");
-        return env != nullptr && std::strcmp(env, "1") == 0;
-    }();
     if (use_naive) {
         shm_allreduce_naive((void **)remote_buffers_ptr, num_elements);
     } else {

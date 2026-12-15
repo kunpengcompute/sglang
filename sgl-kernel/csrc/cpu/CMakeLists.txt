@@ -177,6 +177,7 @@ set_source_files_properties(
     ${CMAKE_CURRENT_SOURCE_DIR}/cpu_kunpeng/graph/registered_graph_aten.cpp
     PROPERTIES COMPILE_OPTIONS "-fvisibility=default;-msve-vector-bits=512")
 set_property(SOURCE
+    ${CMAKE_CURRENT_SOURCE_DIR}/cpu_kunpeng/adapters/tensor_ops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/cpu_kunpeng/qwen/qwen_conv_window_product.cpp
     APPEND PROPERTY COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
 
@@ -186,5 +187,12 @@ target_include_directories(scoped_hbw_allocator PRIVATE ${TORCH_INCLUDE_DIRS})
 target_link_libraries(scoped_hbw_allocator PRIVATE ${TORCH_LIBRARIES})
 set_target_properties(scoped_hbw_allocator PROPERTIES CXX_VISIBILITY_PRESET default)
 install(TARGETS scoped_hbw_allocator LIBRARY DESTINATION sgl_kernel)
+
+# Clang's streaming-compatible SME memcpy/memset helpers live in compiler-rt.
+# Keep C++ unwinding on the existing libgcc ABI; this changes linking only.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64"
+   AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    target_link_options(common_ops PRIVATE --rtlib=compiler-rt --unwindlib=libgcc)
+endif()
 
 include(cmake/kunpeng_kutacc_compat.cmake)

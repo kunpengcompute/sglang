@@ -123,6 +123,6 @@ def pre_fc(input_embeds, hidden_states, norm_embedding, norm_hidden, fc):
             stop - start,
             hidden,
         )
-        output[start:stop].copy_(block)
+        ops.copy_kunpeng(output[start:stop], block)
         del embedding, previous_hidden, joined, block
     return output

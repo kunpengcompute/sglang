@@ -22,7 +22,8 @@ export MAX_TOTAL_TOKENS=358400 # 350×1024个KV总槽，由所有活跃请求共
 export MAX_RUNNING_REQUESTS=8 # 服务允许最多8个同时运行请求；run.sh默认同步后端序列槽容量。
 export SGLANG_ENABLE_MTP=1 # MTP总开关：1启用、0关闭；关闭时下一行步数不生效。
 export SGLANG_SPECULATIVE_NUM_STEPS=3 # MTP草稿步数；每请求Target验证最多4行，8请求最多32行。
-export SHM_MIB=352 # 每rank通信区MiB，含在总HBW4000MiB中；较C1配方减少32MiB给C8状态/图区。
+export SHM_MIB=256 # 每 rank 的 4000 MiB 中，通信占 256 MiB，私有池占 3744 MiB。
+export SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB=174 # 混合模式的图池上限，另留对齐空间。
 
 # 只控制packed K/V是否占HBW；0仍在DDR分配，打包计算没有关闭。
 export QWEN_PACKED_KV_HBW=0 # packed K/V在DDR；Q、输出、scratch仍按混合部署配方放HBW。

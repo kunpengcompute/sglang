@@ -1,3 +1,4 @@
+#include <cstring>
 // GraphOpRegistry dispatch for the TileLang GDN prefill kernel.
 //
 // The kernel itself is compiled by TileLang at runtime (one .so per concrete
@@ -128,5 +129,6 @@ extern "C" void qwen_graph_gdn_prefill_tilelang_dispatch(std::vector<at::Tensor>
     // recomputed from the replayed qsl on every execution.
     const int64_t live = static_cast<int64_t>(cu[sequences]);
     if (live < tokens)
-        t[7].narrow(0, live, tokens - live).zero_();
+        std::memset(static_cast<uint16_t *>(t[7].data_ptr()) + live * v_heads * value_dim,
+                    0, (tokens - live) * v_heads * value_dim * sizeof(uint16_t));
 }

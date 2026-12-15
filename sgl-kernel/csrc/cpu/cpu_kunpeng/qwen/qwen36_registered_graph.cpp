@@ -1,6 +1,7 @@
 // Small operator adapters for the existing 0904 GraphOpRegistry ABI.
 // Model layer order and graph memory planning remain in the common engine.
 #include <ATen/ATen.h>
+#include <kutacc.h>
 #include <atomic>
 #include <cstdint>
 #include <string>
@@ -458,9 +459,28 @@ extern "C" void qwen_graph_conv_verify_dispatch(std::vector<at::Tensor> &t,
                         "Duplicate conv verify checkpoint slot");
         }
     }
-    int rc = qwen36_gdn_conv_verify_bf16_row_major(
-        bf(t[0]), bf(t[1]), bf(t[2]), state_idx, bf_out(t[4]), checkpoint_idx, bf_out(t[6]),
-        state_slots, checkpoint_slots, batch, steps, dim, t[0].stride(0));
-    TORCH_CHECK(rc == 0, "Conv verify graph native failure: ", rc);
+    // Unique slots were validated above. Requests are independent; keep each
+    // request's four steps, arithmetic and checkpoint order in the raw kernel.
+    // B=1 retains the original serial path without a thread-pool launch.
+    if (batch == 1) {
+        const int rc = qwen36_gdn_conv_verify_bf16_row_major(
+            bf(t[0]), bf(t[1]), bf(t[2]), state_idx, bf_out(t[4]), checkpoint_idx, bf_out(t[6]),
+            state_slots, checkpoint_slots, batch, steps, dim, t[0].stride(0));
+        TORCH_CHECK(rc == 0, "Conv verify graph native failure: ", rc);
+    } else {
+        std::atomic<int> status{0};
+        kutacc::parallel_for(0, batch, 1, [&](int64_t begin, int64_t end) {
+            for (int64_t row = begin; row < end; ++row) {
+                const int rc = qwen36_gdn_conv_verify_bf16_row_major(
+                    bf(t[0]) + row * steps * t[0].stride(0), bf(t[1]), bf(t[2]),
+                    state_idx + row, bf_out(t[4]), checkpoint_idx + row,
+                    bf_out(t[6]) + row * steps * dim, state_slots, checkpoint_slots,
+                    1, steps, dim, t[0].stride(0));
+                if (rc != 0) status.store(rc, std::memory_order_relaxed);
+            }
+        });
+        TORCH_CHECK(status.load(std::memory_order_relaxed) == 0,
+                    "Conv verify request-parallel native failure");
+    }
 }
 
