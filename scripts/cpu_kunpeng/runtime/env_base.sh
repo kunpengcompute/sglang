@@ -246,7 +246,7 @@ export SGLANG_KUNPENG_INDEX_K_CP_MAX_RUNS=4096
 # bytes are mirrored into a compacted HBM scale row too (one per code mirror,
 # +1 B/token per mirror), and the per-layer page cap halves because each page
 # costs two SDMA events (code + scale).
-export SGLANG_KUNPENG_SWAP_INDEX_K_BLOCKWISE=0
+export SGLANG_KUNPENG_SWAP_INDEX_K_BLOCKWISE=1
 # Mirrors are full-pool sized, so block-wise swap needs no capacity setting.
 # FP8 (e4m3 codes + 1 B/token ue8m0 scale) index-K storage: ~50% pool and
 # scoring-read bandwidth saving. Must be identical across every rank of a
@@ -266,12 +266,13 @@ export SGLANG_KUNPENG_INDEXER_K_FP8=0
 # Size the pool to that hard limit.
 # Whole-layer index-K swap copies a 256 MiB mirror in 14 MiB chunks -> 19
 # events per layer, 38 with the two ping-pong mirrors. Block-wise swap uses
-# one event per 64-token page, so with two mirrors in flight it is capped at
-# 512 pages per layer by the swap manager
-# (SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS, default 512; halved to 256 when
-# fp8 index-K is on, because each page then also DMAs its scale bytes); a step
-# needing more pages falls back to the whole-layer chunked copy instead of
-# overflowing this pool.
+# one event per 64-token page, so the swap manager budgets the two mirrors at
+# HALF the pool and is capped at 256 pages per layer
+# (SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS, default 256; halved to 128 when
+# fp8 index-K is on, because each page then also DMAs its scale bytes); the
+# other half of the pool stays available to the KV store / KV swap / draft
+# residency of the same step. A step needing more pages falls back to the
+# whole-layer chunked copy instead of overflowing this pool.
 export SGLANG_KUNPENG_SDMA_MAX_EVENTS=1024
 export SGLANG_KUNPENG_SDMA_THRESHOLD=5
 # Kunpeng graph capture

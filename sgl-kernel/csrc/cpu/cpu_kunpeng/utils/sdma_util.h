@@ -35,10 +35,14 @@ const inline int QUEUE_NUM = 3;
 //                      14 MiB chunks -> ceil(256/14) = 19 events per layer,
 //                      38 events in flight with two mirrors.
 //   block-wise swap  : one event per 64-token page. Two mirrors keep two
-//                      layers in flight, so the swap manager caps block-wise
-//                      swap at 512 pages per layer
-//                      (SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS); a step
-//                      past that falls back to the whole-layer chunked copy.
+//                      layers in flight, so the swap manager budgets both
+//                      mirrors at half of this pool and caps block-wise swap
+//                      at 256 pages per layer
+//                      (SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS, halved to
+//                      128 with fp8 index-K); a step past that falls back to
+//                      the whole-layer chunked copy. Index-K must keep that
+//                      half free: the rest of the forward (KV store, main-KV
+//                      swap, draft residency) shares this same event pool.
 // If a deployment cannot set the variable, keep 512 as the fallback default;
 // driver-created events below the requested count shrink the pool with a
 // warning instead of silently truncating it.
@@ -142,7 +146,7 @@ inline int kupl_get_free_event_id()
     TORCH_CHECK(false, "SDMA: no free event ID available (all ", n,
                 " events in use). The pool is capped at the driver's 1024-event "
                 "limit (SGLANG_KUNPENG_SDMA_MAX_EVENTS); block-wise index-K swap "
-                "is limited to 512 pages per layer and falls back to whole-layer "
+                "is limited to 256 pages per layer and falls back to whole-layer "
                 "swap past that, so check that every swap-in is drained by "
                 "kupl_sdma_wait_all before assuming this is only a capacity problem.");
     return -1;

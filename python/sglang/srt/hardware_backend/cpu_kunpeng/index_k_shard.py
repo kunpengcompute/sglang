@@ -246,6 +246,10 @@ def assert_shard_bijection(
 # kernel's ``gpage * page_size < visible`` test never lets it into the causal
 # window (kutacc compares in int64, so ``page * page_size`` cannot overflow).
 _SHARD_PAD_PAGE = 1 << 30
+#: Public alias: the attention backend masks the padding columns of the local
+#: block table with it (index-K block-wise swap builds its DDR->HBM map in the
+#: shard's LOCAL page space, so padding columns must never enter that map).
+SHARD_PAD_PAGE = _SHARD_PAD_PAGE
 
 
 def build_shard_tables(
@@ -397,9 +401,6 @@ class IndexKSliceRequest:
 
 def _validate_slice_preconditions(model_runner: Any, group_size: int) -> None:
     """Legality checks; every reason is fatal (no fallback)."""
-    from sglang.srt.utils.common import (
-        is_kunpeng_swap_index_k_blockwise,
-    )
 
     ok, reasons = validate_share_preconditions(model_runner, group_size)
     if not ok:
@@ -415,21 +416,17 @@ def _validate_slice_preconditions(model_runner: Any, group_size: int) -> None:
             "SGLANG_KUNPENG_INDEXER_SLICE_GROUP>1: one pool cannot be both a "
             "shared segment and private shards"
         )
-    # The LAYER-WISE index-K swap is
-    # shard-compatible -- it DMAs the whole buffer of a layer as one flat block
-    # (no physical page number, no DDR->HBM page table), so a 1/N shard just
-    # mirrors 1/N of the bytes. The BLOCK-WISE swap is not: it builds its
-    # DDR->HBM map from the GLOBAL page space a shard does not have.
-    if is_kunpeng_swap_index_k_blockwise():
-        reasons.append(
-            "the block-wise index-K HBM swap is not shard-aware: its DDR->HBM "
-            "map is built from the global page space; set "
-            "SGLANG_KUNPENG_SWAP_INDEX_K_BLOCKWISE=0 to use the layer-wise swap"
-        )
+    # Both index-K swap granularities are shard-compatible. The LAYER-WISE swap
+    # DMAs the whole buffer of a layer as one flat block (no physical page
+    # number, no DDR->HBM page table), so a 1/N shard just mirrors 1/N of the
+    # bytes. The BLOCK-WISE swap builds its DDR->HBM map in the shard's LOCAL
+    # page space (local page = phys // N) instead of the global one -- see
+    # KunpengCpuBackend._init_index_k_blockwise_map -- so its pages address the
+    # shard buffer exactly like the layer-wise mirror does.
     # The scorer runs on the local 1/N shard and the distributed radix
     # selection recovers the global top-k, so slice no longer needs the
-    # QA-only pool gate. prefill/extend and the HBM block swap still refuse
-    # explicitly (see kunpeng_cpu_backend.py).
+    # QA-only pool gate. prefill/extend still refuses explicitly (see
+    # kunpeng_cpu_backend.py); the HBM block-wise swap is shard-aware.
     server_args = getattr(model_runner, "server_args", None)
     if server_args is not None:
         if getattr(server_args, "enable_memory_saver", False):

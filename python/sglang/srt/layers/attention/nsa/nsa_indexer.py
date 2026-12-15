@@ -1414,6 +1414,17 @@ class Indexer(MultiPlatformOp):
         page_shard_pos_pages = getattr(meta, "indexer_page_shard_pos_pages", None)
         if page_shard_pos_pages is not None:
             block_tables = meta.indexer_block_table_local
+            # Block-wise index-K swap on a private shard: the per-step
+            # DDR->HBM map is built in the shard's LOCAL page space, so the
+            # remapped local table replaces the plain local one for the
+            # swapped layers (same contract as indexer_block_table_hbm below).
+            # Direct-DDR leading full indexers keep the plain local table:
+            # they are never mirrored into HBM.
+            local_hbm = getattr(meta, "indexer_block_table_local_hbm", None)
+            if local_hbm is not None and layer_id not in getattr(
+                pool, "index_k_direct_layers", ()
+            ):
+                block_tables = local_hbm
 
         # Block-wise index-K swap: the scorer reads one of the two full-size
         # HBM mirrors (pool.get_index_k_buffer), whose pages 0..N-1 hold this
@@ -1432,8 +1443,8 @@ class Indexer(MultiPlatformOp):
         # chunked-prefill threshold. Both tables are registered as graph
         # inputs in kunpeng_graph_runner._build_graph_inputs.
         #
-        # A shard pool has no DDR->HBM map at all (the backend refuses that
-        # combination), so the local table above always wins.
+        # A shard pool has its OWN remapped table (the local one above), so the
+        # global DDR->HBM table below only applies to an unsharded pool.
         if (
             page_shard_pos_pages is None
             and getattr(meta, "indexer_block_table_hbm", None) is not None

@@ -35,6 +35,7 @@ from sglang.srt.hardware_backend.cpu_kunpeng.pp_perf import pp_span
 from sglang.srt.hardware_backend.cpu_kunpeng.allocator.kunpeng_hbw_allocator import *
 from sglang.srt.hardware_backend.cpu_kunpeng.index_k_cp import build_cp_layout
 from sglang.srt.hardware_backend.cpu_kunpeng.index_k_shard import (
+    SHARD_PAD_PAGE,
     build_shard_tables,
     get_slice_group,
     is_slice_enabled,
@@ -381,6 +382,14 @@ class KunpengCpuMetadata:
         # sharding (the scorer keeps the shared-pool semantics).
         self.indexer_block_table_local: Optional[torch.Tensor] = None
         self.indexer_page_shard_pos_pages: Optional[torch.Tensor] = None
+        # index-K page sharding + block-wise index-K swap: the LOCAL page table
+        # remapped to compacted HBM page ids (the block-wise DDR->HBM map of a
+        # shard lives in the shard's local page space). Same contract as
+        # indexer_block_table_hbm: one tensor object, rebuilt per step outside
+        # the capture and registered as a graph input. None when block-wise
+        # swap is off / inactive this step (the whole-layer mirror keeps the
+        # shard's flat slot space 1:1, so the plain local table is used).
+        self.indexer_block_table_local_hbm: Optional[torch.Tensor] = None
 
         # Real-indexer TP-sharded SCORING window (kutacc
         # attention_schedule.row_start / row_rows) into the effective row
@@ -625,6 +634,7 @@ class KunpengCpuBackend(AttentionBackend):
         self.forward_metadata.indexer_block_table_hbm = None
         self.forward_metadata.indexer_block_table_local = None
         self.forward_metadata.indexer_page_shard_pos_pages = None
+        self.forward_metadata.indexer_block_table_local_hbm = None
         # Distributed radix selection scratch (nsa_indexer._indexer_radix_select_buffers):
         # ONE set shared by every indexer layer of a forward, dropped here so
         # each forward -- and each capture -- allocates its own.
@@ -1197,13 +1207,6 @@ class KunpengCpuBackend(AttentionBackend):
                             f"rank {slice_group_rank(self.model_runner)} vs "
                             f"attn-TP size {get_attention_tp_size()} rank "
                             f"{get_attention_tp_rank()}"
-                        )
-                    if self.swap_mgr.enable_swap_index_k_blockwise:
-                        raise RuntimeError(
-                            "index-K page sharding cannot be combined with the "
-                            "block-wise index-K swap yet: the DDR->HBM map "
-                            "is built from the GLOBAL page space, which a shard "
-                            "pool does not have"
                         )
                     (
                         metadata.indexer_block_table_local,
@@ -1989,24 +1992,65 @@ class KunpengCpuBackend(AttentionBackend):
         (``out_cache_loc`` over the UNSLICED batch, ``-1`` filtered) so this
         step's HBM double-write always lands on a swapped-in page, then publish
         the compacted map to the swap manager.
+
+        With a private index-K shard (SGLANG_KUNPENG_INDEXER_SLICE_GROUP>1) the
+        DDR pool only holds this rank's 1/N of the rows, addressed by LOCAL page
+        id (``phys // N``). The map is therefore built in that LOCAL page space:
+        the owned columns of the LOCAL block table plus the local pages of the
+        new-token slots this rank owns. The swap manager is coordinate-agnostic
+        (it DMAs ``ddr_block_ids`` out of whatever buffer it is handed and both
+        mirrors are sized from the shard), so nothing downstream changes.
         """
         swap_mgr = self.swap_mgr
-        if swap_mgr.enable_swap_index_k_cp:
+        sharded = is_slice_enabled()
+        if swap_mgr.enable_swap_index_k_cp and not sharded:
             # CP publishes its own per-rank gather plan; the whole-batch
-            # block-wise map must not overwrite it.
+            # block-wise map must not overwrite it. (CP is disabled on a
+            # private shard, so there the block-wise map MUST be built.)
             return
         if not swap_mgr.enable_swap_index_k_blockwise:
             return
         page_size = metadata.page_size
         device = metadata.indexer_block_table.device
 
-        table_blocks = torch.unique(metadata.indexer_block_table)
         new_loc = forward_batch.out_cache_loc
         new_loc = new_loc[new_loc >= 0]
-        if new_loc.numel():
-            new_blocks = torch.unique((new_loc // page_size).to(torch.int32))
+        if sharded:
+            group = get_slice_group()
+            rank = slice_group_rank(self.model_runner)
+            pos_pages = metadata.indexer_page_shard_pos_pages
+            local_table = metadata.indexer_block_table_local
+            if pos_pages is None or local_table is None:
+                raise RuntimeError(
+                    "index-K block-wise swap on a private shard needs the local "
+                    "page tables; build_shard_tables must run before "
+                    "_init_index_k_blockwise_map"
+                )
+            # Only the OWNED columns are real: a padding column carries the
+            # (1 << 30) + l sentinel in pos_pages and a dummy local page 0,
+            # which must never enter the swap set on its own.
+            owned_cols = pos_pages < SHARD_PAD_PAGE
+            table_blocks = torch.unique(local_table[owned_cols])
+            if new_loc.numel():
+                # Same bijection as index_k_shard_write_locs_kunpeng:
+                #   owner     = (slot // page) % N
+                #   local_row = (slot // (N * page)) * page + slot % page
+                slots = new_loc.to(torch.int64)
+                keep = (slots // page_size) % group == rank
+                local_rows = (
+                    (slots // (group * page_size)) * page_size + slots % page_size
+                )
+                new_blocks = torch.unique(
+                    (local_rows[keep] // page_size).to(torch.int32)
+                )
+            else:
+                new_blocks = torch.empty(0, dtype=torch.int32, device=device)
         else:
-            new_blocks = torch.empty(0, dtype=torch.int32, device=device)
+            table_blocks = torch.unique(metadata.indexer_block_table)
+            if new_loc.numel():
+                new_blocks = torch.unique((new_loc // page_size).to(torch.int32))
+            else:
+                new_blocks = torch.empty(0, dtype=torch.int32, device=device)
         unique_blocks = torch.unique(torch.cat([table_blocks, new_blocks]))
 
         num_unique = int(unique_blocks.shape[0])
@@ -2071,11 +2115,35 @@ class KunpengCpuBackend(AttentionBackend):
         )
         # Remap the new-token write positions once per step (outside graph
         # capture) so the in-graph index-K store consumes a fixed tensor.
-        hbm_cache_loc = swap_mgr.remap_index_k_slots(forward_batch.out_cache_loc)
-        swap_mgr.set_index_k_blockwise_cache_loc(hbm_cache_loc)
-        # Persistent remapped table: the SAME object is consumed by the
-        # scoring kernel and registered as a graph input.
-        metadata.indexer_block_table_hbm = ddr_to_hbw[metadata.indexer_block_table]
+        if sharded:
+            # The pool's store path owner-filters `loc` to the LOCAL row before
+            # asking for the HBM loc, so the compacted positions are derived
+            # from the local row too. Foreign / padding rows stay -1 and are
+            # skipped by the store kernel.
+            slots = forward_batch.out_cache_loc.to(torch.int64)
+            keep = (slots >= 0) & ((slots // page_size) % group == rank)
+            local_loc = torch.where(
+                keep,
+                (slots // (group * page_size)) * page_size + slots % page_size,
+                torch.full_like(slots, -1),
+            )
+            swap_mgr.set_index_k_blockwise_cache_loc(
+                swap_mgr.remap_index_k_slots(local_loc)
+            )
+            # Persistent remapped LOCAL table: the SAME object is consumed by
+            # the scoring kernel and registered as a graph input. Padding
+            # columns would remap to -1 (their dummy local page 0 is usually
+            # not in this step's set); they are never read (the kernel rejects
+            # them through pos_pages), so pin them to a safe page id.
+            metadata.indexer_block_table_local_hbm = torch.where(
+                owned_cols, ddr_to_hbw[local_table], 0
+            )
+        else:
+            hbm_cache_loc = swap_mgr.remap_index_k_slots(forward_batch.out_cache_loc)
+            swap_mgr.set_index_k_blockwise_cache_loc(hbm_cache_loc)
+            # Persistent remapped table: the SAME object is consumed by the
+            # scoring kernel and registered as a graph input.
+            metadata.indexer_block_table_hbm = ddr_to_hbw[metadata.indexer_block_table]
 
     def _init_index_k_cp_plan(
         self,

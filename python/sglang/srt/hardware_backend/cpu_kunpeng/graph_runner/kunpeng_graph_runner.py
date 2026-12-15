@@ -1784,7 +1784,14 @@ class KunpengGraphRunner:
         # capture, so register those instead of the global table.
         indexer_shard_pos_pages = getattr(meta, "indexer_page_shard_pos_pages", None)
         if indexer_shard_pos_pages is not None:
-            indexer_bt = meta.indexer_block_table_local
+            # Block-wise index-K swap on a private shard: the DDR->HBM map is
+            # built in the shard's LOCAL page space, so the table the scorer
+            # consumes is the remapped LOCAL one.
+            indexer_bt = (
+                meta.indexer_block_table_local_hbm
+                if getattr(meta, "indexer_block_table_local_hbm", None) is not None
+                else meta.indexer_block_table_local
+            )
 
         if forward_mode.is_idle():
             forward_batch.input_ids = torch.tensor([], dtype=torch.int64)
@@ -2093,8 +2100,15 @@ class KunpengGraphRunner:
         has_direct_on_rank = bool(direct_layers) and any(
             start <= lid < layer_end for lid in direct_layers
         )
-        hbm_bt = getattr(meta, "indexer_block_table_hbm", None)
-        ddr_bt = getattr(meta, "indexer_block_table", None)
+        # index-K page sharding: the direct layers read the DDR SHARD, so the
+        # unremapped table to register is the LOCAL one and the remapped table
+        # is its HBM counterpart (see the indexer_bt selection above).
+        if indexer_shard_pos_pages is not None:
+            hbm_bt = getattr(meta, "indexer_block_table_local_hbm", None)
+            ddr_bt = getattr(meta, "indexer_block_table_local", None)
+        else:
+            hbm_bt = getattr(meta, "indexer_block_table_hbm", None)
+            ddr_bt = getattr(meta, "indexer_block_table", None)
         if (
             has_direct_on_rank
             and hbm_bt is not None

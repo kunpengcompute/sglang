@@ -42,10 +42,10 @@ Behavior (controlled by environment variables):
     DMA'd into one compacted HBM buffer, and the indexer page table / write
     locs are remapped to it. Prefill keeps the whole-layer ping-pong mirror.
     Block-wise swap uses one SDMA event per page with two mirrors in flight,
-    so when a layer's unique page count exceeds the event budget (default 512,
-    overridable via SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS) the step
-    automatically falls back to the whole-layer swap instead of overflowing
-    the SDMA driver.
+    so when a layer's unique page count exceeds the event budget (default 256,
+    half of the driver's 1024-event pool, overridable via
+    SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS) the step automatically falls
+    back to the whole-layer swap instead of overflowing the SDMA driver.
     The direct-DDR set is the config-derived leading run of FULL indexers plus
     the NEXT full indexer (GLM-5.3: layers 0/1/2 + layer 6); the first two
     swap-in issues are deferred until that run ends (L10 after the leading run,
@@ -120,13 +120,19 @@ __all__ = ["KunpengSwapManager"]
 
 _is_kunpeng_hbw_pool = is_kunpeng_hbw_pool()
 
-# Block-wise index-K swap issues one SDMA event per 64-token page, and the two
-# ping-pong HBM mirrors keep two layers in flight, so the per-layer page count
-# must stay within half the SDMA driver's in-flight event limit (1024). Past
-# this many blocks the block-wise path would exhaust the driver events and
-# kupl_memcpy_async returns -1; the step then falls back to a whole-layer swap,
-# which copies the pool in 14 MiB chunks (~19 events per layer) instead.
-DEFAULT_INDEX_K_BLOCKWISE_MAX_BLOCKS = 512
+# Block-wise index-K swap issues one SDMA event per 64-token page per mirror,
+# and the two ping-pong HBM mirrors keep two layers in flight. The driver caps
+# in-flight events at 1024 per process, and index-K shares that single pool
+# with the rest of the forward (KV store, main-KV swap, draft residency), so
+# the mirrors must never be sized at the whole pool: a per-layer page set of P
+# costs 2 * P * events_per_page events, and this default budgets the mirrors at
+# HALF the pool (512 events = 256 pages with one event per page). Sizing them
+# at the full pool (fp8: 256 pages * 2 events * 2 mirrors = 1024) leaves no
+# headroom, and the next SDMA submission of the same step makes
+# kupl_memcpy_async return -1 instead of falling back gracefully. Past this
+# budget the step takes the whole-layer swap, which copies the pool in 14 MiB
+# chunks (~19 events per layer) instead.
+DEFAULT_INDEX_K_BLOCKWISE_MAX_BLOCKS = 256
 DEFAULT_INDEX_K_CP_MAX_RUNS = 4096
 # The CP shard/gather group is exactly one socket (8 ranks), matching the
 # kupl_win_intra_socket collective barrier used by the other comm kernels.
@@ -1614,11 +1620,14 @@ class KunpengSwapManager:
     def index_k_blockwise_max_blocks(self) -> int:
         """Max unique DDR pages one layer may block-wise swap this run.
 
-        The base cap (default 512, overridable via
+        The base cap (default 256, overridable via
         ``SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS``) is the per-mirror SDMA
-        event budget sized for ONE event per page with two ping-pong mirrors in
-        flight. Block-wise fp8 consumes two events per page (code + scale), so
-        the page cap is halved to keep the same driver event ceiling.
+        event budget for ONE event per page, i.e. half of the driver's
+        1024-event pool; the other half stays available to the rest of the
+        forward (KV store, main-KV swap, draft residency) that shares the same
+        pool. Two ping-pong mirrors are in flight at once, so the whole
+        index-K footprint stays within that budget. Block-wise fp8 consumes two
+        events per page (code + scale), so the page cap is halved again (128).
         """
         base = _index_k_blockwise_max_blocks()
         return max(1, base // self._index_k_events_per_page())
