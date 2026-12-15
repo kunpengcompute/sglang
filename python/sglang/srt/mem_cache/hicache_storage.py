@@ -1,3 +1,4 @@
+import ctypes
 import hashlib
 import logging
 import os
@@ -63,6 +64,43 @@ class HiCacheStorageExtraInfo:
 
 # PP stages that can share one page: each owns one sentinel of ``{stem}.s<k>``.
 L3_STAGE_SLOTS = 16
+
+
+class _Timespec(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
+
+try:
+    _LIBC = ctypes.CDLL(None, use_errno=True)
+    _FUTIMENS = _LIBC.futimens
+except (OSError, AttributeError):
+    _LIBC = None
+    _FUTIMENS = None
+else:
+    _FUTIMENS.argtypes = [ctypes.c_int, ctypes.POINTER(_Timespec)]
+    _FUTIMENS.restype = ctypes.c_int
+
+_UTIME_NOW = (1 << 30) - 1
+_UTIME_OMIT = (1 << 30) - 2
+
+
+def _touch_page_atime(fd: int) -> None:
+    """Mark a completed L3 page as recently used without changing its mtime.
+
+    ``futimens(UTIME_NOW, UTIME_OMIT)`` updates atime without first reading
+    the inode metadata.  The fallback keeps the same behavior on platforms
+    without ``futimens``.
+    """
+    if _FUTIMENS is not None:
+        times = (_Timespec * 2)()
+        times[0].tv_nsec = _UTIME_NOW
+        times[1].tv_nsec = _UTIME_OMIT
+        if _FUTIMENS(fd, times) == 0:
+            return
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    st = os.fstat(fd)
+    os.utime(fd, ns=(time.time_ns(), st.st_mtime_ns))
 
 
 @dataclass(frozen=True)
@@ -646,6 +684,12 @@ class HiCacheFile(HiCacheStorage):
                 f.seek(dst)
                 if f.readinto(buf[src : src + length]) != length:
                     return False
+            try:
+                _touch_page_atime(f.fileno())
+            except OSError as e:
+                logger.debug(
+                    "[hicache] failed to update L3 page atime for %s: %s", path, e
+                )
         return True
 
     @staticmethod
