@@ -1,4 +1,4 @@
-// F32 elementwise product only. The caller retains the original sum/BF16/SiLU/state writes.
+// Strict FP32 window product and segmented BF16 convolution.
 // Compile this TU with -fno-fast-math -ffp-contract=off; do not alter the process FPCR.
 #include <ATen/ATen.h>
 #include <arm_sve.h>
@@ -170,4 +170,86 @@ extern "C" void qwen_graph_conv_window_reduce_dispatch(std::vector<at::Tensor> &
 }
 TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
     m.def("qwen_registered_conv_window_reduce(Tensor windows, Tensor weight) -> Tensor", &eager_reduce4);
+}
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+// BF16 W4 depthwise convolution. This translation unit uses strict FMUL/FADD.
+// A BF16 input has only 65536 bit patterns, so SiLU needs no per-token exp.
+namespace {
+inline float conv_f32(uint16_t x) {
+    uint32_t bits = uint32_t(x) << 16;
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+inline uint16_t conv_bf16(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7fffffffU) > 0x7f800000U) return 0xffff;
+    return uint16_t((u + 0x7fffU + ((u >> 16) & 1U)) >> 16);
+}
+struct ConvSilu {
+    alignas(64) uint16_t values[65536];
+    ConvSilu() {
+        for (int i = 0; i < 65536; ++i) {
+            float x = conv_f32(uint16_t(i));
+            values[i] = conv_bf16(x / (1.0f + std::exp(-x)));
+        }
+    }
+};
+} // namespace
+
+void qwen_conv_w4_segments(const uint16_t *input, const float *weight, uint16_t *state,
+                           const bool *initial, const int32_t *qsl, const int64_t *slots,
+                           uint16_t *output, int64_t sequences, int64_t channels, int64_t m,
+                           int64_t sc, int64_t st) {
+    static const ConvSilu silu;
+    const auto *table = silu.values;
+    // Four neighbouring channels per task give 160 independent tasks at C=640.
+    // Workers own disjoint state/output slices. Each request has its own slot.
+    constexpr int64_t width = 4, block = 128;
+    const int64_t groups = (channels + width - 1) / width;
+    kutacc::parallel_for(0, groups, 1, [&](int64_t first, int64_t last) {
+        alignas(64) uint16_t x[width][block + 3];
+        for (int64_t task = first; task < last; ++task) {
+            const int64_t base = task * width, nc = std::min(width, channels - base);
+            for (int64_t seq = 0; seq < sequences; ++seq) {
+                auto *history = state + (slots[seq] * channels + base) * 3;
+                for (int64_t c = 0; c < nc; ++c)
+                    for (int j = 0; j < 3; ++j)
+                        x[c][j] = initial[seq] ? history[c * 3 + j] : 0;
+                for (int64_t r = qsl[seq]; r < qsl[seq + 1]; r += block) {
+                    const int64_t rows = std::min<int64_t>(block, qsl[seq + 1] - r);
+                    const auto *src = input + base * sc + r * st;
+                    if (st == 1) {
+                        for (int64_t c = 0; c < nc; ++c)
+                            std::memcpy(x[c]+3, src+c*sc, rows*sizeof(uint16_t));
+                    } else {
+                        for (int64_t i = 0; i < rows; ++i)
+                            for (int64_t c = 0; c < nc; ++c)
+                                x[c][i+3] = src[i*st+c*sc];
+                    }
+                    for (int64_t c = 0; c < nc; ++c) {
+                        const auto *w = weight + (base + c) * 4;
+                        auto *out = output + (base + c) * m + r;
+                        auto *v = x[c];
+                        for (int64_t i = 0; i < rows; ++i) {
+                            float s = 0.0f;
+                            for (int j = 0; j < 4; ++j) s += conv_f32(v[i+j]) * w[j];
+                            out[i] = table[conv_bf16(s + 0.0f)];
+                        }
+                        for (int j = 0; j < 3; ++j) v[j] = v[rows+j];
+                    }
+                }
+                for (int64_t c = 0; c < nc; ++c)
+                    std::memcpy(history+c*3, x[c], 3*sizeof(uint16_t));
+            }
+            const int64_t live = qsl[sequences];
+            if (live < m)
+                for (int64_t c = 0; c < nc; ++c)
+                    std::fill_n(output + (base+c)*m + live, m-live, uint16_t(0));
+        }
+    });
 }

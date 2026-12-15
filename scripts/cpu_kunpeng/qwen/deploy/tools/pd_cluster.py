@@ -69,6 +69,8 @@ def role_runtime_overrides(role):
         'SHARED_HBW_SHM_MIB': 'SHM_MIB',
         'GRAPH_MAX_REQUESTS': 'SGLANG_KUNPENG_QWEN_DECODE_MAX_REQUESTS',
         'GRAPH_MAX_TOKENS': 'SGLANG_KUNPENG_QWEN_DECODE_MAX_TOKENS',
+        'GRAPH_HBW_CAP_MIB': 'SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB',
+        'PRE_ALLOCATE_REQUESTS': 'SGLANG_DISAGGREGATION_NUM_PRE_ALLOCATE_REQS',
     }
     fields.update(integers)
     values = {}
@@ -77,8 +79,9 @@ def role_runtime_overrides(role):
         if not value:
             continue  # Unspecified fields preserve the existing base config.
         if field in integers:
-            if not re.fullmatch(r'[0-9]+', value) or int(value) < 1:
-                raise ValueError(prefix + field + '必须为正整数')
+            minimum = 0 if field == 'PRE_ALLOCATE_REQUESTS' else 1
+            if not re.fullmatch(r'[0-9]+', value) or int(value) < minimum:
+                raise ValueError(prefix + field + ('必须为非负整数' if minimum == 0 else '必须为正整数'))
             value = str(int(value))
         elif value not in ('0', '1'):
             raise ValueError(prefix + field + '必须为0或1；留空继承base')
@@ -469,6 +472,10 @@ def start(plan):
             write_json(Path(value['run']) / 'PD_ADMIT.json', {'cluster_token': plan['token'], 'router_url': plan['router_url']})
             wait_for(plan, lambda rows: rows[node['id']] and rows[node['id']]['phase'] == 'READY', children)
         wait_for(plan, lambda rows: all(v and v['phase'] == 'READY' for v in rows.values()), children)
+        state['phase'] = 'PREFILL_GRAPH_WARMUP'; save()
+        from prefill_warmup import warmup
+        warmup(plan['router_url'], run / 'PREFILL_GRAPH_WARMUP.json',
+               flush_urls=[n['url'] for n in plan['nodes'] if n['http_endpoint']])
         state.update(phase='READY', url=plan['router_url']); save()
         print('READY：' + plan['router_url'] + '；状态目录：' + str(run), flush=True)
         while not (run / 'STOP').exists():

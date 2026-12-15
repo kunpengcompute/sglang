@@ -28,8 +28,8 @@ def padded_tokens(tokens: int, cap: int = None) -> int:
 
     Step mode (``SGLANG_KUNPENG_EXTEND_PAD_STEP``) rounds to a multiple of
     that many tokens (step 75 -> 75, 150, 225); otherwise the historical
-    power-of-two bucket is used. Counts whose bucket exceeds ``cap`` are left
-    unchanged.
+    power-of-two bucket is used. ``SGLANG_KUNPENG_EXTEND_PAD_MIN_TOKENS``
+    optionally sets its smallest bucket. Counts above ``cap`` stay unchanged.
     """
     if not padding_enabled() or tokens <= 0:
         return tokens
@@ -37,7 +37,10 @@ def padded_tokens(tokens: int, cap: int = None) -> int:
     if step > 0:
         padded = (tokens + step - 1) // step * step
     else:
-        padded = 1 << (tokens - 1).bit_length()
+        minimum = int(os.environ.get("SGLANG_KUNPENG_EXTEND_PAD_MIN_TOKENS", "1"))
+        if minimum <= 0 or minimum & (minimum - 1):
+            raise ValueError("EXTEND_PAD_MIN_TOKENS must be a positive power of two")
+        padded = max(minimum, 1 << (tokens - 1).bit_length())
     if cap is not None and padded > cap:
         return tokens
     return padded
@@ -74,7 +77,7 @@ def pad_extend_tokens(fb, cap: int = None) -> None:
     keeps this pass a no-op on an upstream-padded batch instead of padding
     twice and overwriting num_token_non_padded with the larger upstream count.
     """
-    if fb.forward_mode.name != "EXTEND":
+    if fb.forward_mode.name != "EXTEND" or not padding_enabled():
         return
     counts = fb.extend_seq_lens
     if counts is None or counts.numel() == 0:
@@ -89,6 +92,10 @@ def pad_extend_tokens(fb, cap: int = None) -> None:
     if real != live:
         return
     padded = padded_tokens(real, cap=cap)
+    # Exact-bucket and padded requests must expose the same Draft input
+    # signature. Otherwise e.g. warming 128 rows still misses on 100 -> 128.
+    fb.num_token_non_padded_cpu = live
+    fb.num_token_non_padded = torch.tensor([live], dtype=torch.int32)
     if padded <= real:
         return
     extra = padded - real
@@ -130,8 +137,6 @@ def pad_extend_tokens(fb, cap: int = None) -> None:
         [fb.out_cache_loc, fb.out_cache_loc.new_full((extra,), -1)]
     )
 
-    fb.num_token_non_padded_cpu = live
-    fb.num_token_non_padded = torch.tensor([live], dtype=torch.int32)
     fb.extend_num_tokens = padded
 
 

@@ -210,26 +210,21 @@ def register():
         lambda *args: torch.ops.sgl_kernel.qwen_registered_validate_prefill_kv(*args),
     )
 
-    def conv_shape(x, weight, state, initial, indices, qsl, joined, product, reduced,
-                   metadata_validated=False):
+    def conv_shape(x, weight, state, initial, indices, qsl, metadata_validated=False):
         assert x.ndim == 2 and x.dtype == torch.bfloat16
         channels, tokens = x.shape
         assert tokens_supported(tokens) and weight.shape == (channels, 4)
         assert weight.dtype == torch.float32 and state.shape[1:] == (channels, 3)
         assert qsl.ndim == indices.ndim == initial.ndim == 1
         assert qsl.numel() == indices.numel() + 1 == initial.numel() + 1
-        # All scratch belongs to the normal graph planner, not a per-M cache.
-        assert joined.numel() >= channels * (tokens + 3)
-        assert product.numel() >= channels * tokens * 4
-        assert reduced.numel() >= channels * tokens
         return [(tuple(x.shape), x.dtype)]
 
     register_op(
         "qwen_conv_prefill",
         conv_shape,
-        lambda x, w, s, initial, ids, qsl, joined, product, reduced, metadata_validated=False:
+        lambda x, w, s, initial, ids, qsl, metadata_validated=False:
             torch.ops.sgl_kernel.qwen_registered_conv_prefill(
-                x, w, s, initial, ids, qsl, joined, product, reduced),
+                x, w, s, initial, ids, qsl),
     )
 
     def product_shape(windows, weight):
@@ -281,7 +276,10 @@ def gdn_supported(q, k, v):
 
 def gdn_workspace_numel(tokens, sequences):
     assert tokens_supported(tokens) and 0 < sequences <= tokens
-    return 386 if tokens <= 32 else 2 * tokens + sequences * 1152
+    base = 386 if tokens <= 32 else 2 * tokens + sequences * 1152
+    if tokens > 32 and os.environ.get("SGLANG_KUNPENG_QWEN_C2_INTEGRATED") == "1":
+        base += ((tokens + 15) // 16) * 512 + tokens * 3
+    return base
 
 
 # The capture path needs one fixed checkpoint row count per graph key. Rows are
@@ -497,19 +495,15 @@ def conv_segmented(x, weight, bias, activation, state, has_initial_state, indice
     from .backend import cast, contiguous
     register()
     channels, tokens = x.shape
-    joined = ops.alloc_buffer(channels * (tokens + 3), dtype=x.dtype)
-    product = ops.alloc_buffer(channels * tokens * 4, dtype=torch.float32)
-    reduced = ops.alloc_buffer(channels * tokens, dtype=torch.float32)
     from sglang.srt.graph import is_capturing
 
-    value = ops.qwen_conv_prefill(
+    # conv_shape and eager_conv each provide a fresh, dense [channels, tokens]
+    # tensor. Let the split views consume it without an intermediate copy.
+    return ops.qwen_conv_prefill(
         x, contiguous(cast(weight, torch.float32)), state, has_initial_state, indices, qsl,
-        joined, product, reduced, bool(metadata_validated and is_capturing()),
+        bool(metadata_validated and is_capturing()),
         profile_name=f"qwen_conv_prefill@C{channels}xT{tokens}",
     )
-    output = ops.alloc_buffer(x.numel(), dtype=x.dtype).view(x.shape)
-    ops.copy_kunpeng(output, value)
-    return output
 
 
 def forward_attention(q, k, v, layer, fb, save_kv_cache):
@@ -571,3 +565,53 @@ def forward_attention(q, k, v, layer, fb, save_kv_cache):
     # recomputes the live coverage from the replayed metadata, while a slice
     # taken here would freeze the capture batch's boundary into the graph.
     return output.reshape(-1, heads * dim)
+
+
+class GraphResources:
+    """Qwen placement policy; capture, execution and ownership stay in the runner."""
+
+    def __init__(self, model_runner):
+        from . import single_decode_priority
+
+        self.runner = model_runner
+        self.single = single_decode_priority()
+        self.small_hbw = os.environ.get("SGLANG_KUNPENG_QWEN_PREFILL_SMALL_WORKSPACE_HBM") == "1"
+        self.cap_bytes = int(os.environ.get("SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB", "0")) * 2**20
+        if self.cap_bytes < 0:
+            raise ValueError("GRAPH_HBW_CAP_MIB must be nonnegative")
+
+    def extend_hbw(self, fb, default):
+        if self.single and self.runner.is_draft_worker and fb.forward_mode.name == "EXTEND":
+            hidden = fb.spec_info.hidden_states
+            staging = self._hidden_staging()[:hidden.shape[0]]
+            staging.copy_(hidden)
+            fb.spec_info.hidden_states = staging
+        return default or self.single
+
+    def _hidden_staging(self):
+        from .prefill import draft_prefill_hidden_staging
+
+        return draft_prefill_hidden_staging(
+            int(os.environ.get("SGLANG_KUNPENG_MAX_CUR_LEN", "4096")),
+            self.runner.model_config.hidden_size,
+        )
+
+    def prepare_capture(self):
+        if self.small_hbw:
+            # A hybrid backend already owns its workspace. For a dense model,
+            # derive the local geometry instead of reserving a TP16-only shape.
+            if getattr(self.runner.attn_backend, "workspace", None) is None:
+                attn = next(m for m in self.runner.model.modules() if hasattr(m, "tp_q_head_num"))
+                resources(attn.tp_q_head_num, attn.qk_head_dim)
+            if self.single:
+                self._hidden_staging()
+
+    def allocation_bytes(self, available):
+        return min(available, self.cap_bytes + 2 * 2**20) if self.cap_bytes else available
+
+    def bind_pool(self, pool):
+        if self.cap_bytes:
+            if pool.numel() < self.cap_bytes:
+                raise RuntimeError("Insufficient contiguous Qwen graph capacity")
+            pool = pool[:self.cap_bytes]
+        return pool

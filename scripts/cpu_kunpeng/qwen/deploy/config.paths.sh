@@ -1,16 +1,17 @@
 # 共用环境路径：两份部署config都读取这里。换机器时先修改本文件。
 export SGLANG_SOURCE="$(cd "$DEPLOY_TOOLS/../../../.." && pwd)" # 从源码工具目录定位SGLang根目录；start阶段会改用冻结包中的源码。
-export DEPLOYMENTS_ROOT=/home/share/lidonghua/workspaces_inference/inference_work/qwen36_27b_bf16/deployments/qwen38_unified_20261203 # 部署输出根目录；single、pd分别建子目录。
-export MODEL_PATH=/home/share/lidonghua/workspaces_inference/data/models/Qwen3.8-27B-w8a8 # 模型权重、配置和Tokenizer目录；默认Draft也读取这里。
-export PYTHON=/home/share/lidonghua/conda_envs/qwen38_tilelang_20261125/bin/python # 已安装匹配Torch、SGLang依赖及TileLang的推理Python。
+export DEPLOYMENTS_ROOT="$HOME/qwen38_deployments" # 每个版本使用独立输出目录。
+export BUILD_CACHE_DIR="$DEPLOYMENTS_ROOT/build_cache" # single与pd共用持久CMake缓存；后续实验只换DEPLOY_DIR，不换本路径。
+export MODEL_PATH="$HOME/models/Qwen3.8-27B-w8a8" # 模型权重、配置和Tokenizer目录；默认Draft也读取这里。
+export PYTHON="$HOME/conda_envs/qwen38/bin/python" # 已安装匹配Torch、SGLang依赖及TileLang的推理Python。
 export CLIENT_PYTHON=/usr/bin/python3 # 运行部署控制、HTTP客户端等标准库脚本的Python。
 export BISHENG_ROOT=/work_ssd/software/HPCKit/26.0.RC1/compiler/bisheng # 毕昇编译器安装根目录，包含bin及运行库lib。
 export CC="$BISHENG_ROOT/bin/clang" # 构建sgl_kernel使用的C编译器。
 export CXX="$BISHENG_ROOT/bin/clang++" # 构建sgl_kernel使用的C++编译器。
 export COMPILER_RUNTIME_LIB="$BISHENG_ROOT/lib" # 编译器运行库目录，包括对应版本的libomp.so。
-export KUTACC_PREFIX=/home/share/lidonghua/workspaces_inference/inference_work/kutacc/kutacc_20261104_edfe1e8fa # 通用算子SDK前缀；include/lib须与原生构建匹配。
-export KUPL_PREFIX=/home/share/lidonghua/workspaces_inference/inference_work/kupl/kupl_20261125_sglang830_07c6667 # KuPL通信及SDMA运行环境前缀，须匹配原生构建版本。
-export TL_ROOT=/home/share/lidonghua/workspaces_inference/inference_work/tilelang/tilelang_20261125_sve1116_efcb641 # 当前Kunpeng TileLang工程根目录。
+export KUTACC_PREFIX="$HOME/opt/kutacc" # KV-major 需要配套的 KuTACC 库和头文件。
+export KUPL_PREFIX="$HOME/opt/kupl" # 使用与构建版本匹配的 KuPL。
+export TL_ROOT="$HOME/opt/tilelang-kunpeng" # 含 TVM 构建产物。
 export TVM_LIBRARY_PATH="$TL_ROOT/build/tvm" # TileLang使用的已构建TVM动态库目录。
 export TVM_IMPORT_PYTHON_PATH="$TL_ROOT/3rdparty/tvm/python" # 与上述动态库配套的TVM Python源码路径。
 export PERF_TUNE=/work_ssd/software/performance_tune # 已授权的root_proxy及调频、大页等管理脚本目录。

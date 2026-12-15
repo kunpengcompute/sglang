@@ -1438,6 +1438,11 @@ class Scheduler(
         elif self.chunked_prefill_size is not None and self.chunked_prefill_size <= 0:
             self.chunked_prefill_size = None
         self.chunked_req = None
+        self.interleave_first_decode = (
+            os.getenv("SGLANG_KUNPENG_QWEN_INTERLEAVE_FIRST_DECODE") == "1"
+            and self.server_args.pp_size == 1
+            and self.server_args.disaggregation_mode == "null"
+        )
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None
             and self.server_args.enable_mixed_chunk
@@ -2804,6 +2809,18 @@ class Scheduler(
 
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm()
+        elif (
+            self.interleave_first_decode
+            and self.last_batch is not None
+            and self.last_batch.forward_mode.is_extend()
+            and self.chunked_req is None
+            and self.waiting_queue
+            and not self.last_batch.is_empty()
+            and not self.running_batch.is_empty()
+            and not self.running_batch.is_prefill_only
+        ):
+            # Give newly admitted requests one decode step before the next long prefill.
+            new_batch = None
         else:
             new_batch = self.get_new_batch_prefill()
 

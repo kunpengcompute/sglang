@@ -1,9 +1,60 @@
+#include "dense_cpu.h"
 #include "register_graph_kernels.h"
 #include <ATen/ATen.h>
 #include <cpu_kunpeng/gems_replay/gem_plan.h>
 
 // Explicit out contracts: outputs and scratch are owned by the graph planner.
 void tensor_unary(at::Tensor x, at::Tensor out, int64_t kind) {
+    using namespace dense_cpu;
+    if (enabled() && dense(x) && dense(out) && x.sizes()==out.sizes() &&
+        x.scalar_type()==out.scalar_type() && separate(x,out)) {
+        if (kind==4 && x.scalar_type()==at::kBFloat16) {
+            static const auto sigmoid=[] {
+                std::array<at::BFloat16,65536> table;
+                for (int i=0; i<65536; ++i) {
+                    at::BFloat16 v;
+                    v.x=static_cast<uint16_t>(i);
+                    table[i]=1.0f/(1.0f+std::exp(-float(v)));
+                }
+                return table;
+            }();
+            auto *src=x.data_ptr<at::BFloat16>(), *dst=out.data_ptr<at::BFloat16>();
+            chunks(x.numel(),2048,[&](int64_t i,int64_t j) {
+                for (; i<j; ++i) dst[i]=sigmoid[src[i].x];
+            });
+            return;
+        }
+        if ((kind==5 || kind==3) && x.scalar_type()==at::kFloat) {
+            auto *src=x.data_ptr<float>(), *dst=out.data_ptr<float>();
+            if (kind==3) {
+                chunks(x.numel(),512,[&](int64_t i,int64_t j) {
+                    for (; i<j; ++i) dst[i]=std::exp(src[i]);
+                });
+                return;
+            }
+            // Gated RMSNorm widens BF16 z immediately before SiLU. Keep the
+            // result FP32, and never truncate a genuine FP32 operand.
+            static const auto silu=[] {
+                std::array<float,65536> table;
+                for (int i=0; i<65536; ++i) {
+                    at::BFloat16 v;
+                    v.x=static_cast<uint16_t>(i);
+                    const auto z=float(v);
+                    table[i]=z/(1.0f+std::exp(-z));
+                }
+                return table;
+            }();
+            chunks(x.numel(),2048,[&](int64_t i,int64_t j) {
+                for (; i<j; ++i) {
+                    uint32_t bits;
+                    std::memcpy(&bits,src+i,sizeof(bits));
+                    dst[i]=(bits & 0xffffU) == 0 ? silu[bits>>16]
+                                                  : src[i]/(1.0f+std::exp(-src[i]));
+                }
+            });
+            return;
+        }
+    }
     switch (kind) {
     case 0: at::square_out(out, x); break;
     case 1: at::sqrt_out(out, x); break;
@@ -15,11 +66,48 @@ void tensor_unary(at::Tensor x, at::Tensor out, int64_t kind) {
     }
 }
 void tensor_binary(at::Tensor x, at::Tensor y, at::Tensor out, int64_t kind) {
+    using namespace dense_cpu;
+    if (enabled() && dense(x) && dense(y) && dense(out) && x.scalar_type()==out.scalar_type() &&
+        y.scalar_type()==out.scalar_type() && separate(x,out) && separate(y,out)) {
+        if (kind==1 && x.scalar_type()==at::kBFloat16 && x.sizes()==y.sizes() && x.sizes()==out.sizes()) {
+            auto *a=x.data_ptr<at::BFloat16>(), *b=y.data_ptr<at::BFloat16>(), *dst=out.data_ptr<at::BFloat16>();
+            chunks(x.numel(),2048,[&](int64_t i,int64_t j) {
+                for (; i<j; ++i) dst[i]=float(a[i])*float(b[i]);
+            });
+            return;
+        }
+        const auto &matrix=kind==0 ? x : y;
+        const auto &bias=kind==0 ? y : x;
+        if ((kind==0 || kind==1) && matrix.scalar_type()==at::kFloat && matrix.dim()==2 &&
+            bias.dim()==1 && matrix.size(1)==bias.numel() && out.sizes()==matrix.sizes()) {
+            auto *src=matrix.data_ptr<float>(), *row=bias.data_ptr<float>(), *dst=out.data_ptr<float>();
+            const auto cols=bias.numel();
+            chunks(matrix.size(0),128,[&](int64_t i,int64_t j) {
+                for (; i<j; ++i) for (int64_t k=0; k<cols; ++k)
+                    dst[i*cols+k]=kind==0 ? src[i*cols+k]+row[k] : src[i*cols+k]*row[k];
+            });
+            return;
+        }
+    }
     if (kind == 0) at::add_out(out, x, y);
     else if (kind == 1) at::mul_out(out, x, y);
     else TORCH_CHECK(false, "Unknown tensor_binary operation");
 }
 void tensor_scalar(at::Tensor x, at::Tensor out, double value, int64_t kind) {
+    if (dense_cpu::enabled() && dense_cpu::dense(x) && dense_cpu::dense(out) &&
+        x.sizes()==out.sizes() && x.numel()<128 && dense_cpu::separate(x,out)) {
+        if (kind==1 && x.scalar_type()==at::kFloat && out.scalar_type()==at::kFloat) {
+            auto *src=x.data_ptr<float>(), *dst=out.data_ptr<float>();
+            for (int64_t i=0; i<x.numel(); ++i) dst[i]=src[i]*float(value);
+            return;
+        }
+        if (kind==2 && value==0.0 && x.scalar_type()==at::kInt && out.scalar_type()==at::kBool) {
+            auto *src=x.data_ptr<int>();
+            auto *dst=out.data_ptr<bool>();
+            for (int64_t i=0; i<x.numel(); ++i) dst[i]=src[i]>0;
+            return;
+        }
+    }
     if (kind == 0) at::add_out(out, x, at::Scalar(value));
     else if (kind == 1) at::mul_out(out, x, at::Scalar(value));
     else if (kind == 2) at::gt_out(out, x, at::Scalar(value));
@@ -29,12 +117,23 @@ void tensor_mean_last(at::Tensor x, at::Tensor out) {
     at::mean_out(out, x, {-1}, true, x.scalar_type());
 }
 void tensor_softplus(at::Tensor x, at::Tensor out, double beta, double threshold) {
+    if (dense_cpu::enabled() && beta==1.0 && x.scalar_type()==at::kFloat &&
+        out.scalar_type()==at::kFloat && dense_cpu::dense(x) && dense_cpu::dense(out) &&
+        x.sizes()==out.sizes() && dense_cpu::separate(x,out)) {
+        auto *src=x.data_ptr<float>(), *dst=out.data_ptr<float>();
+        dense_cpu::chunks(x.numel(),256,[&](int64_t i,int64_t j) {
+            for (; i<j; ++i) dst[i]=src[i]>float(threshold) ? src[i] : std::log1p(std::exp(src[i]));
+        });
+        return;
+    }
     at::softplus_out(out, x, beta, threshold);
 }
 void tensor_select(at::Tensor x, at::Tensor indices, at::Tensor out) {
+    if (dense_cpu::state(x, indices, out, false)) return;
     at::index_select_out(out, x, 0, indices);
 }
 void tensor_scatter(at::Tensor x, at::Tensor indices, at::Tensor source) {
+    if (dense_cpu::state(x, indices, source, true)) return;
     x.index_copy_(0, indices, source);
 }
 void tensor_where(at::Tensor condition, at::Tensor x, at::Tensor y, at::Tensor out) {

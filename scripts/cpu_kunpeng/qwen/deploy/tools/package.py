@@ -1,4 +1,5 @@
 """Freeze this application and prepare reusable rank images; retain no archive."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -12,23 +13,52 @@ from tools.check_dependencies import check as check_dependencies
 from tools.runtime_contract import environment, sha256, snapshot, verify_payload, verify_kernel_source
 
 
-def copy_tree(source, target):
-    shutil.copytree(source, target, symlinks=False,
-                    ignore=shutil.ignore_patterns('__pycache__', '*.pyc', '.DS_Store', '.git'))
+def copy_or_link(src, dst, old, counts):
+    if old and old.is_file() and sha256(src) == sha256(old):
+        os.link(old, dst)
+        action = "linked"
+    else:
+        shutil.copy2(src, dst)
+        action = "copied"
+    if counts is not None:
+        counts[action] += 1
+    return dst
 
 
-def build(kit, deploy):
+def copy_tree(source, target, reuse=None, counts=None, ignore_native=False):
+    source = Path(source)
+
+    def copy_file(src, dst):
+        old = Path(reuse) / Path(src).relative_to(source) if reuse else None
+        return copy_or_link(src, dst, old, counts)
+
+    patterns = ['__pycache__', '*.pyc', '.DS_Store', '.git']
+    if ignore_native: patterns += ['*.so', '*.so.*']
+    shutil.copytree(source, target, symlinks=False, copy_function=copy_file,
+                    ignore=shutil.ignore_patterns(*patterns))
+
+
+def build(kit, deploy, reuse_from=None):
     if (kit / 'RUNTIME_LOCK.json').exists():
         raise RuntimeError('这是已冻结的部署包；更新代码请从构建工具重新打包')
     deploy.mkdir(parents=True, exist_ok=True)
     if (deploy / 'release').exists() or (deploy / 'numa_images').exists():
         raise FileExistsError('使用新的DEPLOY_DIR，不覆盖release或NUMA副本')
+    parent = Path(reuse_from).resolve() if reuse_from else None
+    if parent:
+        if json.loads((parent/'PACKAGE.json').read_text())['phase'] != 'COMPLETE':
+            raise RuntimeError('父部署未完成pack，不能增量复用')
+        verify_payload(parent/'release')
+    counts = {'linked': 0, 'copied': 0}
     env = environment(dependencies_only=True)
     receipt = Path(env.get('KERNEL_BUILD_RECEIPT') or deploy / 'KERNEL_BUILD.json')
     kernel_build = json.loads(receipt.read_text())
-    if kernel_build['phase'] != 'COMPLETE' or not kernel_build['fresh_build']:
+    if kernel_build['phase'] != 'COMPLETE':
         raise RuntimeError('先从源码完成 build.sh')
-    if Path(kernel_build['kernel_root']).resolve() != Path(env['KERNEL_PACKAGE_ROOT']).resolve():
+    allowed_kernel_roots = {Path(kernel_build['kernel_root']).resolve()}
+    if parent:
+        allowed_kernel_roots.add(parent/'release/app/kernel')
+    if Path(env['KERNEL_PACKAGE_ROOT']).resolve() not in allowed_kernel_roots:
         raise RuntimeError('算子输入不是本次源码构建输出')
     verify_kernel_source(env['SGLANG_SOURCE'], kernel_build)
     for key, library in [('KUTACC_PREFIX', 'libkutacc.so'), ('KUPL_PREFIX', 'libkupl.so')]:
@@ -36,29 +66,39 @@ def build(kit, deploy):
             raise RuntimeError('SDK与原构建记录不匹配：' + key)
     report = check_dependencies(env, deploy / 'PACKAGE_DEPENDENCIES.json')
     current = snapshot(env, report, load_modules=False)
+    if parent and json.loads((parent/'release/RUNTIME_LOCK.json').read_text())['identity'] != current['identity']:
+        raise RuntimeError('Python、Torch或运行库版本变化；请去掉--from执行完整pack')
     source = Path(env['SGLANG_SOURCE']).resolve()
     kernel = Path(current['imports']['sgl_kernel']).resolve().parent
     try:
-        commit = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
-        dirty = subprocess.check_output(['git', '-C', str(source), 'status', '--porcelain'], text=True)
-    except subprocess.CalledProcessError:
+        commit = subprocess.check_output(['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True, stderr=subprocess.DEVNULL).strip()
+        dirty = subprocess.check_output(['git', '-C', str(source), 'status', '--porcelain'], text=True, stderr=subprocess.DEVNULL)
+    except (subprocess.CalledProcessError, FileNotFoundError):
         commit, dirty = None, 'source has no Git metadata; payload hashes are authoritative'
     with tempfile.TemporaryDirectory(prefix='.qwen-pack-', dir=deploy) as tmp:
         stage = Path(tmp) / 'qwen_920f_deploy'
         stage.mkdir()
         for name in ('run.sh', 'start.py', 'config.example.sh', 'config.paths.sh',
-                     'config.single.sh', 'config.pd.sh', 'DEPLOYMENT_CONFIG.md',
+                     'config.single.sh', 'config.pd.sh', 'DEPLOYMENT_CONFIG.md', 'INCREMENTAL.md',
                      'README.md', 'VERSION.json'):
             shutil.copy2(kit / name, stage / name)
         shutil.copy2(env['DEPLOY_CONFIG'], stage / 'config.sh')
-        copy_tree(kit / 'tools', stage / 'tools')
+        copy_tree(kit / 'tools', stage / 'tools', parent/'release/tools' if parent else None, counts)
         shutil.copy2(receipt, stage / 'KERNEL_BUILD.json')
         (stage / 'app/sglang/python').mkdir(parents=True)
-        copy_tree(source / 'python/sglang', stage / 'app/sglang/python/sglang')
+        copy_tree(source / 'python/sglang', stage / 'app/sglang/python/sglang',
+                  parent/'release/app/sglang/python/sglang' if parent else None, counts)
         for name in ('LICENSE', 'NOTICE'):
             if (source / name).is_file():
                 shutil.copy2(source / name, stage / 'app/sglang' / name)
-        copy_tree(kernel, stage / 'app/kernel/sgl_kernel')
+        # Wrappers always come from today's source, even when C++ is unchanged.
+        copy_tree(source/'sgl-kernel/python/sgl_kernel', stage/'app/kernel/sgl_kernel',
+                  parent/'release/app/kernel/sgl_kernel' if parent else None, counts, ignore_native=True)
+        for native_file in kernel.glob('*.so'):
+            target = stage/'app/kernel/sgl_kernel'/native_file.name
+            if target.exists(): target.unlink()
+            old = parent/'release/app/kernel/sgl_kernel'/native_file.name if parent else None
+            copy_or_link(native_file, target, old, counts)
         # Do not accidentally distribute installed vendor runtimes inside a kernel package.
         banned = ('libkupl', 'libkutacc', 'libomp', 'libtorch', 'libc10', 'libopenblas',
                   'libflang', 'libbsmath', 'libstdc++', 'libgcc_s')
@@ -109,16 +149,19 @@ def build(kit, deploy):
     logs.mkdir(parents=True, exist_ok=True)
     result = {'phase': 'PREPARING_IMAGES', 'release': str(release),
               'source_commit': commit, 'application_files': len(manifest),
-              'source_build_receipt': str(receipt), 'native_recompiled': False}
+              'source_build_receipt': str(receipt), 'native_recompiled': False,
+              'incremental_parent': str(parent) if parent else None, 'payload_files': counts}
     receipt_path = deploy / 'PACKAGE.json'
     receipt_path.write_text(json.dumps(result, indent=2) + '\n')
     try:
         with (logs / 'numa_images.log').open('w') as log:
-            subprocess.run([env['CLIENT_PYTHON'], '-u', '-B', '-S',
+            command = [env['CLIENT_PYTHON'], '-u', '-B', '-S',
                 release / 'tools/prepare_numa_images.py', '--python', env['PYTHON'],
                 '--kutacc-prefix', env['KUTACC_PREFIX'], '--kupl-prefix', env['KUPL_PREFIX'],
                 '--runtime-lock', release / 'RUNTIME_LOCK.json',
-                '--output', deploy / 'numa_images'], env=image_env, stdout=log,
+                '--output', deploy / 'numa_images']
+            if parent: command += ['--reuse-from', parent/'numa_images']
+            subprocess.run(command, env=image_env, stdout=log,
                 stderr=subprocess.STDOUT, check=True)
         result['phase'] = 'COMPLETE'
     except BaseException as error:
@@ -131,5 +174,37 @@ def build(kit, deploy):
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--from', '--reuse-from', dest='reuse_from', type=Path)
+    parser.add_argument('--update', action='store_true', help='Build only if native inputs changed, then publish a new deployment')
+    args = parser.parse_args()
+    deploy = Path(os.environ['DEPLOY_DIR']).expanduser().resolve()
+    if (deploy/'release').exists():
+        raise FileExistsError('代码更新请设置新的DEPLOY_DIR；旧release不覆盖，BUILD_CACHE_DIR可保持不变')
+    if args.update:
+        reuse_native = False
+        if args.reuse_from:
+            previous = args.reuse_from.resolve()/'release'
+            old_receipt = previous/'KERNEL_BUILD.json'
+            record = json.loads(old_receipt.read_text())
+            try:
+                verify_kernel_source(os.environ['SGLANG_SOURCE'], record)
+                reuse_native = all(sha256(Path(os.environ[k])/'lib'/lib) == record['dependencies'][k]['sha256']
+                    for k,lib in [('KUTACC_PREFIX','libkutacc.so'),('KUPL_PREFIX','libkupl.so')])
+            except RuntimeError:
+                pass
+            if reuse_native:
+                os.environ['KERNEL_BUILD_RECEIPT'] = str(old_receipt)
+                os.environ['KERNEL_PACKAGE_ROOT'] = str(previous/'app/kernel')
+                print('Python/工具更新：复用父部署原生库，跳过CMake', flush=True)
+        if not reuse_native:
+            from build_kernel import main as compile_kernel
+            record = compile_kernel()
+            os.environ['KERNEL_BUILD_RECEIPT'] = str(deploy/'KERNEL_BUILD.json')
+            os.environ['KERNEL_PACKAGE_ROOT'] = record['kernel_root']
+    build(Path(os.environ['DEPLOY_TOOLS']), deploy, args.reuse_from)
+
+
 if __name__ == '__main__':
-    build(Path(os.environ['DEPLOY_TOOLS']), Path(os.environ['DEPLOY_DIR']).expanduser().resolve())
+    main()

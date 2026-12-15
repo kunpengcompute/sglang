@@ -1,10 +1,12 @@
 #include <ATen/Tensor.h>
 
 #include "cpu_kunpeng/gems_replay/gem_plan.h"
+#include "dense_cpu.h"
 #include "register_graph_kernels.h"
 
 void copy_kunpeng(at::Tensor dst, at::Tensor src)
 {
+    if (dense_cpu::copy(dst, src)) return;
     dst.copy_(src);
 }
 

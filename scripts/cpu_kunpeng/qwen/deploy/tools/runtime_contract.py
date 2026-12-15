@@ -44,13 +44,18 @@ def kernel_source_files(source):
 
 
 def verify_kernel_source(source, build):
-    expected = build.get('source_files')
+    expected = build.get('native_source_files', build.get('source_files'))
     if expected is not None:
-        current = kernel_source_files(source)
+        # Python wrappers are copied from the current source during packaging;
+        # changing them does not invalidate an unchanged C++ binary.
+        expected = {k:v for k,v in expected.items() if not k.startswith('sgl-kernel/python/')}
+        current = native_source_files(source)
         changed = sorted(name for name in expected.keys() | current.keys()
                          if expected.get(name) != current.get(name))
     else:
         # Older receipts can reuse a clean kernel tree across Python-only commits.
+        if not build.get('source_commit'):
+            raise RuntimeError('旧构建缺少编译输入记录，请先执行build建立缓存')
         if any('sgl-kernel/' in line for line in build.get('source_dirty_status', '').splitlines()):
             raise RuntimeError('旧构建记录含未提交的算子改动，无法核对产物；请重新执行run.sh build')
         changed = []
@@ -63,6 +68,12 @@ def verify_kernel_source(source, build):
     if changed:
         raise RuntimeError('算子编译输入已变化，请重新执行run.sh build；变更文件：\n'
                            + '\n'.join(changed))
+
+
+def native_source_files(source):
+    # The CPU entrypoint and its cmake/ includes live under csrc/cpu.
+    return {k:v for k,v in kernel_source_files(source).items()
+            if not k.startswith('sgl-kernel/python/')}
 
 
 def environment(dependencies_only=False):

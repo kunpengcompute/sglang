@@ -376,6 +376,112 @@ void kupl_sdma_gqa_prepare_pages(at::Tensor table, at::Tensor requests,
     values[7] = 0;  // last submitted event count
 }
 
+// Per-owner cache tensors are external graph storage. No process-global cache
+// or request-lifetime assumption: compare the actual prefix mapping on replay.
+// Only the page conversion is incremental; memcmp still reads the saved prefix.
+void kupl_sdma_gqa_prepare_pages_cached(at::Tensor table, at::Tensor requests,
+    at::Tensor lengths, at::Tensor pages, at::Tensor stats,
+    at::Tensor saved_table, at::Tensor saved_pages, at::Tensor saved_lengths,
+    at::Tensor counters, int64_t capacity_rows, int64_t page_rows, int64_t tail_rows)
+{
+    for (const auto &t : {table, requests, lengths, pages, stats, saved_table,
+                          saved_pages, saved_lengths, counters})
+        TORCH_CHECK(t.device().is_cpu() && t.is_contiguous(),
+                    "GQA cached page metadata must be contiguous CPU tensors");
+    TORCH_CHECK(table.dim() == 2 && requests.dim() == 1 && lengths.dim() == 1 &&
+                    requests.numel() == lengths.numel(), "GQA cached row metadata shape");
+    for (const auto &t : {table, requests, lengths})
+        TORCH_CHECK(t.scalar_type() == at::kInt || t.scalar_type() == at::kLong,
+                    "GQA cached indices must be int32/int64");
+    TORCH_CHECK(capacity_rows > 0 && page_rows > 0 && tail_rows >= 0 &&
+                    pages.dim() == 1 && pages.scalar_type() == at::kInt &&
+                    pages.numel() == (capacity_rows + page_rows - 1) / page_rows &&
+                    stats.scalar_type() == at::kLong && stats.numel() == 8 &&
+                    saved_table.sizes() == table.sizes() && saved_table.dtype() == table.dtype() &&
+                    saved_pages.scalar_type() == at::kInt && saved_pages.dim() == 2 &&
+                    saved_pages.size(0) == table.size(0) && saved_pages.size(1) == pages.numel() &&
+                    saved_lengths.scalar_type() == at::kLong && saved_lengths.dim() == 1 &&
+                    saved_lengths.numel() == table.size(0) &&
+                    counters.scalar_type() == at::kLong && counters.numel() == 8,
+                "GQA cached page geometry mismatch");
+    auto *mask = pages.data_ptr<int32_t>();
+    auto *cached_masks = saved_pages.data_ptr<int32_t>();
+    auto *cached_lengths = saved_lengths.data_ptr<int64_t>();
+    auto *count = counters.data_ptr<int64_t>();
+    const auto row_bytes = table.size(1) * table.element_size();
+    auto *current = static_cast<const char *>(table.data_ptr());
+    auto *saved = static_cast<char *>(saved_table.data_ptr());
+    std::fill(mask, mask + pages.numel(), 0);
+    std::vector<int64_t> maxima(table.size(0), -1);
+    for (int64_t row = 0; row < requests.numel(); ++row) {
+        const auto request = gqa_sdma_index(requests, row);
+        const auto length = gqa_sdma_index(lengths, row);
+        TORCH_CHECK(request >= 0 && request < table.size(0) &&
+                        length >= 0 && length <= table.size(1),
+                    "GQA cached request/length outside table");
+        maxima[request] = std::max(maxima[request], length);
+    }
+    ++count[0];
+    int64_t logical_rows = 0;
+    for (int64_t request = 0; request < table.size(0); ++request) {
+        const auto length = maxima[request];
+        if (length <= 0) {
+            if (cached_lengths[request] >= 0) ++count[6];
+            cached_lengths[request] = -1;
+            continue;
+        }
+        logical_rows += length;
+        const auto stable = std::max(int64_t(0), length - tail_rows);
+        auto previous = cached_lengths[request];
+        TORCH_CHECK(previous >= -1 && previous <= table.size(1),
+                    "GQA cached prefix length outside table");
+        auto *cached_mask = cached_masks + request * pages.numel();
+        bool rebuild = previous < 0 || previous > stable;
+        if (!rebuild && previous) {
+            count[1] += previous;
+            rebuild = std::memcmp(current + request * row_bytes, saved + request * row_bytes,
+                                  previous * table.element_size()) != 0;
+        }
+        if (rebuild) {
+            // Also covers shrink/rollback, prefix remapping, and reused slots.
+            // No other request's mask is cleared, even if pages are shared.
+            std::fill(cached_mask, cached_mask + pages.numel(), 0);
+            previous = 0;
+            cached_lengths[request] = -1;
+            ++count[4];
+        } else {
+            ++count[3];
+        }
+        for (int64_t token = previous; token < stable; ++token) {
+            const auto slot = gqa_sdma_index(table, request * table.size(1) + token);
+            TORCH_CHECK(slot >= 0 && slot < capacity_rows, "GQA cached physical slot outside pool");
+            cached_mask[slot / page_rows] = 1;
+        }
+        count[2] += stable - previous;
+        if (stable > previous)
+            std::memcpy(saved + request * row_bytes + previous * table.element_size(),
+                        current + request * row_bytes + previous * table.element_size(),
+                        (stable - previous) * table.element_size());
+        cached_lengths[request] = stable;
+        for (int64_t page = 0; page < pages.numel(); ++page) mask[page] |= cached_mask[page];
+        // The uncommitted MTP tail is always regenerated, never persisted in
+        // the prefix mask. Rejected tail pages cannot leak into later plans.
+        for (int64_t token = stable; token < length; ++token) {
+            const auto slot = gqa_sdma_index(table, request * table.size(1) + token);
+            TORCH_CHECK(slot >= 0 && slot < capacity_rows, "GQA cached tail slot outside pool");
+            mask[slot / page_rows] = 1;
+        }
+        count[5] += length - stable;
+    }
+    auto *values = stats.data_ptr<int64_t>();
+    values[0] += 1;
+    values[1] = logical_rows;
+    values[2] = 0;
+    for (int64_t page = 0; page < pages.numel(); ++page) values[2] += mask[page];
+    values[3] = values[6] = values[7] = 0;
+    count[7] += values[2];
+}
+
 void kupl_sdma_gqa_copy_pages(at::Tensor dst_key, at::Tensor dst_value,
                              at::Tensor src_key, at::Tensor src_value,
                              at::Tensor pages, at::Tensor stats,
@@ -655,6 +761,11 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m)
     m.def("kupl_sdma_gqa_prepare_pages(Tensor table, Tensor requests, Tensor lengths, "
           "Tensor(a!) pages, Tensor(b!) stats, int capacity_rows, int page_rows) -> ()");
     m.impl("kupl_sdma_gqa_prepare_pages", kupl_sdma_gqa_prepare_pages);
+    m.def("kupl_sdma_gqa_prepare_pages_cached(Tensor table, Tensor requests, Tensor lengths, "
+          "Tensor(a!) pages, Tensor(b!) stats, Tensor(c!) saved_table, Tensor(d!) saved_pages, "
+          "Tensor(e!) saved_lengths, Tensor(f!) counters, "
+          "int capacity_rows, int page_rows, int tail_rows) -> ()");
+    m.impl("kupl_sdma_gqa_prepare_pages_cached", kupl_sdma_gqa_prepare_pages_cached);
     m.def("kupl_sdma_gqa_copy_pages(Tensor(a!) dst_key, Tensor(b!) dst_value, "
           "Tensor src_key, Tensor src_value, Tensor pages, Tensor(c!) stats, "
           "Tensor(d!) events, Tensor(e!) event_count, int page_rows) -> ()");
@@ -718,3 +829,6 @@ static KernelRegistrar _r_sdma_gqa_prepare_pages(
 static KernelRegistrar _r_sdma_gqa_copy_pages(
     "kupl_sdma_gqa_copy_pages",
     make_dispatch_v<decltype(&kupl_sdma_gqa_copy_pages), &kupl_sdma_gqa_copy_pages>);
+static KernelRegistrar _r_sdma_gqa_prepare_pages_cached(
+    "kupl_sdma_gqa_prepare_pages_cached",
+    make_dispatch_v<decltype(&kupl_sdma_gqa_prepare_pages_cached), &kupl_sdma_gqa_prepare_pages_cached>);

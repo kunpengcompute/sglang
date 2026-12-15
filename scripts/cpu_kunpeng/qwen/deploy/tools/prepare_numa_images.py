@@ -2,14 +2,16 @@
 """Copy critical ELF files into independent per-NUMA rank images."""
 
 import argparse
-import hashlib
 import json
 import os
 import socket
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+from instances import write_json
+from runtime_contract import sha256
 
 
 def copy_library(source, destination):
@@ -31,7 +33,7 @@ def native_paths(source):
     return paths
 
 
-def copy_runtime_package(source, destination, native):
+def copy_runtime_package(source, destination, native, reuse=None, changed=None, counts=None):
     destination.mkdir()
     for child in source.iterdir():
         relative = Path(child.name)
@@ -39,9 +41,16 @@ def copy_runtime_package(source, destination, native):
         target = destination / child.name
         if relative in native:
             # Dereference source aliases so every rank owns the actual ELF inode.
-            shutil.copy2(child, target)
+            if reuse and relative not in (changed or set()) and (reuse/relative).is_file():
+                os.link(reuse/relative, target)
+                if counts is not None: counts['linked'] += 1
+            else:
+                shutil.copy2(child, target)
+                if counts is not None: counts['copied'] += 1
         elif selected:
-            copy_runtime_package(child, target, selected)
+            copy_runtime_package(child, target, selected,
+                                 reuse/relative if reuse else None,
+                                 {p.relative_to(relative) for p in (changed or set()) if relative in p.parents}, counts)
         elif child.name != "__pycache__":
             target.symlink_to(child.resolve(), target_is_directory=child.is_dir())
 
@@ -89,12 +98,80 @@ def copy_rank(rank, plan):
     common = list((image / "packages/sgl_kernel").glob("common_ops*.so"))
     if len(common) != 1:
         raise RuntimeError("Expected one common_ops DSO")
-    (image / "common_ops_receipt.json").write_text(json.dumps({
+    write_json(image / "common_ops_receipt.json", {
         "rank": rank, "path": str(common[0]), "inode": common[0].stat().st_ino,
-        "sha256": hashlib.sha256(common[0].read_bytes()).hexdigest(),
+        "sha256": sha256(common[0]),
         "copy_hash_cpus": sorted(os.sched_getaffinity(0)),
-    }, indent=2) + "\n")
+    })
     print(f"rank{rank}: {image}", flush=True)
+
+
+def copy_rank_update(rank, plan):
+    """Preserve each old rank's own ELF inodes; replace changed kernel ELFs only."""
+    old = Path(plan['parent']) / f'rank{rank}'
+    image = Path(plan['output']) / f'rank{rank}'
+    shutil.copytree(old, image, symlinks=True, copy_function=os.link)
+    package = image/'packages/sgl_kernel'
+    shutil.rmtree(package)
+    source = Path(plan['kernel'])
+    counts = {'linked': 0, 'copied': 0}
+    copy_runtime_package(source, package, {Path(p) for p in plan['native']},
+                         old/'packages/sgl_kernel', {Path(p) for p in plan['changed']}, counts)
+    common = next(package.glob('common_ops*.so'))
+    receipt = json.loads((old/'common_ops_receipt.json').read_text())
+    if receipt['sha256'] != plan['old_common_sha256']:
+        raise RuntimeError('parent rank kernel receipt does not match parent release')
+    changed = common.name in plan['changed']
+    if changed:
+        receipt['sha256'] = sha256(common)
+        receipt['copy_hash_cpus'] = sorted(os.sched_getaffinity(0))
+    if receipt['sha256'] != plan['common_sha256']:
+        raise RuntimeError('incremental common_ops content mismatch')
+    receipt.update(rank=rank,path=str(common),inode=common.stat().st_ino,
+                   reuse_from=str(old),native_files=counts,common_reused=not changed)
+    # Replace the receipt atomically. The parent still owns the original inode.
+    write_json(image / "common_ops_receipt.json", receipt)
+    print(json.dumps({'rank':rank,'kernel_native':counts}), flush=True)
+
+
+def prepare_incremental(args):
+    parent = args.reuse_from.resolve()
+    info = json.loads((parent/'images.json').read_text())
+    old_release = parent.parent/'release'
+    old_lock = json.loads((old_release/'RUNTIME_LOCK.json').read_text())
+    lock = json.loads(args.runtime_lock.read_text())
+    if old_lock['identity'] != lock['identity']:
+        raise RuntimeError('incremental images require the same Python/SDK/runtime identity')
+    if not info.get('copy_bound_to_rank_numa') or len(info['images']) != 16:
+        raise RuntimeError('parent lacks the16-rank NUMA copy contract; perform a full pack once')
+    if Path(info['python_prefix']).resolve() != args.python.parent.parent.resolve():
+        raise RuntimeError('Python prefix changed; perform full pack')
+    kernel = Path(os.environ['KERNEL_PACKAGE_ROOT'])/'sgl_kernel'
+    native = native_paths(kernel)
+    old_manifest = json.loads((old_release/'PAYLOAD_MANIFEST.json').read_text())
+    new_manifest = json.loads((args.runtime_lock.parent/'PAYLOAD_MANIFEST.json').read_text())
+    changed = [str(p) for p in native
+               if old_manifest.get('app/kernel/sgl_kernel/'+str(p)) != new_manifest['app/kernel/sgl_kernel/'+str(p)]]
+    # A new external DT_NEEDED edge is not merely an application DSO update.
+    dep_env = os.environ.copy()
+    dep_env.pop('LD_PRELOAD', None)
+    needed = runtime_dependencies([kernel/p for p in native], dep_env)
+    closure = {Path(p).name for p in info.get('runtime_dependency_closure', [])}
+    if any(p.name not in closure for p in needed):
+        raise RuntimeError('native dependency closure changed; perform full pack without --from')
+    args.output.mkdir(parents=True,exist_ok=False)
+    plan = dict(parent=str(parent),output=str(args.output.resolve()),kernel=str(kernel),
+                native=[str(p) for p in native],changed=changed,
+                common_sha256=lock['common_sha256'],old_common_sha256=old_lock['common_sha256'])
+    for rank in range(16):
+        subprocess.run(['taskset','-c',str(rank*38),'numactl',f'--physcpubind={rank*38}',f'--membind={rank}',
+                        str(args.python),'-B',str(Path(__file__).resolve()),'--update-rank',str(rank)],
+                       input=json.dumps(plan),text=True,check=True)
+    info.update(images=[str((args.output/f'rank{r}').resolve()) for r in range(16)],
+                runtime_lock_sha256=sha256(args.runtime_lock),
+                incremental_parent=str(parent),changed_kernel_native=changed,
+                full_runtime_copies=0,hostname=socket.gethostname())
+    write_json(args.output / "images.json", info)
 
 
 def main():
@@ -104,7 +181,11 @@ def main():
     parser.add_argument("--kupl-prefix", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--runtime-lock", type=Path, required=True)
+    parser.add_argument('--reuse-from', type=Path, help='Immutable parent numa_images; same filesystem and runtime')
     args = parser.parse_args()
+    if args.reuse_from:
+        prepare_incremental(args)
+        return
     probe = (
         "import sys,json,ctypes,importlib.util;"
         "ctypes.CDLL('libnuma.so.1');"
@@ -162,10 +243,6 @@ def main():
     }
     # Copy writes can populate the page cache too. Bind the copy process so
     # newly created private ELF pages do not all become resident on one NUMA.
-    worker = (
-        "import json,runpy,sys;runpy.run_path(sys.argv[1])['copy_rank']"
-        "(int(sys.argv[2]),json.load(sys.stdin))"
-    )
     for rank in range(16):
         subprocess.run(
             [
@@ -176,9 +253,9 @@ def main():
                 f"--physcpubind={rank * 38}",
                 f"--membind={rank}",
                 str(args.python),
-                "-c",
-                worker,
+                "-B",
                 str(Path(__file__).resolve()),
+                "--copy-rank",
                 str(rank),
             ],
             input=json.dumps(plan),
@@ -191,7 +268,7 @@ def main():
             {
                 "schema": 2,
                 "copy_bound_to_rank_numa": True,
-                "runtime_lock_sha256": hashlib.sha256(args.runtime_lock.read_bytes()).hexdigest(),
+                "runtime_lock_sha256": sha256(args.runtime_lock),
                 "hostname": socket.gethostname(),
                 "hostname_is_provenance_only": True,
                 "topology": {"ranks": 16, "cpus_per_ddr_numa": 38,
@@ -209,4 +286,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    # Run the file directly so workers resolve the same sibling modules as the parent.
+    if len(sys.argv) == 3 and sys.argv[1] in ("--copy-rank", "--update-rank"):
+        worker = copy_rank if sys.argv[1] == "--copy-rank" else copy_rank_update
+        worker(int(sys.argv[2]), json.load(sys.stdin))
+    else:
+        main()

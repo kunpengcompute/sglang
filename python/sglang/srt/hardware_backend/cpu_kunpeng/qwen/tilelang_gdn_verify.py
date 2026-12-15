@@ -425,7 +425,7 @@ def mark_failed(batch, exc, qk, v, ab, state, checkpoints):
 
 
 def precompile_batches(*, state, checkpoints, q_heads, v_heads, key_dim,
-                       value_dim, max_batch, jobs=None, skip=()):
+                       value_dim, max_batch, jobs=None, skip=(), bind_cpus=True):
     """Compile and register ``batch = 1..max_batch`` except ``skip``.
 
     Each shape is one thread pinned to a distinct logical CPU: a single compile
@@ -462,7 +462,8 @@ def precompile_batches(*, state, checkpoints, q_heads, v_heads, key_dim,
 
     def _compile_one(batch, cpu):
         try:
-            os.sched_setaffinity(0, {cpu})
+            if bind_cpus:
+                os.sched_setaffinity(0, {cpu})
         except OSError as exc:
             # Usually the container cpuset is narrower than the node; report
             # once and keep compiling instead of failing the shape.
@@ -555,8 +556,8 @@ def precompile_gdn_verify(runner) -> None:
     TileLang cache lives on local disk, so every node compiles its own copy:
     within a node only the rank whose in-node slot is 0 compiles, and every
     other rank waits on the TP-group barrier so a long compile cannot
-    desynchronize the group around a later collective. Peers register a shape
-    lazily on first use, which is a local disk-cache hit. The kernel is never
+    desynchronize the group around a later collective. Peers load and register all supported shapes before READY; no kernel
+    execution or persistent state update occurs in this preparation. The kernel is never
     executed here.
     """
     from sglang.srt.hardware_backend.cpu_kunpeng.distributed import rank_layout
@@ -686,10 +687,36 @@ def precompile_gdn_verify(runner) -> None:
                 )
         except BaseException as exc:
             failure = f"TileLang gdn_verify precompile crashed: {exc!r}"
-    # Barrier first: a failed node warmer must not strand its peers on a later
-    # collective before the assertion takes the process down.
-    dist.barrier(group=tp_group.cpu_group)
-    assert failure is None, failure
+    # Collect warm-up failures before peers attempt to load the cached shapes.
+    failures_by_rank = [None] * dist.get_world_size(group=tp_group.cpu_group)
+    dist.all_gather_object(failures_by_rank, failure, group=tp_group.cpu_group)
+    if any(failures_by_rank):
+        raise RuntimeError(f"TileLang verify preparation failed: {failures_by_rank}")
+
+    # Disk presence is insufficient: every scheduler owns a separate ctypes
+    # handle and graph-dispatch registry. Load all supported shapes before READY.
+    failure = None
+    started = time.perf_counter()
+    try:
+        failed = [] if rin_in_node == 0 else precompile_batches(
+            state=state, checkpoints=checkpoints, q_heads=q_heads,
+            v_heads=v_heads, key_dim=key_dim, value_dim=value_dim,
+            max_batch=max_batch, skip=_CONFIGURED_FALLBACK_BATCHES,
+            jobs=1, bind_cpus=False,
+        )
+        if failed:
+            failure = f"rank {runner.tp_rank} shape registration failed: {failed}"
+    except Exception as exc:
+        failure = f"rank {runner.tp_rank} shape registration crashed: {exc!r}"
+    dist.all_gather_object(failures_by_rank, failure, group=tp_group.cpu_group)
+    if any(failures_by_rank):
+        raise RuntimeError(f"TileLang verify preparation failed: {failures_by_rank}")
+    print(
+        f"[QwenVerify] rank_ready tp_rank={runner.tp_rank} batches=1..{max_batch} "
+        f"skip={sorted(_CONFIGURED_FALLBACK_BATCHES)} state_slots={state.shape[0]} "
+        f"ckpt_slots={checkpoints.shape[0]} elapsed_ms={(time.perf_counter()-started)*1000:.3f}",
+        flush=True,
+    )
 
 
 def register_tilelang_verify(bridge, register_dispatch):

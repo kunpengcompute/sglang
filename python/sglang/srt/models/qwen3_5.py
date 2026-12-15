@@ -114,7 +114,7 @@ from sglang.srt.model_executor.model_capabilities import _vision_execution_enabl
 
 _use_kunpeng_qwen = qwen_kunpeng_enabled()
 if _use_kunpeng_qwen:
-    from sglang.srt.graph import ops
+    from sglang.srt.graph import is_capturing, ops
     from sglang.srt.hardware_backend.cpu_kunpeng.qwen.backend import (
         QwenGemmaRMSNorm as GemmaRMSNorm,
         QwenGatedRMSNorm as RMSNormGated,
@@ -1172,6 +1172,7 @@ class Qwen3_5ForCausalLM(nn.Module):
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
         input_deepstack_embeds: Optional[torch.Tensor] = None,
     ) -> Union[torch.Tensor, PPProxyTensors]:
+        incoming_residual = None
         # Initialize hidden states
         if self._local_nextn or self.pp_group.is_first_rank:
             if input_embeds is None:
@@ -1183,6 +1184,20 @@ class Qwen3_5ForCausalLM(nn.Module):
             assert pp_proxy_tensors is not None
             hidden_states = pp_proxy_tensors["hidden_states"]
             residual = pp_proxy_tensors["residual"]
+            if (
+                _use_kunpeng_qwen
+                and is_capturing()
+                and not _vision_execution_enabled()
+                and forward_batch.forward_mode.name == "EXTEND"
+            ):
+                # Reuse the Target graph's managed HBW pool for repeated
+                # residual updates; preserve the external input's mutation
+                # and return alias by copying back after the stage.
+                incoming_residual = residual
+                residual = ops.alloc_buffer(
+                    residual.numel(), dtype=residual.dtype
+                ).view(residual.shape)
+                ops.copy_kunpeng(residual, incoming_residual)
 
         aux_hidden_states = []
         # Pass through decoder layers
@@ -1216,6 +1231,9 @@ class Qwen3_5ForCausalLM(nn.Module):
 
         # Return intermediate tensors for pipeline parallelism
         if not self._local_nextn and not self.pp_group.is_last_rank:
+            if incoming_residual is not None:
+                ops.copy_kunpeng(incoming_residual, residual)
+                residual = incoming_residual
             return PPProxyTensors(
                 {
                     "hidden_states": hidden_states,
@@ -1229,6 +1247,9 @@ class Qwen3_5ForCausalLM(nn.Module):
                 hidden_states = self.norm(hidden_states)
             else:
                 hidden_states, _ = self.norm(hidden_states, residual)
+
+        if incoming_residual is not None:
+            ops.copy_kunpeng(incoming_residual, residual)
 
         if len(aux_hidden_states) == 0:
             return hidden_states
@@ -1731,8 +1752,11 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         positions: torch.Tensor,
         forward_batch: ForwardBatch,
         *args,
+        pp_proxy_tensors: Optional[PPProxyTensors] = None,
         **kwargs,
     ):
+        if pp_proxy_tensors is not None:
+            kwargs["pp_proxy_tensors"] = pp_proxy_tensors
         # Kunpeng image-prefill graph path (War B): the graph provider's
         # bind() ran the vision tower + multimodal merge eagerly (outside
         # the capture) and passed the merged embeddings through kwargs.
@@ -1740,7 +1764,8 @@ class Qwen3_5ForConditionalGeneration(Qwen3VLForConditionalGeneration):
         # Numerics equal the eager path: the same kernels run on the same
         # merged inputs (graph_provider.py _embed_mm_inputs_for_graph).
         if (
-            kwargs.get("input_embeds") is not None
+            self.pp_group.world_size == 1
+            and kwargs.get("input_embeds") is not None
             and not kwargs.get("get_embedding", False)
             and not getattr(self, "capture_aux_hidden_states", False)
         ):

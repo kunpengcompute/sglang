@@ -315,6 +315,10 @@ def start(r, logs):
             state['phase'] = 'FREQUENCY_CHECK'
             save()
             sampler, state['frequency'] = prepare_compute(r, logs, lambda: checked_warmup(state['url']))
+            state['phase'] = 'PREFILL_GRAPH_WARMUP'
+            save()
+            from tools.prefill_warmup import warmup
+            warmup(state['url'], r/'PREFILL_GRAPH_WARMUP.json')
         state['phase'] = 'READY'
         save()
         test_hint = ('通过集群router发请求和测试。' if state['pd_mode'] != 'null' else

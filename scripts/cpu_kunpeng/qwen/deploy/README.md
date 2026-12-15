@@ -19,7 +19,9 @@
 | `TL_ROOT` / `TVM_LIBRARY_PATH` / `TVM_IMPORT_PYTHON_PATH` | Kunpeng TileLang及其TVM路径，启用TileLang时需要 |
 | `PERF_TUNE` | 公共非root代理、驱动、大页和调频脚本目录 |
 | `PD_NODE_HOSTS` / `PD_ADVERTISE_HOSTS` | 已申请节点及可达IP，先P后D；工具不申请节点 |
-| `PD_SSH_OPTIONS` / `PD_IB_DEVICE` / `PD_NET_INTERFACE` | 可信SSH配置、RDMA设备和控制网卡 |
+| `PD_SSH_OPTIONS` / `PD_IB_DEVICE` / `PD_NET_INTERFACE` | SSH连接选项、RDMA设备和控制网卡 |
+
+PD 模式使用当前用户和已信任的计算节点主机密钥。启动前请确认各节点可用密钥非交互登录。
 
 该核表要求aarch64、608 CPU、TP16；DDR NUMA0–15每NUMA 38 CPU，HBW NUMA16–31。同为920F但NUMA/CPU编号不同，需要调整核表。还需准备RDMA设备、驱动、cmake、ldd、taskset、numactl及已授权的公共非root机制。
 
@@ -34,13 +36,13 @@
 | `TP_SIZE` / `PP_SIZE` / `NNODES` / `NODE_RANK` | 对应TP、PP和多节点参数 |
 | `ATTENTION_BACKEND` / `TOOL_CALL_PARSER` / `RANDOM_SEED` | 对应backend、parser、seed参数 |
 
-PD模式只填写 `PD_PREFILL_*` 和 `PD_DECODE_*` 的请求/KV容量；工具为各角色生成上表中的单节点参数。Router端口单独由 `PD_ROUTER_PORT` 配置。示例 `CONTEXT_LENGTH=262152` 包含256k输入输出总容量及8个内部MTP槽位，不表示256k输入再额外输出256k。
+PD模式只填写 `PD_PREFILL_*` 和 `PD_DECODE_*` 的请求/KV容量；工具为各角色生成上表中的单节点参数。Router端口单独由 `PD_ROUTER_PORT` 配置。示例 `CONTEXT_LENGTH=263168` 包含256k输入输出总容量及1024个额外槽位，不表示256k输入再额外输出256k。
 
 ### TileLang配套环境
 
 本次配套版本：
 
-- KuTACC：`kutacc_20261104_edfe1e8fa`。
+- KuTACC 需提供 `kutacc_prefill_kv_major_workspace_bytes` 和 `kutacc_prefill_kv_major_bf16`。若使用不支持 KV-major 的旧 SDK，请在所选配置中设置 `export SGLANG_KUNPENG_QWEN_PREFILL_KV_MAJOR=0` 和 `export KUTACC_FLASH_QUERY_ROWS=128` 并重新构建验证。
 - [KuPL](https://atomgit.com/kunpengcompute/kupl)：`sglang_830`分支，`07c66678448819faae8c06a8eaf66d32145d8926`，库版本1.26.2.0，含SLS映射重试/错误清理修复。
 - [Kunpeng TileLang](https://atomgit.com/mccllm/tilelang-kunpeng)：`sve_instruction_1116`分支，`efcb6418834a216f9fd0b59c1eef02ebcd4a150c`。
 - 毕昇：HPCKit 26.0.RC1。Python环境还需SGLang依赖，以及TileLang要求的Cython、ml_dtypes、tornado等依赖。
@@ -71,31 +73,31 @@ cmake --build "$TL_ROOT/build" --target tilelang_module --parallel 32
 
 ## 2. build → pack → start
 
+日常改动使用[增量构建与更新说明](INCREMENTAL.md)：固定源码和`BUILD_CACHE_DIR`，Python更新跳过CMake，C++只编受影响对象，新增部署用`run.sh update CONFIG --from OLD_DEPLOY_DIR`复用运行库及NUMA副本。配置参数调整直接重启原部署即可。
+
+
 ```bash
-SOURCE=/home/share/lidonghua/workspaces_inference/inference_work/qwen36_27b_bf16/sglang_20261125_upstream348_delivery
-DEPLOY=/home/share/lidonghua/workspaces_inference/inference_work/qwen36_27b_bf16/deployments/qwen38_upstream348_20261125_01
-TOOL="$SOURCE/scripts/cpu_kunpeng/qwen/deploy"
-CONFIG="$DEPLOY/config.sh"
-mkdir -p "$DEPLOY"
-cp "$TOOL/config.example.sh" "$CONFIG"
-# 核对路径、已申请节点、可信SSH配置、端口和容量。
+TOOL=/你的源码/scripts/cpu_kunpeng/qwen/deploy
+CONFIG=/你的配置/config.pd.sh  # 单节点改为config.single.sh
+mkdir -p "$(dirname "$CONFIG")"
+cp "$TOOL"/config.{paths,pd,single}.sh "$(dirname "$CONFIG")/"
+# 修改config.paths.sh中的环境路径，以及对应模式的节点、端口和容量。
 bash "$TOOL/run.sh" build "$CONFIG"
 bash "$TOOL/run.sh" pack  "$CONFIG"
-RUN="$DEPLOY/release/run.sh"
-bash "$RUN" plan   "$CONFIG"
-bash "$RUN" check  "$CONFIG"
-bash "$RUN" start  "$CONFIG"
+bash "$TOOL/run.sh" plan  "$CONFIG"
+bash "$TOOL/run.sh" check "$CONFIG"
+bash "$TOOL/run.sh" start "$CONFIG"
 ```
 
-- `build`：从源码编译sgl_kernel，输出 `DEPLOY_DIR/build`，记录 `KERNEL_BUILD.json`。
+- `build`：使用`BUILD_CACHE_DIR`持久CMake缓存增量编译；未配置时使用`DEPLOY_DIR/build`，记录`KERNEL_BUILD.json`。加`--full`显式clean-first。
 - `pack`：冻结应用、算子、工具和依赖记录到 `release`，生成16份rank私有NUMA镜像到 `numa_images`。输出为目录；不打包整套SDK或模型权重。
 - `plan`：仅展示拓扑和角色覆盖，不联网、不分配资源。
 - `check`：检查发布、SSH、依赖和网络，不等同整模验收。
 - `start`：使用已冻结发布启动；进入READY前进行真实预热。不自动重新编译或申请节点。
 
-另开终端执行 `bash "$RUN" status "$CONFIG"` 或 `bash "$RUN" stop "$CONFIG"`。Ctrl-C同样触发本次服务收尾；资源恢复确认后再释放调度作业。
+另开终端执行 `bash "$TOOL/run.sh" status "$CONFIG"` 或 `bash "$TOOL/run.sh" stop "$CONFIG"`。Ctrl-C同样触发本次服务收尾；资源恢复确认后再释放调度作业。
 
-修改Python/部署脚本后，在新DEPLOY_DIR中可将 `KERNEL_BUILD_RECEIPT` 指向旧构建记录并重新pack；原生算子编译输入变化则须重新build。已冻结release和NUMA镜像不原地覆盖。SDK版本变化也需重新build/pack。
+修改Python/部署脚本后，使用新DEPLOY_DIR执行`run.sh update CONFIG --from OLD_DEPLOY_DIR`；无需C++构建或整套NUMA重拷贝。C++/头文件变化交给持久CMake缓存增量构建，并只复制变化的原生库。旧release不原地覆盖；SDK/Python ABI/编译器变化需新缓存和完整pack。
 
 同一共享环境的多个节点可复用一份pack，各节点的进程、实例状态和日志独立。不同Python/SDK/系统ABI、绝对路径或NUMA布局，需要重新build/pack，不能只修改config后搬用旧NUMA镜像。
 
@@ -117,7 +119,7 @@ export PD_DECODE_SHARED_HBW_SHM_MIB=128
 | 主HBW预算 | 4000MiB | 4000MiB |
 | KuPL共享窗口 | 384MiB | 128MiB |
 | 私有HBW池 | 3616MiB | 3872MiB |
-| 最大请求 / KV token容量 | 32 / 524544 | 8 / 262720 |
+| 最大请求 / KV token容量 | 32 / 524544 | 8 / 358400 |
 | Target换入 / 双镜像 | 关闭 / 关闭 | 开启 / 开启 |
 | Prefill工作区HBW | 开启 | 关闭 |
 | Draft驻留 | 关闭 | 开启 |
@@ -157,3 +159,31 @@ bash "$RUN" prune "$CONFIG" --apply  # 清理已结束且收尾确认的旧日�
 ```
 
 当前活动、资源未确认恢复的实例不会清理；release、镜像、STATE/PLAN/配置和构建记录均保留。
+# Prefill长度分桶与启动预热
+
+精简配置默认将Prefill补齐到64、128、256、512、1024、2048、4096行。
+请求的真实长度、KV槽及GDN/卷积序列边界不变；padding行的KV槽为-1。
+混部实例及PD集群在READY前分别经过两轮逐桶请求：第一轮捕获Target和启用的Draft图，第二轮回放。
+预热结束通过原flush_cache接口释放请求缓存，保留图；记录为`PREFILL_GRAPH_WARMUP.json`。
+PD预热经真实Router和传输路径执行，各节点原有资源归属及清理流程不变。
+
+默认预热覆盖单请求，其他batch组合仍按自身签名单独捕获；默认40条图缓存不会被七个长度桶耗尽，
+但大量不同batch组合仍可能淘汰条目。设置`PREFILL_GRAPH_WARMUP_TOKENS=""`可跳过预热；
+如需回退精确长度行为，同时设置`SGLANG_KUNPENG_EXTEND_POWER_2_PADDING=0`。
+若服务只处理按 4096 整块切分的长输入，可在单节点或 PD 配置中写入
+`export PREFILL_GRAPH_WARMUP_TOKENS=4096`。也可写入升序子集，如 `1024,4096`。
+这只缩短 READY 前的预热流程。未覆盖的尾块、不同批次或其他签名可能在首个请求上捕获。
+回执中的 `unprimed_buckets` 会列出未主动预热的长度。默认仍预热全部长度。
+已有冻结部署包不会因开发源码更新而变化，需执行Python/工具增量更新后重启。
+
+## Qwen3.8 Prefill 的可选配置
+
+在构建部署包前按需设置。以下是单节点混部和 4P+1D 的实验参数，保留默认配置即可继续使用原调度。
+
+| 配置文件 | 实验设置 | 生效范围 |
+|---|---|---|
+| config.paths.sh | `export SGLANG_KUNPENG_QWEN_NATIVE_POINTWISE=1` | 为支持的布局启用原生复制、拼接、状态和逐元素运算。其余布局沿用兼容实现。 |
+| config.single.sh | `export SGLANG_KUNPENG_QWEN_INTERLEAVE_FIRST_DECODE=1` | 混部 PP1 在请求完成 Prefill 后为首轮 Decode 留一次调度机会。能缩短首两包间隔，需同时观察整批吞吐。 |
+| config.pd.sh | `export PD_PREFILL_LAYER_PARTITION=18,17,16,13` | 仅用于 64 层、四段 Prefill，每段 4 层 GQA。默认保留 19,16,16,13。 |
+
+长历史 GQA 的 16 行 KV 打包位于外部 KuTACC 库。以上环境变量不会更新该库。变更后需打包到新目录并重新启动服务。

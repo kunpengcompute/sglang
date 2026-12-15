@@ -963,7 +963,7 @@ def _setup_kupl_sdma_gqa_pages():
 
     # Separate Qwen opt-in operations; default/DeepSeek operations are unchanged.
     for name in (
-        "kupl_sdma_gqa_prepare_pages", "kupl_sdma_gqa_copy_pages",
+        "kupl_sdma_gqa_prepare_pages", "kupl_sdma_gqa_prepare_pages_cached", "kupl_sdma_gqa_copy_pages",
         "qwen_draft_reuse_prepare", "qwen_draft_reuse_commit",
         "qwen_draft_reuse_invalidate", "qwen_draft_reuse_prepare_v2",
         "qwen_draft_reuse_commit_v2",

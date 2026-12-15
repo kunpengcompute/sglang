@@ -36,6 +36,7 @@ class _GQAKVSwap:
     is_target: bool = False
     extra_pair: tuple = None  # optional (K,V,events,count), fixed for graph lifetime
     draft_reuse: object = None
+    page_cache: tuple = ()
 
 
 class QwenKVSwap:
@@ -55,12 +56,17 @@ class QwenKVSwap:
                 "layer_pairs,ranges,events]=%s",
                 id(state.owner), state.layers, state.stats.tolist(),
             )
+            if state.page_cache:
+                logger.info("GQA target page cache [calls,compared_prefix_rows,"
+                            "converted_prefix_rows,hits,rebuilds,tail_rows,"
+                            "inactive_invalidations,pages]=%s",
+                            state.page_cache[-1].tolist())
 
     @staticmethod
     def _source_signature(tensors):
         return tuple((t.data_ptr(), tuple(t.shape), t.dtype) for t in tensors)
 
-    def register_gqa_kv_pool(self, owner, layer_ids, *, is_target=False) -> None:
+    def register_gqa_kv_pool(self, owner, layer_ids, *, is_target=False, request_table=None) -> None:
         """Allocate one full K/V mirror per Qwen pool before graph planning.
 
         No compaction: slot/page indices retain their DDR meaning. Runtime
@@ -118,8 +124,12 @@ class QwenKVSwap:
         # for arbitrary noncontiguous request slots, not just dense C1 tables.
         pending = 2 * page_count * ((page_rows * row_bytes + chunk_bytes - 1) // chunk_bytes)
         capacity = self.manager._kv_swap_in_event_tensor.numel()
-        if pending > capacity:
-            raise ValueError(f"GQA K/V mirror requires {pending} events, capacity {capacity}")
+        simultaneous_pending = pending * (2 if double else 1)
+        if simultaneous_pending > capacity:
+            raise ValueError(
+                f"GQA K/V mirrors require {simultaneous_pending} simultaneous events, "
+                f"capacity {capacity}"
+            )
         required = key.nbytes + value.nbytes
         pool = self.manager._hbw_pool
         pool.sweep()
@@ -155,6 +165,15 @@ class QwenKVSwap:
             self._source_signature(keys + values), bool(is_target),
             pairs[1] if double else None,
         )
+        if is_target:
+            # Keep a validated physical-page prefix, not resident KV contents.
+            # Native replay checks the saved mapping bytes before reusing it.
+            state.page_cache = (
+                torch.empty_like(request_table),
+                torch.zeros((request_table.shape[0], page_count), dtype=torch.int32),
+                torch.full((request_table.shape[0],), -1, dtype=torch.int64),
+                torch.zeros(8, dtype=torch.int64),
+            )
         self.pools[id(owner)] = state
         logger.info("GQA SDMA dynamic-page mirror owner=%x layers=%s K=%s V=%s "
                     "staging_bytes=%d maximum_bytes_per_forward=%d maximum_events_per_layer=%d "
@@ -210,6 +229,7 @@ class QwenKVSwap:
         return (
             self._gqa_pair(state, 0) + (state.extra_pair or ())
             + (state.pages, state.stats)
+            + state.page_cache
             + (state.draft_reuse.fixed_tensors() if state.draft_reuse is not None else ())
         )
 
@@ -233,9 +253,14 @@ class QwenKVSwap:
                 self._gqa_drain(state)
             reuse = state.draft_reuse
             if reuse is None:
-                ops.kupl_sdma_gqa_prepare_pages(
-                    table, requests, lengths, state.pages, state.stats,
-                    state.keys[0].shape[0], state.page_rows)
+                if state.page_cache:
+                    ops.kupl_sdma_gqa_prepare_pages_cached(
+                        table, requests, lengths, state.pages, state.stats,
+                        *state.page_cache, state.keys[0].shape[0], state.page_rows, 8)
+                else:
+                    ops.kupl_sdma_gqa_prepare_pages(
+                        table, requests, lengths, state.pages, state.stats,
+                        state.keys[0].shape[0], state.page_rows)
             else:
                 self._gqa_drain(state)
                 prepare = ops.qwen_draft_reuse_prepare_v2 if reuse.v2 else ops.qwen_draft_reuse_prepare
@@ -266,9 +291,10 @@ class QwenKVSwap:
     def prefetch_gqa_kv_before_attention(self, owner, layer_id):
         state = self.pools[id(owner)]
         if state.extra_pair is not None:
-            position = state.layers.index(layer_id) + 1
-            if position < len(state.layers):
-                self._gqa_swap_in(state, position)
+            # Bootstrap the other bank once. Later layers were submitted after
+            # the preceding attention finished reading their destination bank.
+            if state.layers.index(layer_id) == 0 and len(state.layers) > 1:
+                self._gqa_swap_in(state, 1)
 
     def swap_next_gqa_kv(self, owner, layer_id) -> None:
         state = self.pools[id(owner)]
@@ -276,6 +302,10 @@ class QwenKVSwap:
         if state.extra_pair is not None:
             if position == len(state.layers):
                 self._gqa_drain(state)
+            elif position + 1 < len(state.layers):
+                # All query waves have returned: the current bank can hold the
+                # next-but-one GQA layer while the other bank remains pending.
+                self._gqa_swap_in(state, position + 1)
         elif position < len(state.layers):
             self._gqa_swap_in(state, position)
 

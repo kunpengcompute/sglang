@@ -31,14 +31,8 @@ def gating(A_log, a, b, dt_bias, beta=1., threshold=20.):
 
 @lru_cache(maxsize=1)
 def _shared_flash_workspace(max_length, chunk, heads, dim):
-    br, bc = torch.ops.sgl_kernel.get_flash_attention_block_kunpeng()
-    threads = torch.ops.sgl_kernel.get_flash_attention_thread_num()
+    br, _ = torch.ops.sgl_kernel.get_flash_attention_block_kunpeng()
     capacity = (max_length + 1023) // 1024 * 1024
-    sizes = (
-        [threads * br * dim * 2, threads * bc * br * 4]
-        + [threads * br * dim * 4] * 2
-        + [threads * br * 4] * 4
-    )
     use_hbm = os.environ.get("SGLANG_KUNPENG_QWEN_PREFILL_WORKSPACE_HBM", "0") == "1"
     small_hbm = use_hbm or os.environ.get(
         "SGLANG_KUNPENG_QWEN_PREFILL_SMALL_WORKSPACE_HBM", "0"
@@ -53,7 +47,8 @@ def _shared_flash_workspace(max_length, chunk, heads, dim):
         allocate_small if use_hbm
         else lambda shape, dtype: torch.empty(shape, dtype=dtype)
     )
-    scratch = allocate_small((sum((n + 63) // 64 * 64 for n in sizes),), torch.uint8)
+    scratch_bytes = torch.ops.sgl_kernel.qwen_prefill_workspace_bytes(chunk, heads, dim)
+    scratch = allocate_small((scratch_bytes,), torch.uint8)
     q = allocate_small((chunk + br, heads, dim), torch.bfloat16)
     packed_k = allocate_packed((capacity, heads, dim), torch.bfloat16)
     packed_v = allocate_packed((capacity, heads, dim), torch.bfloat16)
