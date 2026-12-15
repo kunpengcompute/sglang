@@ -814,6 +814,8 @@ class SchedulerOutputProcessorMixin:
                 # same inputs, so it equals the last rank's in-kernel
                 # decision by construction.
                 req.output_ids.extend(toks)
+                if req.require_reasoning and think_end_id is not None:
+                    req.update_reasoning_tokens(toks, think_end_id)
                 if verdict[0][i]:
                     reason = verdict[1][i]
                     if reason == 0:
@@ -912,7 +914,7 @@ class SchedulerOutputProcessorMixin:
         rank's in-kernel verdict.
 
         The guard mirrors the last rank's `EagleVerifyInput.verify()` fused
-        dispatch (920F, no grammar / reasoning / stop-strs / stop-regex) so
+        dispatch (920F, no grammar / stop-strs / stop-regex) so
         both ranks always land on the same finish-semantics implementation:
         whenever the last rank runs the fused kernel, the replicas run this
         replica kernel; whenever it falls back to the official verify, the
@@ -921,9 +923,9 @@ class SchedulerOutputProcessorMixin:
         - grammar: the replica path never advances `grammar.accept_token`
           (an external state machine fed per token, interleaved with the
           finish break) — must fall back to the per-token Python path.
-        - reasoning: `update_reasoning_tokens` is per-token statistics only
-          (not a finish condition; the count is only surfaced through the
-          first rank's usage report), kept conservative here.
+        - reasoning: token statistics are updated in the replica's Python
+          shell (same as the last rank's `_verify_kunpeng`); it is not a
+          finish condition.
         - stop_strs / stop_regex_strs: `check_finish_token` has no
           string-level finish (it needs a tokenizer.decode of the output
           tail, which cannot run in the kernel and would interleave with
@@ -942,7 +944,6 @@ class SchedulerOutputProcessorMixin:
         if (
             not is_cpu_920f()
             or any(r.grammar is not None for r in reqs)
-            or any(r.require_reasoning for r in reqs)
             or any(
                 r.sampling_params.stop_strs or r.sampling_params.stop_regex_strs
                 for r in reqs
