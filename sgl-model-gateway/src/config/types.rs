@@ -34,6 +34,39 @@ pub struct RouterConfig {
     pub queue_timeout_secs: u64,
     /// If not set, defaults to max_concurrent_requests
     pub rate_limit_tokens_per_second: Option<i32>,
+    /// Per-worker concurrency limits keyed by worker base URL (exact match).
+    ///
+    /// Unlike `max_concurrent_requests` (a single global cap shared by all
+    /// workers), this lets one worker be throttled while others stay
+    /// unrestricted. Workers not listed here are unlimited. Enforcement is at
+    /// routing time: a worker at its limit is skipped in favor of another idle
+    /// worker; when every candidate is at its limit the router waits (bounded
+    /// by `queue_timeout_secs`) for a slot to free up.
+    #[serde(default)]
+    pub worker_concurrency_limits: HashMap<String, usize>,
+    /// Per-worker in-flight prompt-token limits keyed by worker base URL
+    /// (exact match).
+    ///
+    /// Independent of `worker_concurrency_limits`; a request is admitted only
+    /// when both dimensions allow it. For a listed worker, the sum of prompt
+    /// tokens of its in-flight requests may not exceed the limit. Prompt tokens
+    /// are counted with the gateway tokenizer (`--model-path` /
+    /// `--tokenizer-path`). Requests whose prompt cost cannot be determined,
+    /// and requests larger than the limit, are rejected. Workers not listed
+    /// here are unlimited unless automatic PP prefill limiting is enabled.
+    #[serde(default)]
+    pub worker_token_limits: HashMap<String, usize>,
+    /// Automatically limit in-flight prompt tokens on prefill workers whose
+    /// reported pipeline-parallel size is greater than one.
+    ///
+    /// The effective limit is the worker's reported
+    /// `max_total_num_tokens` (the actual L1 KV capacity), unless an explicit
+    /// `worker_token_limits` entry exists for its URL. Decode workers are not
+    /// limited by this option. Requires the model tokenizer for prompt-token
+    /// accounting; requests whose prompt cost cannot be determined are
+    /// rejected while token limiting is active.
+    #[serde(default)]
+    pub worker_pp_prefill_token_limit: bool,
     pub cors_allowed_origins: Vec<String>,
     pub retry: RetryConfig,
     pub circuit_breaker: CircuitBreakerConfig,
@@ -507,6 +540,9 @@ impl Default for RouterConfig {
             queue_size: 100,
             queue_timeout_secs: 60,
             rate_limit_tokens_per_second: None,
+            worker_concurrency_limits: HashMap::new(),
+            worker_token_limits: HashMap::new(),
+            worker_pp_prefill_token_limit: false,
             cors_allowed_origins: vec![],
             retry: RetryConfig::default(),
             circuit_breaker: CircuitBreakerConfig::default(),
@@ -599,6 +635,7 @@ impl RouterConfig {
     pub fn is_igw_mode(&self) -> bool {
         self.enable_igw
     }
+
 }
 
 #[cfg(test)]

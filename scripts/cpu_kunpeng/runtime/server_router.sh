@@ -48,7 +48,7 @@ SPECIFIC_ARGS=(
     --pd-disaggregation
     --policy cache_aware
     --health-check-interval-secs 10000
-    --queue-timeout-secs 10000
+    --queue-timeout-secs "${ROUTER_QUEUE_TIMEOUT_SECS:-10000}"
     --request-timeout-secs 10000
     --health-check-timeout-secs 10000
     --host "$IP"
@@ -144,6 +144,31 @@ if [[ -n "${ROUTER_PREFILL_POLICY:-}" ]]; then
         fi
     fi
 fi
+
+# Optional per-worker concurrency limits, space-separated URL=LIMIT entries
+# (disabled when empty). Throttles only the listed workers.
+if [[ -n "${ROUTER_WORKER_CONCURRENCY_LIMITS:-}" ]]; then
+    for entry in $ROUTER_WORKER_CONCURRENCY_LIMITS; do
+        SPECIFIC_ARGS+=(--worker-concurrency-limit "$entry")
+    done
+fi
+
+# Optional per-worker in-flight prompt-token limits, space-separated
+# URL=LIMIT entries (disabled when empty). Requires --model-path so the
+# gateway can tokenize prompts locally.
+if [[ -n "${ROUTER_WORKER_TOKEN_LIMITS:-}" ]]; then
+    for entry in $ROUTER_WORKER_TOKEN_LIMITS; do
+        SPECIFIC_ARGS+=(--worker-token-limit "$entry")
+    done
+fi
+
+# Automatically limit in-flight prompt tokens on PP > 1 prefill workers using
+# the max_total_num_tokens reported by SGLang. Default off.
+case "${ROUTER_WORKER_PP_PREFILL_TOKEN_LIMIT:-0}" in
+    1|true|TRUE|yes|YES)
+        SPECIFIC_ARGS+=(--worker-pp-prefill-token-limit)
+        ;;
+esac
 
 # Launch sgl-model-gateway (Rust router) ----
 echo "Launching PD disaggregation router..."

@@ -69,6 +69,37 @@ export ROUTER_BUCKET_ADJUST_INTERVAL_SECS=5
 export ROUTER_PREFILL_SHORT_COUNT=0
 export ROUTER_PREFILL_LENGTH_THRESHOLD=4096
 
+# Max seconds a request may wait for capacity from a per-worker limit.
+# On timeout the gateway returns HTTP 408.
+export ROUTER_QUEUE_TIMEOUT_SECS="${ROUTER_QUEUE_TIMEOUT_SECS:-10000}"
+
+# Per-worker in-flight request limits (space-separated URL=LIMIT entries).
+# Only listed workers are capped; unlisted workers stay unlimited, so you can
+# throttle a single worker while another runs unrestricted. At routing time a
+# worker already at its limit is skipped in favor of another idle worker; if
+# every candidate is at its limit the request waits (up to
+# ROUTER_QUEUE_TIMEOUT_SECS), then returns HTTP 408.
+#   Example: "http://10.0.0.1:8000=2 http://10.0.0.2:8000=4"
+#   Empty = disabled (all workers unlimited).
+export ROUTER_WORKER_CONCURRENCY_LIMITS="${ROUTER_WORKER_CONCURRENCY_LIMITS:-}"
+
+# Per-worker in-flight prompt-token limits (space-separated URL=LIMIT entries).
+# The gateway counts prompt tokens locally, so this requires a tokenizer path
+# (--model-path) when the token limit is enabled. Requests can run concurrently
+# while their combined prompt tokens stay below the worker's limit; a request
+# larger than the limit, or a prompt whose token count cannot be determined,
+# is rejected instead of being admitted.
+#   Example: "http://10.0.0.1:8000=32768 http://10.0.0.2:8000=16384"
+#   Empty = disabled (no prompt-token limit).
+export ROUTER_WORKER_TOKEN_LIMITS="${ROUTER_WORKER_TOKEN_LIMITS:-}"
+
+# Automatically cap in-flight prompt tokens on prefill workers with PP > 1.
+# The gateway limits each such worker by the max_total_num_tokens reported by
+# SGLang (actual L1 KV capacity); decode workers are not limited. An explicit
+# ROUTER_WORKER_TOKEN_LIMITS entry for the same URL takes precedence.
+#   1/true = enabled, 0/false/empty = disabled (default).
+export ROUTER_WORKER_PP_PREFILL_TOKEN_LIMIT="${ROUTER_WORKER_PP_PREFILL_TOKEN_LIMIT:-0}"
+
 # Paths
 LOG_BASE_DIR="/path-to-logs"
 CONDA_ENV_NAME="my_env"

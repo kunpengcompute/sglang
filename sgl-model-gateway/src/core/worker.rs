@@ -180,6 +180,23 @@ pub trait Worker: Send + Sync + fmt::Debug {
     /// Reset the load counter to 0 (for sync/recovery)
     fn reset_load(&self) {}
 
+    /// Get the total number of prompt tokens currently in flight to this worker
+    fn token_load(&self) -> usize;
+
+    /// Add `tokens` to the in-flight prompt-token counter
+    fn add_tokens(&self, tokens: usize);
+
+    /// Subtract `tokens` from the in-flight prompt-token counter
+    fn sub_tokens(&self, tokens: usize);
+
+    /// Atomically reserve `tokens` if the resulting in-flight total stays
+    /// within `limit`.
+    ///
+    /// Unlike [`Self::add_tokens`], this never lets concurrent admissions
+    /// overshoot the configured limit. An individual request larger than the
+    /// limit is rejected even when the worker is otherwise idle.
+    fn try_reserve_tokens(&self, tokens: usize, limit: usize) -> bool;
+
     /// Get the worker routing key load tracker
     fn worker_routing_key_load(&self) -> &WorkerRoutingKeyLoad;
 
@@ -620,6 +637,9 @@ impl WorkerMetadata {
 pub struct BasicWorker {
     pub metadata: WorkerMetadata,
     pub load_counter: Arc<AtomicUsize>,
+    /// Sum of prompt tokens of the requests currently in flight to this worker.
+    /// Maintained by `WorkerTokenGuard`, which pairs with `load_counter`.
+    pub token_counter: Arc<AtomicUsize>,
     pub worker_routing_key_load: Arc<WorkerRoutingKeyLoad>,
     pub processed_counter: Arc<AtomicUsize>,
     pub healthy: Arc<AtomicBool>,
@@ -776,8 +796,49 @@ impl Worker for BasicWorker {
         self.update_running_requests_metrics();
     }
 
+    fn token_load(&self) -> usize {
+        self.token_counter.load(Ordering::Relaxed)
+    }
+
+    fn add_tokens(&self, tokens: usize) {
+        if tokens == 0 {
+            return;
+        }
+        self.token_counter.fetch_add(tokens, Ordering::Relaxed);
+    }
+
+    fn sub_tokens(&self, tokens: usize) {
+        if tokens == 0 {
+            return;
+        }
+        if self
+            .token_counter
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+                current.checked_sub(tokens)
+            })
+            .is_err()
+        {
+            tracing::warn!(
+                worker_url = %self.metadata.url,
+                tokens,
+                "Attempted to release more in-flight tokens than tracked"
+            );
+        }
+    }
+
+    fn try_reserve_tokens(&self, tokens: usize, limit: usize) -> bool {
+        self.token_counter
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                current
+                    .checked_add(tokens)
+                    .filter(|next| *next <= limit)
+            })
+            .is_ok()
+    }
+
     fn reset_load(&self) {
         self.load_counter.store(0, Ordering::Relaxed);
+        self.token_counter.store(0, Ordering::Relaxed);
         self.update_running_requests_metrics();
     }
 
@@ -1029,6 +1090,22 @@ impl Worker for DPAwareWorker {
         self.base_worker.reset_load();
     }
 
+    fn token_load(&self) -> usize {
+        self.base_worker.token_load()
+    }
+
+    fn add_tokens(&self, tokens: usize) {
+        self.base_worker.add_tokens(tokens);
+    }
+
+    fn sub_tokens(&self, tokens: usize) {
+        self.base_worker.sub_tokens(tokens);
+    }
+
+    fn try_reserve_tokens(&self, tokens: usize, limit: usize) -> bool {
+        self.base_worker.try_reserve_tokens(tokens, limit)
+    }
+
     fn worker_routing_key_load(&self) -> &WorkerRoutingKeyLoad {
         self.base_worker.worker_routing_key_load()
     }
@@ -1136,6 +1213,49 @@ impl Drop for WorkerLoadGuard {
         if let Some(ref key) = self.routing_key {
             self.worker.worker_routing_key_load().decrement(key);
         }
+    }
+}
+
+/// RAII guard for per-worker in-flight prompt-token accounting.
+///
+/// Mirrors [`WorkerLoadGuard`]: token cost is added when the request is
+/// dispatched and released on drop. For streaming responses attach it to the
+/// response body (together with the load guard) so tokens are released when
+/// the stream ends or the client disconnects.
+pub struct WorkerTokenGuard {
+    worker: Arc<dyn Worker>,
+    tokens: usize,
+}
+
+impl fmt::Debug for WorkerTokenGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkerTokenGuard")
+            .field("worker_url", &self.worker.url())
+            .field("tokens", &self.tokens)
+            .finish()
+    }
+}
+
+impl WorkerTokenGuard {
+    pub fn new(worker: Arc<dyn Worker>, tokens: usize) -> Self {
+        worker.add_tokens(tokens);
+        Self { worker, tokens }
+    }
+
+    /// Reserve `tokens` without allowing concurrent requests to exceed
+    /// `limit`; returns `None` when the reservation would overflow it.
+    pub fn try_reserve(worker: Arc<dyn Worker>, tokens: usize, limit: usize) -> Option<Self> {
+        if worker.try_reserve_tokens(tokens, limit) {
+            Some(Self { worker, tokens })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for WorkerTokenGuard {
+    fn drop(&mut self) {
+        self.worker.sub_tokens(self.tokens);
     }
 }
 

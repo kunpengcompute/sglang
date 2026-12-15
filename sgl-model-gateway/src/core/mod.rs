@@ -23,6 +23,7 @@ pub mod steps;
 pub mod token_bucket;
 pub mod worker;
 pub mod worker_builder;
+pub mod worker_limiter;
 pub mod worker_manager;
 pub mod worker_registry;
 pub mod worker_service;
@@ -35,9 +36,13 @@ pub use model_card::{ModelCard, ProviderType};
 pub use retry::{is_retryable_status, RetryExecutor};
 pub use worker::{
     AttachedBody, BasicWorker, ConnectionMode, HealthConfig, RuntimeType, Worker, WorkerLoadGuard,
-    WorkerType,
+    WorkerTokenGuard, WorkerType,
 };
 pub use worker_builder::{BasicWorkerBuilder, DPAwareWorkerBuilder};
+pub use worker_limiter::{
+    wait_for_capacity, WorkerCapacityError, WorkerConcurrencyLimiter, WORKER_LIMIT_TIMEOUT_MESSAGE,
+    WORKER_REQUEST_TOO_LARGE_MESSAGE, WORKER_WAIT_POLL_INTERVAL,
+};
 pub use worker_manager::{LoadMonitor, WorkerManager};
 pub use worker_registry::{HashRing, WorkerRegistry};
 pub use worker_service::WorkerService;

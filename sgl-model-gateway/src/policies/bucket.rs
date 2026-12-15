@@ -705,6 +705,8 @@ mod tests {
             balance_abs_threshold: 32,
             balance_rel_threshold: 1.0001,
             bucket_adjust_interval_secs: 10,
+            short_count: 0,
+            length_threshold: 4096,
         };
         let policy = BucketPolicy::with_config(config);
         let prefill_workers: Vec<Arc<dyn Worker>> = vec![
@@ -937,6 +939,8 @@ mod tests {
             balance_abs_threshold: 300,
             balance_rel_threshold: 1.0001,
             bucket_adjust_interval_secs: 3,
+            short_count: 0,
+            length_threshold: 4096,
         };
         let policy = BucketPolicy::with_config(config);
         let prefill_workers: Vec<Arc<dyn Worker>> = vec![
@@ -1167,6 +1171,8 @@ mod tests {
             balance_abs_threshold: 300,
             balance_rel_threshold: 1.0001,
             bucket_adjust_interval_secs: 3,
+            short_count: 0,
+            length_threshold: 4096,
         };
         let policy = BucketPolicy::with_config(config);
         let prefill_workers: Vec<Arc<dyn Worker>> = vec![
@@ -1292,6 +1298,8 @@ mod tests {
             balance_abs_threshold: 300,
             balance_rel_threshold: 1.0001,
             bucket_adjust_interval_secs: 3,
+            short_count: 0,
+            length_threshold: 4096,
         };
         let policy = BucketPolicy::with_config(config);
         let prefill_workers: Vec<Arc<dyn Worker>> = vec![

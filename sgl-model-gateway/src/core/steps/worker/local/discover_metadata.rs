@@ -7,7 +7,7 @@ use once_cell::sync::Lazy;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use wfaas::{StepExecutor, StepResult, WorkflowContext, WorkflowError, WorkflowResult};
 
 use super::strip_protocol;
@@ -32,11 +32,14 @@ pub struct ServerInfo {
     pub model_path: Option<String>,
     pub served_model_name: Option<String>,
     pub tp_size: Option<usize>,
+    pub pp_size: Option<usize>,
     pub dp_size: Option<usize>,
     pub load_balance_method: Option<String>,
     pub disaggregation_mode: Option<String>,
     pub version: Option<String>,
     pub max_batch_size: Option<usize>,
+    /// Actual L1 KV capacity of the running scheduler.
+    pub max_total_num_tokens: Option<usize>,
     pub max_total_tokens: Option<usize>,
     pub max_prefill_tokens: Option<usize>,
     pub max_running_requests: Option<usize>,
@@ -253,6 +256,15 @@ impl StepExecutor<LocalWorkerWorkflowData> for DiscoverMetadataStep {
                     if let Some(tp_size) = server_info.tp_size {
                         labels.insert("tp_size".to_string(), tp_size.to_string());
                     }
+                    if let Some(pp_size) = server_info.pp_size {
+                        labels.insert("pp_size".to_string(), pp_size.to_string());
+                    }
+                    if let Some(max_total_num_tokens) = server_info.max_total_num_tokens {
+                        labels.insert(
+                            "max_total_num_tokens".to_string(),
+                            max_total_num_tokens.to_string(),
+                        );
+                    }
                     if let Some(dp_size) = server_info.dp_size {
                         labels.insert("dp_size".to_string(), dp_size.to_string());
                     }
@@ -298,6 +310,17 @@ impl StepExecutor<LocalWorkerWorkflowData> for DiscoverMetadataStep {
         });
 
         let url = config.url.clone();
+        if let (Some(pp_size), Some(max_tokens)) = (
+            discovered_labels.get("pp_size"),
+            discovered_labels.get("max_total_num_tokens"),
+        ) {
+            info!(
+                worker = %url,
+                pp_size = %pp_size,
+                max_total_num_tokens = %max_tokens,
+                "Discovered worker PP/capacity metadata"
+            );
+        }
         debug!(
             "Discovered {} metadata labels for {}",
             discovered_labels.len(),
