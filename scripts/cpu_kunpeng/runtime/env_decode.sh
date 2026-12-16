@@ -79,6 +79,21 @@ export SGLANG_KUNPENG_DECODE_SHM_SIZE_MB="${SGLANG_KUNPENG_DECODE_SHM_SIZE_MB:-1
 export SGLANG_KUNPENG_HBW_RESIDENT_EXPERT_WEIGHTS=1
 
 # ------------------------------------------------------------
+# DSA index-K storage: decode defaults to the private 1/8 NUMA-local
+# shards (each rank scans only its own shard; the distributed radix
+# selection merges the global top-k) with the index-K swap-in on. The
+# cross-rank CP path stays opt-in (INDEX_K_CP=1 plus a shared
+# SGLANG_KUNPENG_INDEXER_SHARE_GROUP segment). Hard overrides over
+# env_base's 0s (same style as HBW_RESIDENT_EXPERT_WEIGHTS above);
+# the user env files sourced below may still override these.
+# Requires an 8-rank intra-node attention-TP group; prefill must NOT
+# enable slice (its scoring needs the global slot space).
+# ------------------------------------------------------------
+export SGLANG_KUNPENG_SWAP_INDEX_K_IN=1
+export SGLANG_KUNPENG_INDEXER_SLICE_GROUP=8
+export SGLANG_KUNPENG_INDEX_K_CP=0
+
+# ------------------------------------------------------------
 # Decode role defaults
 # ------------------------------------------------------------
 # Equivalent to MAX_SEQ_NUM / PP_SIZE in DeepSeek-V3-Sample (max_seq_num_per_mb):

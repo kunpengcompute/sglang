@@ -590,9 +590,9 @@ class ModelRunnerKVCacheMixin:
                 # cannot hide its whole-pool DDR->HBM DMA under shared-layer
                 # compute. Keep that leading run in DDR (direct read/write)
                 # and start the swap at the 4th indexer (the first full layer
-                # after a shared gap). Derived from the model config, so no
-                # extra switch is needed: models without a shared gap (or with
-                # a single leading full indexer) keep legacy behaviour.
+                # after a shared gap). Derived from the model config: models
+                # without a shared gap (or with a single leading full indexer)
+                # keep legacy behaviour.
                 # With block-wise index-K swap these layers must keep the
                 # ORIGINAL DDR indexer block table; only the swapped layers
                 # use the compacted remapped one (see nsa_indexer.py and
@@ -601,29 +601,20 @@ class ModelRunnerKVCacheMixin:
                     leading_count = leading_full_indexer_layers(
                         self.model_config.hf_config
                     )
-                    # The direct-DDR run is the leading run plus the NEXT full
-                    # indexer (GLM-5.3: 0/1/2 + 6): that moves the first
-                    # swap-in stall off the forward head and defers both first
-                    # copies past the run. Degenerate models (no leading run)
-                    # keep their legacy all-swap behaviour rather than silently
-                    # turning layer 0 into a direct layer.
-                    extra_count = 1 if leading_count > 0 else 0
+                    # The direct-DDR run is exactly the leading run (GLM-5.3:
+                    # 0/1/2). Degenerate models (no leading run) keep their
+                    # legacy all-swap behaviour rather than silently turning
+                    # layer 0 into a direct layer.
                     leading_ids = leading_indexer_layer_ids(
                         self.model_config.hf_config, leading_count
                     )
-                    direct_ids = leading_indexer_layer_ids(
-                        self.model_config.hf_config,
-                        leading_count + extra_count,
-                    )
-                    kunpeng_kwargs["index_k_direct_layers"] = direct_ids
+                    kunpeng_kwargs["index_k_direct_layers"] = leading_ids
                     kunpeng_kwargs["index_k_leading_direct_layers"] = leading_ids
                     logger.info(
                         "Kunpeng index-K swap: direct-DDR layers %s "
-                        "(leading run %s + extra %d); swap starts at the next "
+                        "(the leading run); swap starts at the next "
                         "full indexer",
-                        sorted(direct_ids),
                         sorted(leading_ids),
-                        extra_count,
                     )
 
                 # --- shared pools (920F GLM-5) ---------------------------

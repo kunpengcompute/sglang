@@ -214,9 +214,8 @@ export SGLANG_KUNPENG_SWAP_KV_BLOCKWISE=0
 export SGLANG_KUNPENG_SWAP_MAX_KV_BLOCKS=512
 export SGLANG_KUNPENG_SWAP_INDEX_K_IN=0
 # Direct-DDR FULL indexers: the config-derived leading run (GLM-5.3: layers
-# 0/1/2) plus the NEXT full indexer (GLM-5.3: layer 6) always stay in DDR, and
-# the first two index-K copies are deferred past that run so no DDR->HBM DMA
-# competes with the direct layers' DDR reads at the forward head.
+# 0/1/2) stays in DDR; the swap starts at the next full indexer after the
+# run (GLM-5.3: layer 6).
 # Cross-rank CP index-K: shard the block space across the group, SDMA only
 # each rank's own 1/group_size into the KuPL SHM window, then gather the local
 # request's blocks from peer shards into a local contiguous buffer with plain
@@ -224,10 +223,11 @@ export SGLANG_KUNPENG_SWAP_INDEX_K_IN=0
 # unchanged: the shard copy is issued two layers ahead (async) and the gather
 # runs at the layer's swap-in wait, so only the gather stays on the critical
 # path; this step's new tokens are patched into the gathered window afterwards.
-# CP has no on-switch: it follows SWAP_INDEX_K_IN=1 plus
-# SGLANG_KUNPENG_INDEXER_SHARE_GROUP in {8, 16}, because it only pays off when
-# the index-K segment is shared (NUMA interleaved) across at least one socket.
-# Export SGLANG_KUNPENG_INDEX_K_CP=0 to force the legacy whole-layer swap.
+# CP is opt-in: the registry default here is 0, and =1 additionally requires
+# SWAP_INDEX_K_IN=1 plus SGLANG_KUNPENG_INDEXER_SHARE_GROUP in {8, 16},
+# because it only pays off when the index-K segment is shared (NUMA
+# interleaved) -- and the remote traffic that sharing brings is exactly what
+# the private sharding (SLICE_GROUP) path avoids.
 # Works with bf16 and with SGLANG_KUNPENG_INDEXER_K_FP8=1: an fp8 pool also
 # shards and gathers its 1 B/token ue8m0 scale row so codes and scale share one
 # compacted page table. CP and SWAP_INDEX_K_BLOCKWISE are mutually exclusive

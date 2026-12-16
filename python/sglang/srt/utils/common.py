@@ -320,11 +320,12 @@ def is_kunpeng_swap_index_k_blockwise() -> bool:
 def is_kunpeng_index_k_cp() -> bool:
     """Whether the DSA index-K cache uses the cross-rank shard + gather path.
 
-    CP has no on-switch: it only pays off when the index-K segment is shared
-    (and therefore NUMA interleaved) across at least one socket, so it follows
+    CP is opt-in (``SGLANG_KUNPENG_INDEX_K_CP=1``) and additionally requires
     the index-K swap switch plus ``SGLANG_KUNPENG_INDEXER_SHARE_GROUP`` in
-    {8, 16}. ``SGLANG_KUNPENG_INDEX_K_CP=false`` is the kill switch that forces
-    the legacy whole-layer swap.
+    {8, 16}, because it only pays off when the index-K segment is shared
+    (and therefore NUMA interleaved) across at least one socket. The default
+    (off) keeps the legacy whole-layer / block-wise swap, or the private
+    sharding of ``SGLANG_KUNPENG_INDEXER_SLICE_GROUP`` when that is on.
     """
     if not is_kunpeng_swap_index_k_in():
         return False
