@@ -98,7 +98,7 @@ export ROUTER_WORKER_TOKEN_LIMITS="${ROUTER_WORKER_TOKEN_LIMITS:-}"
 # SGLang (actual L1 KV capacity); decode workers are not limited. An explicit
 # ROUTER_WORKER_TOKEN_LIMITS entry for the same URL takes precedence.
 #   1/true = enabled, 0/false/empty = disabled (default).
-export ROUTER_WORKER_PP_PREFILL_TOKEN_LIMIT="${ROUTER_WORKER_PP_PREFILL_TOKEN_LIMIT:-0}"
+export ROUTER_WORKER_PP_PREFILL_TOKEN_LIMIT="${ROUTER_WORKER_PP_PREFILL_TOKEN_LIMIT:-1}"
 
 # Paths
 LOG_BASE_DIR="/path-to-logs"
