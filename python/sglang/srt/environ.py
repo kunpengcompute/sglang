@@ -692,13 +692,14 @@ class Envs:
     # the intra-node index-K group, SDMA only each rank's own 1/group_size
     # shard into the on-package SHM window, then gather the local request's
     # blocks from the peer shards into a local contiguous buffer with a plain
-    # memcpy kernel (NOT SDMA). There is no on-switch: CP only pays off when
-    # the index-K segment is shared (NUMA interleaved) across at least one
-    # socket, so it follows SGLANG_KUNPENG_SWAP_INDEX_K_IN=1 plus
-    # SGLANG_KUNPENG_INDEXER_SHARE_GROUP in {8, 16}. This variable is the kill
-    # switch only: the default leaves CP to those two conditions, and setting it
-    # to false / 0 forces the legacy whole-layer swap.
-    SGLANG_KUNPENG_INDEX_K_CP = EnvBool(True)
+    # memcpy kernel (NOT SDMA). Opt-in: requires SGLANG_KUNPENG_SWAP_INDEX_K_IN=1
+    # plus SGLANG_KUNPENG_INDEXER_SHARE_GROUP in {8, 16}. Default off -- the
+    # shared (MPOL_INTERLEAVE) segment makes the direct-layer scoring and the
+    # shard-copy source (group-1)/group remote, and on the 128k decode
+    # benchmarks that remote traffic cost more than the gather hop saved; the
+    # privately sharded pool (SGLANG_KUNPENG_INDEXER_SLICE_GROUP=8) is the
+    # default decode path instead.
+    SGLANG_KUNPENG_INDEX_K_CP = EnvBool(False)
     # Owner-only DDR write for CP-swapped layers: each rank writes only the
     # global blocks it owns, so the 8 ranks together write one copy (instead of
     # every rank writing the whole layer). Direct layers keep the full write

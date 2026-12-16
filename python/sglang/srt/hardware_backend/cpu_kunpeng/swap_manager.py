@@ -46,17 +46,15 @@ Behavior (controlled by environment variables):
     half of the driver's 1024-event pool, overridable via
     SGLANG_KUNPENG_INDEX_K_BLOCKWISE_MAX_BLOCKS) the step automatically falls
     back to the whole-layer swap instead of overflowing the SDMA driver.
-    The direct-DDR set is the config-derived leading run of FULL indexers plus
-    the NEXT full indexer (GLM-5.3: layers 0/1/2 + layer 6); the first two
-    swap-in issues are deferred until that run ends (L10 after the leading run,
-    L14 after the extra direct layer), so no index-K DMA competes with the
-    direct layers' DDR reads at the forward head.
+    The direct-DDR set is exactly the config-derived leading run of FULL
+    indexers (GLM-5.3: 0/1/2); with no further direct layer after the run both
+    first swap-in issues keep the forward-entry prefetch.
     Cross-rank CP replaces the whole-pool copy with a per-rank shard copy into
     the KuPL SHM window plus a cross-rank gather of this rank's scoring window.
     It rides the same two-layer ping-pong schedule (shard issued two layers
-    ahead, gather at the layer's swap-in wait) and follows
-    SGLANG_KUNPENG_INDEXER_SHARE_GROUP in {8, 16} instead of its own switch;
-    SGLANG_KUNPENG_INDEX_K_CP=0 forces the legacy whole-layer swap.
+    ahead, gather at the layer's swap-in wait), is opt-in via
+    SGLANG_KUNPENG_INDEX_K_CP=1 and requires
+    SGLANG_KUNPENG_INDEXER_SHARE_GROUP in {8, 16}.
 
     fp8 additionally needs a SCALE mirror in block-wise mode. The pool keeps
     one ue8m0 scale byte per token in a separate ``[num_slots]`` uint8 row,
@@ -1934,14 +1932,14 @@ class KunpengSwapManager:
         """Derive the two deferred issue points from this rank's direct set.
 
         ``index_k_leading_direct_layers`` is the config-derived leading run
-        (a prefix of the full-layer sequence); ``index_k_direct_layers`` is a
-        superset holding the opt-in extra direct layers after it. The first
-        copy is issued once the WHOLE leading run has finished scoring, and
-        the second once the FIRST extra direct layer has finished. When there
-        is no extra direct layer both copies are issued at the end of the
-        leading run, which keeps the old two-ahead head start but moves it off
-        the forward head. A rank without any leading direct layer gets
-        ``None`` and keeps issuing both copies at forward entry.
+        (a prefix of the full-layer sequence); ``index_k_direct_layers`` is
+        the same set in production (a strict superset only arises in bare
+        test pools). When it does extend past the run, the first copy is
+        issued once the WHOLE leading run has finished scoring and the
+        second once the first extra direct layer has finished; otherwise both
+        copies keep the forward-entry prefetch, which copies the first
+        swapped layer earlier. A rank without any leading direct layer gets
+        ``None`` and also issues both copies at forward entry.
         """
         self._ensure_index_k_state()
         pool = forward_batch.token_to_kv_pool
@@ -2133,7 +2131,8 @@ class KunpengSwapManager:
     ) -> None:
         """Per-layer index-K prefetch driver, called after attention.
 
-        Deferred mode timeline (GLM-5.3, extra direct = layer 6):
+        Deferred mode timeline (a test-pool topology with one extra direct
+        layer after the run):
 
             L2 end -> mirror A = L10, arm, hold the second copy
             L3..L5 -> nothing (the hold keeps L14 from racing L10)
