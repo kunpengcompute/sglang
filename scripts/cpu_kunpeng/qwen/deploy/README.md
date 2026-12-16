@@ -44,14 +44,14 @@ PD模式只填写 `PD_PREFILL_*` 和 `PD_DECODE_*` 的请求/KV容量；工具�
 
 - KuTACC 需提供 `kutacc_prefill_kv_major_workspace_bytes` 和 `kutacc_prefill_kv_major_bf16`。若使用不支持 KV-major 的旧 SDK，请在所选配置中设置 `export SGLANG_KUNPENG_QWEN_PREFILL_KV_MAJOR=0` 和 `export KUTACC_FLASH_QUERY_ROWS=128` 并重新构建验证。
 - [KuPL](https://atomgit.com/kunpengcompute/kupl)：`sglang_830`分支，`07c66678448819faae8c06a8eaf66d32145d8926`，库版本1.26.2.0，含SLS映射重试/错误清理修复。
-- [Kunpeng TileLang](https://atomgit.com/mccllm/tilelang-kunpeng)：`sve_instruction_1116`分支，`efcb6418834a216f9fd0b59c1eef02ebcd4a150c`。
+- [Kunpeng TileLang](https://gitcode.com/gfdskl/tilelang-kunpeng)：`sve_instruction`分支，`8535e4c0d1f0e38e05488a6a78937bda75455ec3`（`gdn_prefill` 需要该版本提供的 `T.sve.dot`/`T.sve.fma`，不能使用旧 `sve_instruction_1116`）。
 - 毕昇：HPCKit 26.0.RC1。Python环境还需SGLang依赖，以及TileLang要求的Cython、ml_dtypes、tornado等依赖。
 
 TileLang是外部SDK；`run.sh build`编译SGLang C++扩展，不下载或重建TileLang。换环境时，先按该SDK安装说明准备匹配环境。对应原生构建方式为：
 
 ```bash
-git clone --recursive --branch sve_instruction_1116 https://atomgit.com/mccllm/tilelang-kunpeng "$TL_ROOT"
-git -C "$TL_ROOT" checkout efcb6418834a216f9fd0b59c1eef02ebcd4a150c
+git clone --recursive --branch sve_instruction https://gitcode.com/gfdskl/tilelang-kunpeng "$TL_ROOT"
+git -C "$TL_ROOT" checkout 8535e4c0d1f0e38e05488a6a78937bda75455ec3
 git -C "$TL_ROOT" submodule update --init --recursive
 mkdir -p "$TL_ROOT/build"
 cat > "$TL_ROOT/build/config.cmake" <<'EOF'
@@ -67,7 +67,7 @@ cmake --build "$TL_ROOT/build" --target tilelang_module --parallel 32
 "$PYTHON" -c 'import site,os; from pathlib import Path; Path(site.getsitepackages()[0], "tilelang_kunpeng.pth").write_text(os.environ["TL_ROOT"]+"\n")'
 ```
 
-在已分配计算资源上编译SDK，不在登录节点编译。最后一行将SDK登记到选定Python环境，供NUMA副本正常导入；仅填写TL_ROOT不能代替这一步。启用 `SGLANG_KUNPENG_GDN_VERIFY_TILELANG=1` 后，pack/check会核对TileLang/TVM依赖、`T.sve`及原生库内容。`SGLANG_KUNPENG_TL_OP_PRECOMPILE=1`复用上游预编译流程，实际核验TileLang的`target="pto"`编译入口；它不是TVM的同名target kind。batch=1沿用上游配置的C++回退。关闭TileLang时不要求这些SDK文件。
+在已分配计算资源上编译SDK，不在登录节点编译。最后一行将SDK登记到选定Python环境，供NUMA副本正常导入；仅填写TL_ROOT不能代替这一步。启用 `SGLANG_KUNPENG_GDN_VERIFY_TILELANG=1` 后，pack/check会核对TileLang/TVM依赖、`T.sve`（含 `gdn_prefill` 需要的 `dot`/`fma`）及原生库内容。`SGLANG_KUNPENG_TL_OP_PRECOMPILE=1`复用上游预编译流程，实际核验TileLang的`target="pto"`编译入口；它不是TVM的同名target kind。batch=1沿用上游配置的C++回退。关闭TileLang时不要求这些SDK文件。
 
 `TILELANG_CACHE_DIR`必须为当前节点可写目录，示例使用本地 `/tmp/${USER}_qwen_tilelang`。同节点TP ranks共享缓存，不同节点各自缓存；可按部署版本设置目录。此集群共享ODC目录出现过缓存文件锁长等待，故不作为默认缓存位置。源码/SDK仍可放共享目录。
 

@@ -129,6 +129,8 @@ if os.environ.get('SGLANG_KUNPENG_GDN_VERIFY_TILELANG') == '1':
     import setuptools  # TVM needs its distutils shim under Python 3.12 / -S.
     import tilelang,tilelang.language as T,tvm
     if not hasattr(T,'sve'): raise RuntimeError('TileLang lacks Kunpeng T.sve support')
+    if not all(hasattr(T.sve,name) for name in ('dot','fma')):
+        raise RuntimeError('TileLang lacks T.sve.dot/T.sve.fma required by gdn_prefill; need tilelang-kunpeng sve_instruction 8535e4c0 or newer')
     versions.update(tilelang=tilelang.__version__,tvm=tvm.__version__)
 imports={}
 for name in ('torch','sgl_kernel','sglang'):
