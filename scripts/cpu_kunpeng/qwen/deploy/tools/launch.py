@@ -94,6 +94,8 @@ def main():
         )
         + "\n"
     )
+    base_env = json.loads(args.environment.read_text())
+    qwen4 = base_env.get("SGLANG_KUNPENG_QWEN4") == "1"
     cli = [
         "--model-path",
         str(args.model.resolve()),
@@ -123,7 +125,7 @@ def main():
         "--node-rank",
         str(args.node_rank),
         "--ep-size",
-        "1",
+        base_env["EP_SIZE"] if qwen4 else "1",
         "--dist-init-addr",
         args.dist_init_addr or f"{args.host if args.disaggregation_mode != 'null' else '127.0.0.1'}:{args.dist_port}",
         "--nccl-port",
@@ -156,18 +158,28 @@ def main():
         "--disable-custom-all-reduce",
         "--disable-radix-cache",
         "--disable-overlap-schedule",
-        "--chat-template",
-        str(args.chat_template.resolve()),
-        "--tool-call-parser",
-        os.environ.get("TOOL_CALL_PARSER", "qwen3_coder"),
-        "--reasoning-parser",
-        "qwen3",
         "--log-level",
         os.environ.get("LOG_LEVEL", "warning"),
         "--log-level-http",
         os.environ.get("LOG_LEVEL", "warning"),
     ]
-    base_env = json.loads(args.environment.read_text())
+    if qwen4:
+        # ModelSlim reads the per-layer sidecar instead of the HF export marker.
+        cli.extend([
+            "--json-model-override-args", '{"quantization_config":null}',
+            "--moe-a2a-backend", "none", "--speculative-moe-a2a-backend", "none",
+            "--ep-num-redundant-experts", "0", "--mamba-scheduler-strategy", "no_buffer",
+        ])
+        template = args.model / "chat_template.jinja"
+        if template.is_file():
+            cli.extend(["--chat-template", str(template.resolve())])
+        base_env.update(LOCAL_WORLD_SIZE=str(args.tp_size), MASTER_PORT=str(args.dist_port))
+    else:
+        cli.extend([
+            "--chat-template", str(args.chat_template.resolve()),
+            "--tool-call-parser", os.environ.get("TOOL_CALL_PARSER", "qwen3_coder"),
+            "--reasoning-parser", "qwen3",
+        ])
     base_env.update(SGLANG_KUNPENG_PP_LAYOUT="node_block", PP_SIZE=str(args.pp_size))
     if args.pp_size > 1:
         base_env["WORLD_SIZE"] = str(args.tp_size * args.pp_size)

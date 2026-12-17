@@ -24,8 +24,13 @@ def conv_prefill(x, weight, bias, activation, state, initial, indices, qsl, seq_
 
 def gating(A_log, a, b, dt_bias, beta=1., threshold=20.):
     from .backend import cast
-    left = ops.tensor_scalar(ops.tensor_unary(cast(A_log, torch.float32), 3), -1., 1)
-    value = ops.tensor_binary(cast(a, torch.float32), cast(dt_bias, torch.float32), 0)
+    from . import q4_gdn_active
+    layer=q4_gdn_active.get()
+    left=getattr(layer,"q4_decay",None)
+    dt=getattr(layer,"q4_dt_f32",None)
+    if left is None:
+        left = ops.tensor_scalar(ops.tensor_unary(cast(A_log, torch.float32), 3), -1., 1)
+    value = ops.tensor_binary(cast(a, torch.float32), dt if dt is not None else cast(dt_bias, torch.float32), 0)
     value = ops.tensor_softplus(value, float(beta), float(threshold))
     return ops.tensor_binary(left, value, 1).unsqueeze(0), ops.tensor_unary(b, 4).unsqueeze(0)
 

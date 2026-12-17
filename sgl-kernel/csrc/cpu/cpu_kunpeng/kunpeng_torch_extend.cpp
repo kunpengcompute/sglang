@@ -619,6 +619,17 @@ std::vector<at::Tensor> verify_mtp_kunpeng(
     at::Tensor temperatures, at::Tensor top_ks, at::Tensor top_ps,
     double threshold_single, double threshold_acc,
     at::Tensor coins, at::Tensor coins_final);
+std::vector<at::Tensor> verify_mtp_compact_kunpeng(
+    at::Tensor logits, at::Tensor hidden, at::Tensor candidates,
+    at::Tensor retrieve_index, at::Tensor seq_lens, at::Tensor out_cache_loc,
+    at::Tensor output_ids_len, at::Tensor max_new_tokens, at::Tensor vocab_size,
+    at::Tensor stop_ids_flat, at::Tensor stop_ids_off,
+    at::Tensor eos_ids_flat, at::Tensor eos_ids_off,
+    at::Tensor ignore_eos, int64_t nv, int64_t page_size,
+    at::Tensor req_pool_indices, at::Tensor req_to_token, at::Tensor seq_lens_cpu,
+    at::Tensor temperatures, at::Tensor top_ks, at::Tensor top_ps,
+    double threshold_single, double threshold_acc,
+    at::Tensor coins, at::Tensor coins_final);
 
 // gather_index_kunpeng: parallel row gather replacing the two aten::index ops.
 void gather_index_kunpeng(at::Tensor src_logits, at::Tensor src_hidden,
@@ -1547,6 +1558,20 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m)
         "Tensor coins, Tensor coins_final"
         ") -> Tensor[]");
     m.impl("verify_mtp_kunpeng", verify_mtp_kunpeng);
+    m.def(
+        "verify_mtp_compact_kunpeng("
+        "Tensor logits, Tensor hidden, Tensor candidates, Tensor retrieve_index, "
+        "Tensor(a!) seq_lens, Tensor out_cache_loc, Tensor output_ids_len, "
+        "Tensor max_new_tokens, Tensor vocab_size, "
+        "Tensor stop_ids_flat, Tensor stop_ids_off, "
+        "Tensor eos_ids_flat, Tensor eos_ids_off, "
+        "Tensor ignore_eos, int nv, int page_size, "
+        "Tensor req_pool_indices, Tensor(b!) req_to_token, Tensor(c!) seq_lens_cpu, "
+        "Tensor temperatures, Tensor top_ks, Tensor top_ps, "
+        "float threshold_single, float threshold_acc, "
+        "Tensor coins, Tensor coins_final"
+        ") -> Tensor[]");
+    m.impl("verify_mtp_compact_kunpeng", verify_mtp_compact_kunpeng);
 
     m.def(
         "gather_index_kunpeng(Tensor src_logits, Tensor src_hidden, "

@@ -25,6 +25,7 @@
 #include <functional>
 #include <iostream>
 #include <arm_bf16.h>
+#include <arm_sve.h>
 
 #include "sgl_kernel_ops.h"
 #include "kunpeng_comm.h"
@@ -198,6 +199,39 @@ void shm_batched_allgather_kunpeng(at::Tensor input, at::Tensor output, int64_t 
 
     // batch allgather in-place on SHM buffers
     kutacc::shm_allgather_request_h request = (comm_size == 8) ? g_ag_request_comm8 : g_ag_request;
+    // Replicated Qwen4 rows. Preserve [row][rank][column] order,
+    // with disjoint vector ranges even when the logical batch is one.
+    static const bool q4_enabled = [] {
+        const char* v = std::getenv("SGLANG_KUNPENG_QWEN4");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (q4_enabled && shm_path && comm_size == 16 && intra_node_size == 16
+        && kutacc::get_thread_num() == 32 && input.is_contiguous() && output.is_contiguous()
+        && ((batch == 1 && dim == 262144))) {
+        constexpr int group = 8;
+        const int first = (comm_rank / group) * group;
+        const int64_t per_worker = batch * dim / 32;
+        auto** sends = remote_sendbuf;
+        auto** recvs = remote_recvbuf;
+        kutacc::parallel_for(0, 32, 1, [&](int64_t lo, int64_t hi) {
+            for (int64_t offset = lo * per_worker; offset < hi * per_worker; ) {
+                const int64_t row = offset / dim;
+                const int64_t stop = std::min(hi * per_worker, (row + 1) * dim);
+                const auto mask = svwhilelt_b16(uint64_t(offset), uint64_t(stop));
+                for (int peer = comm_rank % group; peer < 16; peer += group) {
+                    const auto* src = reinterpret_cast<const uint16_t*>(sends[peer]);
+                    auto value = svld1_u16(mask, src + offset);
+                    for (int d = first; d < first + group; ++d) {
+                        auto* dst = reinterpret_cast<uint16_t*>(recvs[d]);
+                        svst1_u16(mask, dst + (row * 16 + peer) * dim + offset % dim, value);
+                    }
+                }
+                offset = std::min(stop, offset + int64_t(svcnth()));
+            }
+        });
+        kupl_shm_fence(kupl_win_intra_node);
+        return;
+    }
     kutacc::shm_batch_allgather(batch, sendbuf, dim, recvbuf, dim * comm_size, kutacc::SHM_DATATYPE_BFLOAT16,
                                 remote_sendbuf, remote_recvbuf, 0, request, false, false);
 

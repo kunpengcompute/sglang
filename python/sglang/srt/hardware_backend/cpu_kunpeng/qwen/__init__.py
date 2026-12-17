@@ -1,6 +1,11 @@
 """Kunpeng Qwen operator selection; graph execution stays in the common runner."""
 import logging
 import os
+from contextvars import ContextVar
+
+# Active only while constructing or running the Qwen4 GDN branch.
+q4_gdn_active = ContextVar("q4_gdn_active", default=False)
+q4_gdn_verify = ContextVar("q4_gdn_verify", default=False)
 
 logger = logging.getLogger(__name__)
 

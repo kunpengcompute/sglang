@@ -300,6 +300,10 @@ class ModelConfig:
                 "Llama4ForConditionalGeneration",
                 "Step3VLForConditionalGeneration",
             ]
+            # The initial Kunpeng Qwen4 implementation exposes text and MTP;
+            # retaining vision checkpoint metadata does not enable its tower.
+            if os.environ.get("SGLANG_USE_CPU_920F") == "1":
+                mm_disabled_models.append("Qwen4ExpForConditionalGeneration")
             if (
                 self.hf_config.architectures[0] in mm_disabled_models
                 and self.model_impl != ModelImpl.TRANSFORMERS
@@ -510,6 +514,10 @@ class ModelConfig:
             "Qwen3_5MoeForConditionalGeneration",
         ]:
             self.hf_config.architectures[0] = "Qwen3_5ForCausalLMMTP"
+            self.hf_config.num_nextn_predict_layers = 1
+
+        if is_draft_model and self.hf_config.architectures[0] == "Qwen4ExpForConditionalGeneration":
+            self.hf_config.architectures[0] = "Qwen4ExpForCausalLMMTP"
             self.hf_config.num_nextn_predict_layers = 1
 
         if is_draft_model and self.hf_config.architectures[0] == "ExaoneMoEForCausalLM":

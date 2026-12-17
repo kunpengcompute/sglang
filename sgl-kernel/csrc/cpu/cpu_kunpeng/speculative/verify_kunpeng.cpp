@@ -577,7 +577,7 @@ inline int32_t repair_vocab_boundary_token(int32_t tok, int64_t vs, const int32_
 //
 // where K = sum(num_acc), U = count(!finished), U' = sum(num_acc[!finished]),
 // M = count(evict).
-std::vector<at::Tensor> verify_mtp_kunpeng(
+std::vector<at::Tensor> verify_mtp_impl(
     at::Tensor logits, at::Tensor hidden, at::Tensor candidates, at::Tensor retrieve_index,
     at::Tensor seq_lens, at::Tensor out_cache_loc, at::Tensor output_ids_len,
     at::Tensor max_new_tokens, at::Tensor vocab_size, at::Tensor stop_ids_flat,
@@ -586,7 +586,7 @@ std::vector<at::Tensor> verify_mtp_kunpeng(
     at::Tensor req_pool_indices, at::Tensor req_to_token, at::Tensor seq_lens_cpu,
     at::Tensor temperatures, at::Tensor top_ks, at::Tensor top_ps,
     double threshold_single, double threshold_acc,
-    at::Tensor coins, at::Tensor coins_final)
+    at::Tensor coins, at::Tensor coins_final, bool copy_unfinished_logits)
 {
     CHECK_LAST_DIM_CONTIGUOUS_INPUT(logits);
     CHECK_LAST_DIM_CONTIGUOUS_INPUT(hidden);
@@ -932,7 +932,7 @@ std::vector<at::Tensor> verify_mtp_kunpeng(
     at::Tensor unfinished_num_accepted_t = at::empty({U}, logits.options().dtype(at::kInt));
     at::Tensor unfinished_cache_loc_t = at::empty({Uf}, logits.options().dtype(at::kLong));
     at::Tensor unfinished_verified_id_t = at::empty({Uf}, logits.options().dtype(at::kInt));
-    at::Tensor unfinished_logits_t = at::empty({Uf, V}, logits.options());
+    at::Tensor unfinished_logits_t = at::empty({copy_unfinished_logits ? Uf : 0, V}, logits.options());
     at::Tensor unfinished_hidden_t = at::empty({Uf, H}, hidden.options());
     at::Tensor free_cache_loc_t = at::empty({M}, logits.options().dtype(at::kLong));
 
@@ -1007,7 +1007,7 @@ std::vector<at::Tensor> verify_mtp_kunpeng(
                 for (int64_t j = 0; j < na; j++) {
                     const int64_t flat = retr_ptr[base + j];
                     const int64_t dst = ufbase + j;
-                    std::memcpy(unfin_logits_ptr + dst * V, logits_ptr + flat * V, V * sizeof(at::BFloat16));
+                    if(copy_unfinished_logits) std::memcpy(unfin_logits_ptr + dst * V, logits_ptr + flat * V, V * sizeof(at::BFloat16));
                     unfin_cache_ptr[dst] = outloc_ptr[flat];
                     unfin_verified_ptr[dst] = accepted_seq[base + j];
                 }
@@ -1374,4 +1374,30 @@ at::Tensor evict_rejected_drafts_kunpeng(at::Tensor num_accepted, at::Tensor out
     });
 
     return free_cache_loc_t;
+}
+
+std::vector<at::Tensor> verify_mtp_kunpeng(
+    at::Tensor logits, at::Tensor hidden, at::Tensor candidates, at::Tensor retrieve_index,
+    at::Tensor seq_lens, at::Tensor out_cache_loc, at::Tensor output_ids_len,
+    at::Tensor max_new_tokens, at::Tensor vocab_size, at::Tensor stop_ids_flat,
+    at::Tensor stop_ids_off, at::Tensor eos_ids_flat, at::Tensor eos_ids_off,
+    at::Tensor ignore_eos, int64_t nv, int64_t page_size,
+    at::Tensor req_pool_indices, at::Tensor req_to_token, at::Tensor seq_lens_cpu,
+    at::Tensor temperatures, at::Tensor top_ks, at::Tensor top_ps,
+    double threshold_single, double threshold_acc,
+    at::Tensor coins, at::Tensor coins_final) {
+    return verify_mtp_impl(logits, hidden, candidates, retrieve_index, seq_lens, out_cache_loc, output_ids_len, max_new_tokens, vocab_size, stop_ids_flat, stop_ids_off, eos_ids_flat, eos_ids_off, ignore_eos, nv, page_size, req_pool_indices, req_to_token, seq_lens_cpu, temperatures, top_ks, top_ps, threshold_single, threshold_acc, coins, coins_final, true);
+}
+
+std::vector<at::Tensor> verify_mtp_compact_kunpeng(
+    at::Tensor logits, at::Tensor hidden, at::Tensor candidates, at::Tensor retrieve_index,
+    at::Tensor seq_lens, at::Tensor out_cache_loc, at::Tensor output_ids_len,
+    at::Tensor max_new_tokens, at::Tensor vocab_size, at::Tensor stop_ids_flat,
+    at::Tensor stop_ids_off, at::Tensor eos_ids_flat, at::Tensor eos_ids_off,
+    at::Tensor ignore_eos, int64_t nv, int64_t page_size,
+    at::Tensor req_pool_indices, at::Tensor req_to_token, at::Tensor seq_lens_cpu,
+    at::Tensor temperatures, at::Tensor top_ks, at::Tensor top_ps,
+    double threshold_single, double threshold_acc,
+    at::Tensor coins, at::Tensor coins_final) {
+    return verify_mtp_impl(logits, hidden, candidates, retrieve_index, seq_lens, out_cache_loc, output_ids_len, max_new_tokens, vocab_size, stop_ids_flat, stop_ids_off, eos_ids_flat, eos_ids_off, ignore_eos, nv, page_size, req_pool_indices, req_to_token, seq_lens_cpu, temperatures, top_ks, top_ps, threshold_single, threshold_acc, coins, coins_final, false);
 }

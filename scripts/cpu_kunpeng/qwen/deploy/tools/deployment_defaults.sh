@@ -1,4 +1,6 @@
-# Stable runtime recipe. User settings live in config.single.sh/config.pd.sh.
+# 内部默认值。日常只需维护 config/ 里的路径、部署模式和模型配置。
+
+# 模型、推测解码与输入
 export SGLANG_ENABLE_MTP="${SGLANG_ENABLE_MTP:-1}" # 1启用MTP，0关闭；草稿步数由下一行设置。
 export SGLANG_SPECULATIVE_NUM_STEPS="${SGLANG_SPECULATIVE_NUM_STEPS:-3}" # 未在部署配置中指定时默认草稿3步。
 export SPECULATIVE_DRAFT_MODEL_PATH="${SPECULATIVE_DRAFT_MODEL_PATH:-$MODEL_PATH}" # Draft默认读取MODEL_PATH下的配套权重，可显式指定其他匹配路径。
@@ -7,23 +9,31 @@ export SGLANG_QWEN_DEFAULT_THINKING="${SGLANG_QWEN_DEFAULT_THINKING:-0}" # 0表�
 export TOOL_CALL_PARSER="${TOOL_CALL_PARSER:-qwen3_coder}" # 工具调用输出按qwen3_coder格式解析，不会自动替用户执行工具。
 export ATTENTION_BACKEND="${ATTENTION_BACKEND:-kunpeng_cpu}" # 使用已验证的Kunpeng CPU attention接入路径。
 export RANDOM_SEED="${RANDOM_SEED:-77101}" # 服务随机种子，用于保持对照配置一致。
+
+# 容量、大页与核表
 export SGLANG_KUNPENG_MAX_CUR_LEN="${SGLANG_KUNPENG_MAX_CUR_LEN:-4096}" # 一次Prefill chunk最多4096行，不是整个请求的上下文上限。
 export SGLANG_KUNPENG_WEIGHTS_HBW_POOL_SIZE_MB=4000 # 当前配方每rank总HBW4000MiB，已包含SHM；不是权重单独可用4000MiB。
 export HBM_HUGEPAGE_MODE="${HBM_HUGEPAGE_MODE:-ensure}" # ensure按现有部署工具准备所需HBW大页。
 export HBM_HUGEPAGE_MB_PER_NODE="${HBM_HUGEPAGE_MB_PER_NODE:-auto}" # auto按角色SHM、私有池及SDK窗口计算大页需求。
 export CPU_REMAP_SAME_NUMA="${CPU_REMAP_SAME_NUMA:-0}" # 保留当前固定核表；0不启用同NUMA备用核自动替换。
+
+# 日志与保留策略
 export LOG_LEVEL="${LOG_LEVEL:-info}" # 服务日志级别，默认info。
 export LOG_MAX_MIB="${LOG_MAX_MIB:-16}" # 单条日志流的轮转大小，单位MiB。
 export LOG_BACKUPS="${LOG_BACKUPS:-2}" # 每条轮转日志额外保留的备份份数。
 export FREQUENCY_LOG="${FREQUENCY_LOG:-summary}" # 使用频率摘要模式，不逐轮输出大量采样日志。
 export LOG_KEEP_DAYS="${LOG_KEEP_DAYS:-7}" # prune清理工具使用的历史保留天数，不会仅因设置此值立即删除文件。
 export LOG_KEEP_RUNS="${LOG_KEEP_RUNS:-5}" # prune清理工具至少保留的最近运行数。
+
+# PD 控制与基础运行环境
 export PD_CONTROL_PYTHON="${PD_CONTROL_PYTHON:-$CLIENT_PYTHON}" # PD控制器使用标准库Python，默认与CLIENT_PYTHON相同。
 export PD_START_TIMEOUT="${PD_START_TIMEOUT:-2400}" # PD启动等待上限，单位秒。
 export PD_STOP_TIMEOUT="${PD_STOP_TIMEOUT:-600}" # PD停止及收尾等待上限，单位秒。
 export EP_SIZE="${EP_SIZE:-1}" # 专家并行度沿用1；此稠密Qwen配方不启用专家分片。
 export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}" # 1要求Hugging Face相关资源从本地读取。
 export KMP_AFFINITY="${KMP_AFFINITY:-disabled}" # 禁用OpenMP自身亲和绑定，避免覆盖部署核表。
+
+# 线程、通信与基础矩阵计算
 export KUPL_EXECUTOR_BACKEND="${KUPL_EXECUTOR_BACKEND:-pthread}" # KuPL执行器使用已验证的pthread后端。
 export KUPL_EXECUTOR_COUNT="${KUPL_EXECUTOR_COUNT:-32}" # 每rank的KuPL执行器配方为32，与计算线程配方对应。
 export KUPL_SHM_ENABLE_HUGEPAGE="${KUPL_SHM_ENABLE_HUGEPAGE:-y}" # KuPL共享窗口使用大页配方。
@@ -36,6 +46,8 @@ export MV2_COMM_WORLD_LOCAL_SIZE="${MV2_COMM_WORLD_LOCAL_SIZE:-16}" # 本机通�
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" # 普通OpenMP默认1线程；计算另由KuPL及32线程配方管理。
 export OMP_PROC_BIND="${OMP_PROC_BIND:-false}" # 不让普通OpenMP重新绑定CPU，亲和性由部署核表控制。
 export PYTHONNOUSERSITE="${PYTHONNOUSERSITE:-1}" # 不加载用户site-packages，避免混入不匹配安装包。
+
+# 执行引擎、临时池与图捕获
 export SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN="${SGLANG_ALLOW_OVERWRITE_LONGER_CONTEXT_LEN:-1}" # 允许显式上下文配置覆盖模型推导值；不代表超长上下文质量已验收。
 export SGLANG_ENABLE_BINARY_LAUNCH="${SGLANG_ENABLE_BINARY_LAUNCH:-1}" # 保留当前Kunpeng二进制launch接入。
 export SGLANG_ENABLE_GRAPH_CAPTURE="${SGLANG_ENABLE_GRAPH_CAPTURE:-1}" # 开启已有显式图捕获/回放流程。
@@ -54,6 +66,8 @@ export PREFILL_GRAPH_WARMUP_TOKENS="${PREFILL_GRAPH_WARMUP_TOKENS-64,128,256,512
 export SGLANG_KUNPENG_ENABLE_SHM_FENCE="${SGLANG_KUNPENG_ENABLE_SHM_FENCE:-0}" # 保留当前关闭额外SHM fence的配方，不改变通信提交顺序。
 export SGLANG_KUNPENG_GRAPH_CACHE_SIZE="${SGLANG_KUNPENG_GRAPH_CACHE_SIZE:-40}" # 最多保留40个缓存图条目，不是预先计算40份最大图峰值之和。
 export SGLANG_KUNPENG_GRAPH_LOG_REPLAY="${SGLANG_KUNPENG_GRAPH_LOG_REPLAY:-0}" # 0不逐次打印回放日志，减少日志扰动。
+
+# 线性注意力、TileLang 和 Draft
 export SGLANG_KUNPENG_GDN_VERIFY_FUSED="${SGLANG_KUNPENG_GDN_VERIFY_FUSED:-1}" # 保留已有融合GDN验证路径。
 export SGLANG_KUNPENG_GDN_VERIFY_TILELANG="${SGLANG_KUNPENG_GDN_VERIFY_TILELANG:-1}" # 允许TileLang GDN验证，实际小批次仍受后面的fallback规则控制。
 export SGLANG_KUNPENG_GDN_PREFILL_TILELANG="${SGLANG_KUNPENG_GDN_PREFILL_TILELANG:-0}" # 1=GDN prefill 改用TileLang单kernel；默认0保持C++实现。
@@ -66,6 +80,8 @@ export SGLANG_KUNPENG_GDN_VERIFY_TILELANG_FALLBACK_BATCH_SIZE="${SGLANG_KUNPENG_
 export TILELANG_CACHE_DIR="${TILELANG_CACHE_DIR:-/tmp/${USER:-qwen}_qwen_tilelang}" # 当前用户的TileLang编译缓存目录，重启服务可复用匹配缓存。
 export SGLANG_KUNPENG_QWEN_DRAFT_GRAPH_CAPTURE="${SGLANG_KUNPENG_QWEN_DRAFT_GRAPH_CAPTURE:-1}" # 开启已有Draft显式图捕获。
 export SGLANG_KUNPENG_QWEN_DRAFT_EXTEND_PAD="${SGLANG_KUNPENG_QWEN_DRAFT_EXTEND_PAD:-1}" # 保留Draft Extend的既有padding配方。
+
+# HBW 放置及 Qwen3.8 GQA
 export SGLANG_KUNPENG_HBW_ALLOW_DDR_FALLBACK="${SGLANG_KUNPENG_HBW_ALLOW_DDR_FALLBACK:-0}" # 0禁止HBW分配失败后静默回退DDR。
 export SGLANG_KUNPENG_HBW_LOG_PLACEMENT="${SGLANG_KUNPENG_HBW_LOG_PLACEMENT:-0}" # 0不额外输出大量HBW放置日志。
 export SGLANG_KUNPENG_QWEN="${SGLANG_KUNPENG_QWEN:-1}" # 使能Qwen专用接入，不改变其他模型的默认配置。
@@ -78,6 +94,8 @@ export SGLANG_KUNPENG_QWEN_C2_INTEGRATED="${SGLANG_KUNPENG_QWEN_C2_INTEGRATED:-1
 export SGLANG_KUNPENG_QWEN_GQA_READOUT_FUSED="${SGLANG_KUNPENG_QWEN_GQA_READOUT_FUSED:-1}" # QK读出融合scale/max，不增加持久缓冲。
 export SGLANG_KUNPENG_QWEN_PREFILL_META_FAST="${SGLANG_KUNPENG_QWEN_PREFILL_META_FAST:-1}" # 同一replay共享已验证Prefill metadata。
 export SGLANG_KUNPENG_QWEN_PREFILL_HIERARCHICAL_READY="${SGLANG_KUNPENG_QWEN_PREFILL_HIERARCHICAL_READY:-1}" # 只对M4096使用已验分层就绪路线，Decode保留原分支。
+
+# 传输、运行库及进程设置
 export SGLANG_KUNPENG_RDMA_ALLGATHER="${SGLANG_KUNPENG_RDMA_ALLGATHER:-0}" # 保留当前关闭此RDMA all-gather分支的配方。
 export SGLANG_KUNPENG_SWAP_EXPERT="${SGLANG_KUNPENG_SWAP_EXPERT:-0}" # 不启用专家权重换入换出。
 export SGLANG_KUNPENG_SWAP_KV_BLOCKWISE="${SGLANG_KUNPENG_SWAP_KV_BLOCKWISE:-0}" # Qwen使用物理页镜像，关闭另一种compact blockwise模式。
@@ -90,6 +108,8 @@ export TORCH_COMPILE_DISABLE="${TORCH_COMPILE_DISABLE:-1}" # 禁用Torch编译�
 export TORCH_USE_KUPL="${TORCH_USE_KUPL:-1}" # 使用匹配的KuPL运行环境。
 export TRANSFORMERS_OFFLINE="${TRANSFORMERS_OFFLINE:-1}" # Transformers只读取本地模型资源。
 export WORLD_SIZE="${WORLD_SIZE:-1}" # 本地配方默认值1；PP节点子配置会按已有流程覆盖所需全局规模。
+
+# 矩阵、GDN、归一化和 GQA 的细粒度实现
 export KUTACC_INT8_LARGE_M_MACRO_M96="${KUTACC_INT8_LARGE_M_MACRO_M96:-1}" # 保留已验证的大M INT8宏块M96选择，不新增tiling搜索。
 export SGLANG_KUNPENG_QWEN_GDN_NORM_REDUCE_KEEP_SILU="${SGLANG_KUNPENG_QWEN_GDN_NORM_REDUCE_KEEP_SILU:-1}" # 保留GDN Norm归约与已激活SiLU输入的优化路径。
 export SGLANG_KUNPENG_QWEN_GDN_NORM_VECTOR_WIDTH="${SGLANG_KUNPENG_QWEN_GDN_NORM_VECTOR_WIDTH:-4}" # 上述Norm路径的向量处理宽度配方为4。
@@ -101,12 +121,13 @@ export SGLANG_KUNPENG_QWEN_GDN_SPLIT_TYPED="${SGLANG_KUNPENG_QWEN_GDN_SPLIT_TYPE
 export SGLANG_KUNPENG_QWEN_NORM_FULL_OCCUPANCY_ROWGROUPS="${SGLANG_KUNPENG_QWEN_NORM_FULL_OCCUPANCY_ROWGROUPS:-1}" # 保留Norm满核占用行分组路线。
 export SGLANG_KUNPENG_QWEN_NORM_PARTIAL_OCCUPANCY_ROWGROUPS="${SGLANG_KUNPENG_QWEN_NORM_PARTIAL_OCCUPANCY_ROWGROUPS:-1}" # 保留Norm部分占用场景的行分组路线。
 export SGLANG_KUNPENG_QWEN_GQA_ORDERED_EXP="${SGLANG_KUNPENG_QWEN_GQA_ORDERED_EXP:-1}" # 保留短query GQA的既有有序指数计算路线。
+
+# 映射与状态存储
 export SGLANG_KUNPENG_SDMA_THRESHOLD="${SGLANG_KUNPENG_SDMA_THRESHOLD:-5}" # 传给SDMA初始化的硬件阈值配方为5；不作为时间或容量单位。
 export SGLANG_KUNPENG_HBW_BIND_BEFORE_MMAP="${SGLANG_KUNPENG_HBW_BIND_BEFORE_MMAP:-1}" # HBW映射沿用先绑定再mmap的已验证分配顺序。
-export SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW="${SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW:-1}" # MTP的SSM及卷积检查点保持HBW，不新增摆放开关。
+export SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW="${SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW:-1}" # Qwen3.8 默认在 HBW 保留验证快照，Qwen4 配置可覆盖。
 
-# PD children use DEPLOY_MODE=single for the local lifecycle. The server role,
-# rather than that lifecycle value, determines whether this is a mixed service.
+# 根据真实 PD 角色派生工作区、换入与镜像开关
 case "${DISAGGREGATION_MODE:-null}" in # 按真实服务角色分派；PD子节点的本地DEPLOY_MODE也会叫single。
   prefill) _qwen_role=prefill ;; # 识别独立Prefill角色。
   decode) _qwen_role=decode ;; # 识别独立Decode角色。
@@ -119,6 +140,11 @@ case "$_qwen_role" in # 选择内部默认值，显式用户开关仍在后续�
   prefill) _qwen_packed=1; _qwen_swap=0; _qwen_small=1; _qwen_single=0 ;; # P：packed在HBW、关SWAP，小缓冲HBW，不启用混合服务标记。
   decode)  _qwen_packed=0; _qwen_swap=1; _qwen_small=0; _qwen_single=0 ;; # D：packed在DDR、开SWAP，小缓冲沿用DDR，不启用混合标记。
 esac # 结束当前角色选择。
+if [[ "${SGLANG_KUNPENG_QWEN4:-0}" == 1 ]]; then
+  # QSA has its own graph-owned scratch and an HC hidden-state bridge.
+  _qwen_small=0
+  _qwen_single=0
+fi
 export QWEN_PACKED_KV_HBW="${QWEN_PACKED_KV_HBW:-$_qwen_packed}" # 用户开关；未指定时按角色取默认packed工作区位置。
 export QWEN_KV_SWAP="${QWEN_KV_SWAP:-$_qwen_swap}" # 用户开关；未指定时按角色取默认KV换入策略。
 for _qwen_value in "$QWEN_PACKED_KV_HBW" "$QWEN_KV_SWAP"; do # 仅在启动时检查两个用户资源开关，不增加逐token检查。

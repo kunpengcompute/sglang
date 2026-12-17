@@ -955,10 +955,13 @@ class QwenGatedRMSNorm(RMSNorm):
     def forward(self, x, z=None):
         if z is None:
             raise ValueError('GDN gated Norm requires its gate')
-        if x.shape[0] <= 96:
+        gate_type = getattr(self, 'output_gate_type', 'silu')
+        if gate_type not in ('silu', 'sigmoid'):
+            raise ValueError(f'Unsupported GDN output gate: {gate_type}')
+        if gate_type == 'silu' and x.shape[0] <= 96:
             from .norm_rowgroups_full_occupancy import decode_norm
             return decode_norm(contiguous(x), self.weight, contiguous(z), self.eps)
-        if os.environ.get("SGLANG_KUNPENG_QWEN_GDN_NORM_REDUCE_KEEP_SILU", "0") == "1":
+        if gate_type == "silu" and os.environ.get("SGLANG_KUNPENG_QWEN_GDN_NORM_REDUCE_KEEP_SILU", "0") == "1":
             from . import prefill_graph
             prefill_graph.register()
             activated = ops.tensor_unary(cast(z, torch.float32), 5)
@@ -969,13 +972,28 @@ class QwenGatedRMSNorm(RMSNorm):
                     f"qwen_p2_norm_reduce_keep_silu@M{x.shape[0]}xN{x.shape[1]}"
                 ),
             )
+        from . import q4_gdn_active, q4_gdn_verify
+        # In Qwen4's captured long Prefill, use the existing FP32 reduction,
+        # sigmoid and final BF16 conversion. Keep small-batch routes unchanged.
+        layer = q4_gdn_active.get()
+        long_prefill = (
+            layer and is_capturing() and x.ndim == 2
+            and x.shape[0] > 128 * (layer.num_v_heads // layer.attn_tp_size)
+            and x.is_contiguous() and self.weight.is_contiguous()
+        )
+        if ((q4_gdn_verify.get() or long_prefill) and gate_type=="sigmoid" and x.ndim==2
+                and x.shape[1]==128 and z.shape==x.shape
+                and x.dtype==z.dtype==self.weight.dtype==torch.bfloat16):
+            var=ops.qwen4_ssq_sum(ops.tensor_unary(cast(x,torch.float32),0))
+            gate=ops.tensor_unary(cast(z,torch.float32),4)
+            return ops.qwen4_verify_norm(contiguous(x),gate,contiguous(self.weight),var,float(self.eps))
         original = x.dtype
         x, z, weight = cast(x, torch.float32), cast(z, torch.float32), cast(self.weight, torch.float32)
         variance = ops.tensor_mean_last(ops.tensor_unary(x, 0))
         denominator = ops.tensor_unary(ops.tensor_scalar(variance, float(self.eps), 0), 1)
         rstd = ops.tensor_unary(denominator, 2)
         value = ops.tensor_binary(ops.tensor_binary(x, rstd, 1), weight, 1)
-        value = ops.tensor_binary(value, ops.tensor_unary(z, 5), 1)
+        value = ops.tensor_binary(value, ops.tensor_unary(z, 4 if gate_type == "sigmoid" else 5), 1)
         return cast(value, original)
 
 def apply_gqa_output_gate(output, gate, forward_batch):

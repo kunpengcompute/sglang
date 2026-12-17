@@ -1,5 +1,4 @@
 import logging
-import os
 from copy import copy
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
@@ -443,6 +442,13 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
             threshold_acc = 1.0
 
         # ── Single fused C++ kernel (GIL released, multi-core) ───────────
+        compact = getattr(
+            getattr(batch.model_config, "hf_text_config", None), "model_type", None
+        ) == "qwen4_exp_text"
+        verify = (
+            torch.ops.sgl_kernel.verify_mtp_compact_kunpeng
+            if compact else torch.ops.sgl_kernel.verify_mtp_kunpeng
+        )
         (
             num_accepted,
             finished,
@@ -462,7 +468,7 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
             _unfinished_logits,
             unfinished_hidden,
             free_cache_loc,
-        ) = torch.ops.sgl_kernel.verify_mtp_kunpeng(
+        ) = verify(
             logits_output.next_token_logits.contiguous(),
             logits_output.hidden_states.contiguous()
             if logits_output.hidden_states is not None
@@ -550,7 +556,6 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
             req.update_spec_acceptance_histogram(accepted_draft_tokens)
             num_accepted_drafts_list.append(accepted_draft_tokens)
             num_accepted_tokens_list.append(num_acc)
-
         # Free the KV cache for unaccepted tokens (already page-aligned and
         # compacted inside the kernel -> no boolean index here).
         token_to_kv_pool_allocator.free(free_cache_loc)
@@ -610,6 +615,17 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
                     dtype=torch.int64,
                     device=device,
                 )
+                draft_loc = _unfinished_cache_loc
+                if compact and _unfinished_index.tolist() != unfinished_index:
+                    # Scheduler-side aborts are invisible to the native verifier.
+                    rows = [sum(num_accepted_tokens_list[:r]) + j for r in unfinished_index
+                            for j in range(num_accepted_tokens_list[r])]
+                    take = torch.tensor(rows, device=device, dtype=torch.int64)
+                    draft_loc = accepted_cache_loc.index_select(0, take)
+                    unfinished_verified_id = verified_id.index_select(0, take)
+                    if accepted_hidden is not None:
+                        unfinished_hidden = accepted_hidden.index_select(0, take)
+                    unfinished_num_accepted = num_accepted.new_tensor(draft_input_num_accepted_tokens_cpu)
                 draft_input = EagleDraftInput(
                     hidden_states=unfinished_hidden,
                     verified_id=unfinished_verified_id,
@@ -621,6 +637,9 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
                     seq_lens_for_draft_extend_cpu=seq_lens_for_draft_extend_cpu,
                     req_pool_indices_for_draft_extend=req_pool_indices_for_draft_extend,
                 )
+                if compact:
+                    draft_input.unfinished_cache_loc = draft_loc
+
             else:
                 draft_input = EagleDraftInput.create_idle_input(
                     device=batch.device,

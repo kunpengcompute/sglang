@@ -132,8 +132,9 @@ def register():
         assert gdn_supported(q, k, v) and grain == 32
         sequences = qsl.numel() - 1
         assert qsl.ndim == 1 and sequences > 0 and qsl.dtype == torch.int32
-        assert tuple(state.shape) == (sequences, 3, 128, 128)
-        assert g.numel() == beta.numel() == q.shape[1] * 3
+        value_heads = v.shape[2]
+        assert tuple(state.shape) == (sequences, value_heads, 128, 128)
+        assert g.numel() == beta.numel() == q.shape[1] * value_heads
         assert workspace.ndim == 1 and workspace.dtype == torch.float32
         assert workspace.numel() >= gdn_workspace_numel(q.shape[1], sequences)
         return [(tuple(v.shape), v.dtype)]
@@ -151,8 +152,9 @@ def register():
         assert gdn_supported(q, k, v) and grain == 32
         sequences = qsl.numel() - 1
         assert qsl.ndim == 1 and sequences > 0 and qsl.dtype == torch.int32
-        assert tuple(state.shape) == (sequences, 3, 128, 128)
-        assert g.numel() == beta.numel() == q.shape[1] * 3
+        value_heads = v.shape[2]
+        assert tuple(state.shape) == (sequences, value_heads, 128, 128)
+        assert g.numel() == beta.numel() == q.shape[1] * value_heads
         assert workspace.ndim == 1 and workspace.dtype == torch.float32
         # Tracking always runs the parallel recurrence, whatever the token count.
         assert workspace.numel() >= 2 * q.shape[1] + sequences * 1152
@@ -169,7 +171,7 @@ def register():
             and conv_start.numel() == track_tokens.numel() == rows
             and track_states.shape[0] == rows
             and track_offsets.numel() == sequences + 1
-            and tuple(track_states.shape[1:]) == (3, 128, 128)
+            and tuple(track_states.shape[1:]) == (value_heads, 128, 128)
             and track_states.dtype == torch.float32
             and all(
                 t.dtype == torch.int32 and t.ndim == 1
@@ -269,7 +271,7 @@ def gdn_supported(q, k, v):
         and tokens_supported(q.shape[1])
         and v.shape[1] == q.shape[1]
         and tuple(q.shape[2:]) == (1, 128)
-        and tuple(v.shape[2:]) == (3, 128)
+        and tuple(v.shape[2:]) in ((2, 128), (3, 128))
         and all(t.device.type == "cpu" and t.dtype == torch.bfloat16 for t in (q, k, v))
     )
 
@@ -453,7 +455,10 @@ def conv_c1(x, weight, bias, activation, state, has_initial_state, indices):
     prefix = ops.tensor_where(
         has_initial_state.view(1, 1, 1), selected, zeros_like(selected)
     )
-    joined = ops.cat_kunpeng(prefix, x.unsqueeze(0), -1)
+    from . import q4_gdn_active
+    fused = q4_gdn_active.get() and x.dtype==prefix.dtype==torch.bfloat16
+    joined = (ops.qwen4_join(contiguous(prefix), x) if fused
+              else ops.cat_kunpeng(prefix, x.unsqueeze(0), -1))
     # Equivalent to unfold(-1,width,1); as_strided is an existing registered
     # metadata view, so no generic capture alias whitelist change is required.
     windows = joined.as_strided(
@@ -467,7 +472,9 @@ def conv_c1(x, weight, bias, activation, state, has_initial_state, indices):
         and weight.is_contiguous()
     ):
         register()
-        native_weight = cast(weight, torch.float32).view(1, channels, 1, width)
+        fixed=getattr(q4_gdn_active.get(),"q4_conv_f32",None)
+        native_weight = (fixed if fixed is not None and fixed.shape==weight.shape
+                         else cast(weight, torch.float32)).view(1, channels, 1, width)
         if width != 4:
             raise ValueError("Explicit conv window reduction requires width=4")
         value = ops.qwen_conv_window_reduce(
@@ -479,6 +486,9 @@ def conv_c1(x, weight, bias, activation, state, has_initial_state, indices):
         )
     else:
         raise ValueError("Conv prefill geometry has no explicit graph operation")
+    if fused:
+        scatter(state, indices, joined[:, :, -(width - 1) :])
+        return ops.qwen4_silu(cast(value,x.dtype),1.0).view(channels,count)
     value = ops.tensor_unary(cast(value, x.dtype), 5)
     scatter(state, indices, joined[:, :, -(width - 1) :])
     # Preserve empty_like(x)'s strides, as in the existing portable path.
@@ -575,12 +585,20 @@ class GraphResources:
 
         self.runner = model_runner
         self.single = single_decode_priority()
+        self.model_hbw = getattr(model_runner.model, "_kunpeng_graph_use_hbw", False)
+        make_buckets = getattr(model_runner.model, "create_draft_buckets", None)
+        self.draft_buckets = (
+            make_buckets(model_runner) if model_runner.is_draft_worker and make_buckets else None
+        )
         self.small_hbw = os.environ.get("SGLANG_KUNPENG_QWEN_PREFILL_SMALL_WORKSPACE_HBM") == "1"
         self.cap_bytes = int(os.environ.get("SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB", "0")) * 2**20
         if self.cap_bytes < 0:
             raise ValueError("GRAPH_HBW_CAP_MIB must be nonnegative")
 
     def extend_hbw(self, fb, default):
+        if self.model_hbw:
+            # An explicit model may already own its prefill and hidden staging.
+            return True
         if self.single and self.runner.is_draft_worker and fb.forward_mode.name == "EXTEND":
             hidden = fb.spec_info.hidden_states
             staging = self._hidden_staging()[:hidden.shape[0]]
@@ -597,7 +615,7 @@ class GraphResources:
         )
 
     def prepare_capture(self):
-        if self.small_hbw:
+        if self.small_hbw and not self.model_hbw:
             # A hybrid backend already owns its workspace. For a dense model,
             # derive the local geometry instead of reserving a TP16-only shape.
             if getattr(self.runner.attn_backend, "workspace", None) is None:

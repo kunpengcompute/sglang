@@ -48,7 +48,7 @@ def attached_target_for_draft(target_worker, server_args):
 def configure_borrowed_draft(model_config, target):
     """Copy metadata only; the component and its parameters remain target-owned."""
     result = deepcopy(model_config)
-    if result.hf_config.architectures != ["Qwen3_5ForCausalLMMTP"]:
+    if result.hf_config.architectures not in (["Qwen3_5ForCausalLMMTP"], ["Qwen4ExpForCausalLMMTP"]):
         raise ValueError(
             "Borrowed component requires the existing Qwen MTP model configuration"
         )
@@ -95,7 +95,7 @@ def validate_borrowed_config(runner):
         or runner.tp_size != 16
         or runner.pp_size != 1
         or runner.server_args.nnodes != 1
-        or config.hf_config.architectures != ["Qwen3_5ForCausalLMMTP"]
+        or config.hf_config.architectures not in (["Qwen3_5ForCausalLMMTP"], ["Qwen4ExpForCausalLMMTP"])
         or config.num_hidden_layers != 1
         or config.num_attention_layers != 1
         or config.num_nextn_predict_layers != 1

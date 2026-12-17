@@ -8,7 +8,9 @@ import shutil
 import subprocess
 import time
 from instances import write_json
-from runtime_contract import kernel_source_files, native_source_files, sha256, verify_kernel_source
+from runtime_contract import (
+    check_qwen4_sdk, kernel_source_files, native_source_files, sha256, verify_kernel_source,
+)
 
 
 def build_signature(env):
@@ -32,15 +34,12 @@ def build_signature(env):
     }
 
 
-def main(full=False):
-    source = Path(os.environ['SGLANG_SOURCE']).resolve()
-    deploy = Path(os.environ['DEPLOY_DIR']).resolve()
-    cache = Path(os.environ.get('BUILD_CACHE_DIR') or deploy / 'build').resolve()
-    build, kernel = cache / 'sgl-kernel', cache / 'kernel'
+def build_environment():
     for key in ('PYTHON', 'CC', 'CXX'):
         if not Path(os.environ[key]).is_file():
             raise FileNotFoundError(key + ': ' + os.environ[key])
     env = dict(os.environ)
+    check_qwen4_sdk(env)
     for key in ('LD_PRELOAD', 'PYTHONHOME', 'PYTHONPATH'):
         env.pop(key, None)
     python = Path(env['PYTHON'])
@@ -53,6 +52,17 @@ def main(full=False):
                  str(vendor / 'lib/python3.12/site-packages/torch/lib'),
                  env.get('COMPILER_RUNTIME_LIB', ''), env.get('EXTRA_LIBRARY_PATH', '')]
     env['LD_LIBRARY_PATH'] = ':'.join(p for p in libraries if p)
+    return env
+
+
+def main(full=False):
+    source = Path(os.environ['SGLANG_SOURCE']).resolve()
+    deploy = Path(os.environ['DEPLOY_DIR']).resolve()
+    cache = Path(os.environ.get('BUILD_CACHE_DIR') or deploy / 'build').resolve()
+    build, kernel = cache / 'sgl-kernel', cache / 'kernel'
+    env = build_environment()
+    python = Path(env['PYTHON'])
+    libraries = env['LD_LIBRARY_PATH'].split(':')
     cache.mkdir(parents=True, exist_ok=True)
     deploy.mkdir(parents=True, exist_ok=True)
     with (cache / '.build.lock').open('a+') as lock:

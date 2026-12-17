@@ -3,6 +3,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 
 
@@ -14,6 +16,9 @@ def mtp_settings(env=None):
     steps = int(env.get('SGLANG_SPECULATIVE_NUM_STEPS', '3')) if enabled == '1' else 0
     if enabled == '1' and steps < 1:
         raise ValueError('开启MTP时SGLANG_SPECULATIVE_NUM_STEPS必须为正整数')
+    if env.get("SGLANG_KUNPENG_QWEN4") == "1":
+        if steps != 3 or env.get("SGLANG_ENABLE_SPEC_V2") != "0" or env.get("EP_SIZE") != "16":
+            raise ValueError("Qwen4 single-node deployment requires EP16 and MTP3 with overlap disabled")
     return {'mtp': int(enabled), 'mtp_steps': steps,
             'speculative_algorithm': 'EAGLE' if steps else None,
             'speculative_eagle_topk': 1 if steps else None,
@@ -76,6 +81,13 @@ def native_source_files(source):
             if not k.startswith('sgl-kernel/python/')}
 
 
+def check_qwen4_sdk(env):
+    if env.get("SGLANG_KUNPENG_QWEN4") == "1":
+        header = Path(env["KUTACC_PREFIX"]) / "include/kutacc.h"
+        if not header.is_file() or "KUTACC_FEATURE_SPARSE_QK_16X256" not in header.read_text():
+            raise RuntimeError("Qwen4 requires matching KuTACC headers and libkutacc.so with sparse QK")
+
+
 def environment(dependencies_only=False):
     required = ['PYTHON', 'KUTACC_PREFIX', 'KUPL_PREFIX']
     if not dependencies_only:
@@ -95,6 +107,7 @@ def environment(dependencies_only=False):
     for path in paths:
         if not path.exists():
             raise FileNotFoundError(path)
+    check_qwen4_sdk(os.environ)
     vendor = Path(os.environ['PYTHON']).parent.parent
     kit = Path(os.environ.get('DEPLOY_PAYLOAD_ROOT', os.environ['DEPLOY_TOOLS']))
     if (kit / 'RUNTIME_LOCK.json').is_file():
@@ -237,3 +250,74 @@ def verify_payload(kit):
     expected = {name[4:] for name in manifest if name.startswith('app/')}
     if actual != expected:
         raise RuntimeError('app 中存在未登记或缺失的文件，请重新解压部署包')
+
+
+def validate_images(version):
+    images = version / 'numa_images'
+    payload = version / 'release'
+    package = json.loads((images.parent/'PACKAGE.json').read_text())
+    if package['phase'] != 'COMPLETE':
+        raise RuntimeError('pack未完成，不启动未准备完整的副本')
+    info = json.loads((images/'images.json').read_text())
+    # hostname documents where files were prepared; it is not software identity.
+    if info['runtime_lock_sha256'] != sha256(payload/'RUNTIME_LOCK.json'):
+        raise RuntimeError('NUMA副本与发布版本不同，请使用匹配版本')
+    if Path(info['python_prefix']).resolve() != Path(os.environ['PYTHON']).resolve().parent.parent:
+        raise RuntimeError('NUMA副本引用的Python环境路径已变化，需重新准备副本')
+    expected = {'ranks': 16, 'cpus_per_ddr_numa': 38,
+                'ddr_nodes': list(range(16)), 'hbm_nodes': list(range(16, 32))}
+    if info.get('topology', expected) != expected:
+        raise RuntimeError('NUMA副本拓扑配方不匹配')
+    if len(info['images']) != 16 or any(
+        not Path(name).is_dir() or Path(name).resolve() != (images / f'rank{i}').resolve()
+        for i, name in enumerate(info['images'])
+    ):
+        raise RuntimeError('NUMA副本目录已移动或不完整，不能引用其他部署的绝对路径')
+
+
+def copy_config(target, env):
+    # Keep the three source files together, including for externally maintained configs.
+    if env.get("QWEN_MODEL_CONFIG"):
+        folder = Path(env["QWEN_CONFIG_ROOT"])
+        entry = Path(env["QWEN_MODEL_CONFIG"])
+        if entry.name != str(entry) or not entry.name.endswith((".single.sh", ".pd.sh")):
+            raise ValueError("模型配置文件名须以 .single.sh 或 .pd.sh 结尾")
+        mode = entry.name.split(".")[-2]  # Rendered PD workers run in single-node mode.
+        (target / "config/model").mkdir(parents=True)
+        for name in ("config.paths.sh", f"config.{mode}.common.sh", "model/" + entry.name):
+            shutil.copy2(folder / name, target / "config" / name)
+        if env.get("CLUSTER_STATE_FILE"):
+            shutil.copy2(env["DEPLOY_CONFIG"], target / "node_overrides.sh")
+        (target / "config.sh").write_text('source "$DEPLOY_TOOLS"/' + shlex.quote("config/model/" + entry.name) + "\n")
+    else:
+        path = Path(env["DEPLOY_CONFIG"])
+        shutil.copy2(path, target / "config.sh")
+        for name in ("config.paths.sh", "config.single.sh", "config.pd.sh"):
+            if path.with_name(name).is_file():
+                shutil.copy2(path.with_name(name), target / name)
+
+
+def check_paths(env):
+    paths = {"PYTHON": "", "MODEL_PATH": "config.json", "KUTACC_PREFIX": "lib/libkutacc.so",
+             "KUPL_PREFIX": "lib/libkupl.so", "COMPILER_RUNTIME_LIB": "libomp.so"}
+    if not env.get("DEPLOY_RELEASE"):
+        paths.update(SGLANG_SOURCE="sgl-kernel/csrc/cpu/CMakeLists.txt", CC="", CXX="")
+    if env.get("SGLANG_ENABLE_NOROOT_USER") == "1":
+        paths["PERF_TUNE"] = "root_proxy"
+    if env.get("SGLANG_KUNPENG_GDN_VERIFY_TILELANG") == "1":
+        paths["TL_ROOT"] = "build/libtilelang_module.so"
+    missing = [f"{key}  {Path(env.get(key, '')) / suffix}" for key, suffix in paths.items()
+               if not env.get(key) or not (Path(env[key]) / suffix).exists()]
+    if not env.get("DEPLOY_RELEASE") and not shutil.which("cmake"):
+        missing.append("PATH  cmake")
+    if env.get("SGLANG_KUNPENG_QWEN4") == "1":
+        if not (Path(env["MODEL_PATH"]) / "quant_model_description.json").is_file():
+            missing.append("MODEL_PATH  quant_model_description.json")
+    if missing:
+        raise SystemExit("请核对 config/config.paths.sh 和已安装依赖\\n" + "\\n".join(missing))
+    check_qwen4_sdk(env)
+    mtp_settings(env)
+
+
+if __name__ == "__main__":
+    check_paths(os.environ)

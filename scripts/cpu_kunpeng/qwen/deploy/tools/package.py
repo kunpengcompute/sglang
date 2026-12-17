@@ -5,12 +5,14 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import tempfile
 import sys
+import tempfile
+
+import releases
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.check_dependencies import check as check_dependencies
-from tools.runtime_contract import environment, sha256, snapshot, verify_payload, verify_kernel_source
+from tools.runtime_contract import environment, sha256, snapshot, verify_payload, verify_kernel_source, copy_config
 
 
 def copy_or_link(src, dst, old, counts):
@@ -78,11 +80,9 @@ def build(kit, deploy, reuse_from=None):
     with tempfile.TemporaryDirectory(prefix='.qwen-pack-', dir=deploy) as tmp:
         stage = Path(tmp) / 'qwen_920f_deploy'
         stage.mkdir()
-        for name in ('run.sh', 'start.py', 'config.example.sh', 'config.paths.sh',
-                     'config.single.sh', 'config.pd.sh', 'DEPLOYMENT_CONFIG.md', 'INCREMENTAL.md',
-                     'README.md', 'VERSION.json'):
+        for name in ('run.sh', 'start.py', 'README.md', 'ADVANCED.md', 'VERSION.json'):
             shutil.copy2(kit / name, stage / name)
-        shutil.copy2(env['DEPLOY_CONFIG'], stage / 'config.sh')
+        copy_config(stage, env)
         copy_tree(kit / 'tools', stage / 'tools', parent/'release/tools' if parent else None, counts)
         shutil.copy2(receipt, stage / 'KERNEL_BUILD.json')
         (stage / 'app/sglang/python').mkdir(parents=True)
@@ -180,6 +180,17 @@ def main():
     parser.add_argument('--update', action='store_true', help='Build only if native inputs changed, then publish a new deployment')
     args = parser.parse_args()
     deploy = Path(os.environ['DEPLOY_DIR']).expanduser().resolve()
+    if os.environ.get("QWEN_MODEL_CONFIG"):
+        if os.environ.get("RELEASE_ID"):
+            raise ValueError("已固定历史版本，请直接 start 或先清空 RELEASE_ID 再发布")
+        with releases.publish_lock(deploy):
+            if args.update and not args.reuse_from:
+                args.reuse_from = releases.selected(deploy)
+            return publish(args, deploy)
+    return publish(args, deploy)
+
+
+def publish(args, deploy):
     if (deploy/'release').exists():
         raise FileExistsError('代码更新请设置新的DEPLOY_DIR；旧release不覆盖，BUILD_CACHE_DIR可保持不变')
     if args.update:
@@ -194,6 +205,10 @@ def main():
                     for k,lib in [('KUTACC_PREFIX','libkutacc.so'),('KUPL_PREFIX','libkupl.so')])
             except RuntimeError:
                 pass
+            if reuse_native and record.get('build_signature'):
+                from build_kernel import build_signature, build_environment
+                if build_signature(build_environment()) != record['build_signature']:
+                    raise RuntimeError('工具链或 SDK 变化，请换 BUILD_CACHE_DIR 后执行 build 和 pack')
             if reuse_native:
                 os.environ['KERNEL_BUILD_RECEIPT'] = str(old_receipt)
                 os.environ['KERNEL_PACKAGE_ROOT'] = str(previous/'app/kernel')
@@ -203,8 +218,21 @@ def main():
             record = compile_kernel()
             os.environ['KERNEL_BUILD_RECEIPT'] = str(deploy/'KERNEL_BUILD.json')
             os.environ['KERNEL_PACKAGE_ROOT'] = record['kernel_root']
-    build(Path(os.environ['DEPLOY_TOOLS']), deploy, args.reuse_from)
+    kit = Path(os.environ['DEPLOY_TOOLS'])
+    if os.environ.get('QWEN_MODEL_CONFIG'):
+        parent = args.reuse_from.resolve() if args.reuse_from else None
+        return releases.publish(deploy, kit, parent, build)
+    build(kit, deploy, args.reuse_from)
+    return deploy
 
 
 if __name__ == '__main__':
-    main()
+    if '--deploy' in sys.argv:
+        # Return the exact published directory to this launch, even if another update follows.
+        from contextlib import redirect_stdout
+        sys.argv.remove('--deploy')
+        with redirect_stdout(sys.stderr):
+            version = main()
+        print(version)
+    else:
+        main()

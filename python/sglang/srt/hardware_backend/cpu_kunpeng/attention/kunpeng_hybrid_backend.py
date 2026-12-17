@@ -399,16 +399,17 @@ class KunpengHybridBackend(HybridLinearAttnBackend):
     def __init__(self, runner, full):
         self.runner=runner
         super().__init__(full, KunpengGDNBackend(runner), runner.mambaish_config.full_attention_layer_ids)
-        self.workspace = prefill_graph.resources()
+        resource_factory = getattr(runner.model, "get_kunpeng_prefill_resources", None)
+        self.workspace = resource_factory() if resource_factory is not None else prefill_graph.resources()
         from sglang.srt.hardware_backend.cpu_kunpeng.bf16_lm_head import prepare
-        if runner.pp_group.is_last_rank:
+        if runner.pp_group.is_last_rank and not getattr(runner.model.lm_head, "_qwen4_fixed_pack", False):
             prepare(runner.model.lm_head, runner.kunpeng_runner.weight_hbw_pool)
         for module in runner.model.modules():
             conv = getattr(module, 'conv1d', None)
             attention = getattr(module, 'attn', None)
             if conv is not None and hasattr(attention, 'conv_weights'):
                 attention.conv_weights = conv.weight.view(attention.conv_weights.shape)
-            if hasattr(module,'q_norm') and getattr(module,'rotary_emb',None) is not None:
+            if hasattr(module,'q_norm') and getattr(module,'rotary_emb',None) is not None and not getattr(module, '_kunpeng_owns_rope', False):
                 native_rope_cache(module)
         from sglang.srt.hardware_backend.cpu_kunpeng.qwen.graph_provider import (
             reserve_vision_collectives,

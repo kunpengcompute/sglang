@@ -1,9 +1,8 @@
 {
-  "name": "Qwen920F source build and deployment",
-  "base_commit": "e97174380cab8341d0ebe1429d1e0b19fcdda81e",
-  "mode": "non-MTP or NEXTN/EAGLE MTP",
-  "tool_revision": "20261125_upstream348_sls_tilelang",
-  "launcher_revision": "20261125_upstream348_sls_tilelang",
-  "validation": "Local syntax, semantic kernel-flag equivalence and PD role budgets passed; native build, package and service evidence is recorded per deployment.",
-  "validated_parent_source": "c3e6e1983ac327765572008aa900666c92c8114d; native KuPL SLS and node-local TileLang cache validated on 4P1D"
+  "name": "Qwen 920F source build and deployment",
+  "base_commit": "1a8f3de11fdfb95eaf9cd479779801ee585c1c60",
+  "mode": "Qwen3.8 27B single or PD, Qwen4 35B-A3B Y100 single text MTP3",
+  "tool_revision": "20261217_y100_02",
+  "launcher_revision": "20261217_y100_02",
+  "validation": "Native build, package and service validation are recorded separately per deployment."
 }

@@ -10,12 +10,13 @@ import sys
 import time
 import urllib.request
 from tools.check_dependencies import check as check_dependencies
-from tools.runtime_contract import environment, snapshot, verify, verify_payload, sha256, mtp_settings
+from tools.runtime_contract import environment, snapshot, verify, verify_payload, mtp_settings, copy_config, validate_images
 from tools.resources import Resources, budget, prepare_compute, save as save_json, warning
 from tools import runtime_frequency, instances, runtime_logging
 
-kit = Path(os.environ['DEPLOY_TOOLS'])
+kit = Path(__file__).resolve().parent
 payload = Path(os.environ.get('DEPLOY_PAYLOAD_ROOT', str(kit)))
+release_id = payload.parent.name if payload.parent.parent.name == 'releases' else None
 root = Path(os.environ['WORK_ROOT']).expanduser()
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -139,7 +140,7 @@ def main():
         # Acquire ownership before checking mutable resources or writing pointers.
         with instances.own(root):
             r, logs = instances.create(root, os.environ['DEPLOY_DIR'], os.environ['SERVER_PORT'])
-            state = {'phase': 'PREFLIGHT', 'run': str(r), 'logs': str(logs),
+            state = {'phase': 'PREFLIGHT', 'release_id': release_id, 'run': str(r), 'logs': str(logs),
                      'hostname': socket.gethostname(), 'http_port': int(os.environ['SERVER_PORT']),
                      'owner_pid': os.getpid(), **mtp_settings()}
             publish_state(r, state)
@@ -163,10 +164,11 @@ def preflight(action, r):
     if action == 'deps':
         return env, dependencies, None, None
     if not (payload/'RUNTIME_LOCK.json').is_file():
-        raise RuntimeError('先执行pack，生成DEPLOY_DIR/release和numa_images')
+        raise RuntimeError('请先在源码目录执行 bash run.sh update 及模型配置路径，生成部署包和 NUMA 副本')
     verify_payload(payload)
     current = snapshot(env, dependencies)
     verify(payload, current, r/'RUNTIME_CHECK.json')
+    validate_images(payload.parent)
     if action == 'verify':
         print('部署文件及目标机运行库匹配；未启动模型、未申请HBM。')
         return env, dependencies, current, None
@@ -176,25 +178,6 @@ def preflight(action, r):
     return env, dependencies, current, probe
 
 
-def validate_images(images):
-    package = json.loads((Path(os.environ['DEPLOY_DIR'])/'PACKAGE.json').read_text())
-    if package['phase'] != 'COMPLETE':
-        raise RuntimeError('pack未完成，不启动未准备完整的副本')
-    info = json.loads((images/'images.json').read_text())
-    # hostname documents where files were prepared; it is not software identity.
-    if info['runtime_lock_sha256'] != sha256(payload/'RUNTIME_LOCK.json'):
-        raise RuntimeError('NUMA副本与发布版本不同，请使用匹配版本')
-    if Path(info['python_prefix']).resolve() != Path(os.environ['PYTHON']).resolve().parent.parent:
-        raise RuntimeError('NUMA副本引用的Python环境路径已变化，需重新准备副本')
-    expected = {'ranks': 16, 'cpus_per_ddr_numa': 38,
-                'ddr_nodes': list(range(16)), 'hbm_nodes': list(range(16, 32))}
-    if info.get('topology', expected) != expected:
-        raise RuntimeError('NUMA副本拓扑配方不匹配')
-    if len(info['images']) != 16 or any(Path(name).resolve() != (images/f'rank{i}').resolve()
-                                        for i, name in enumerate(info['images'])):
-        raise RuntimeError('NUMA副本目录已移动或不完整，不能引用其他部署的绝对路径')
-
-
 def start(r, logs):
     env, dependencies, current, probe = preflight('start', r)
     layout = topology()
@@ -202,11 +185,10 @@ def start(r, logs):
         with socket.socket() as probe_port:
             probe_port.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe_port.bind(('0.0.0.0', port))
-    images = Path(os.environ['DEPLOY_DIR'])/'numa_images'
-    validate_images(images)
+    images = payload.parent/'numa_images'
     os.sched_setaffinity(0, range(608))
     assert set(range(608)) <= os.sched_getaffinity(0), '当前进程不能使用所需608个CPU'
-    (r/'config.sh').write_bytes(Path(os.environ['DEPLOY_CONFIG']).read_bytes())
+    copy_config(r, env)
     (r/'IMPORT_PATHS.json').write_text(json.dumps(probe, indent=2)+'\n')
     profile = {k: v for k, v in env.items() if k.startswith(('SGLANG_', 'KUTACC_', 'KUPL_', 'MC_'))
                or k in ('EP_SIZE','PP_SIZE','WORLD_SIZE','HF_HUB_OFFLINE','TRANSFORMERS_OFFLINE',
@@ -217,7 +199,7 @@ def start(r, logs):
     (r/'environment.json').write_text(json.dumps(profile, indent=2)+'\n')
     state = {'phase': 'RESOURCES', 'run': str(r), 'http_port': int(os.environ['SERVER_PORT']),
              'tools_path': str(kit), 'tools_revision': json.loads((kit/'VERSION.json').read_text())['tool_revision'],
-             'payload_root': str(payload), 'topology': layout, 'pd_mode': os.environ.get('DISAGGREGATION_MODE', 'null'), **mtp_settings(), 'hostname': socket.gethostname(), 'owner_pid': os.getpid(), 'logs': str(logs), 'url': 'http://'+('127.0.0.1' if os.environ['SERVER_HOST'] in ('0.0.0.0', '::') else os.environ['SERVER_HOST'])+':'+os.environ['SERVER_PORT']}
+             'release_id': release_id, 'payload_root': str(payload), 'topology': layout, 'pd_mode': os.environ.get('DISAGGREGATION_MODE', 'null'), **mtp_settings(), 'hostname': socket.gethostname(), 'owner_pid': os.getpid(), 'logs': str(logs), 'url': 'http://'+('127.0.0.1' if os.environ['SERVER_HOST'] in ('0.0.0.0', '::') else os.environ['SERVER_HOST'])+':'+os.environ['SERVER_PORT']}
     startup_timeout = int(os.environ.get('PD_START_TIMEOUT', '1800')) if state['pd_mode'] != 'null' else 1800
     service = None
     sampler = None

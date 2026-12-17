@@ -1443,6 +1443,15 @@ class Scheduler(
             and self.server_args.pp_size == 1
             and self.server_args.disaggregation_mode == "null"
         )
+        self.interleave_chunks = 0
+        self._consecutive_prefills = 0
+        if (_is_cpu_920f and os.getenv("SGLANG_KUNPENG_QWEN") == "1"
+                and self.server_args.pp_size == 1
+                and self.server_args.disaggregation_mode == "null"):
+            interval = int(os.getenv("SGLANG_KUNPENG_QWEN_INTERLEAVE_CHUNKS", "0"))
+            if interval < 0 or (interval and (self.interleave_first_decode or self.enable_overlap)):
+                raise ValueError("Chunk interleave needs a nonnegative interval, no overlap and FIRST_DECODE=0")
+            self.interleave_chunks = interval
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None
             and self.server_args.enable_mixed_chunk
@@ -2810,6 +2819,14 @@ class Scheduler(
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm()
         elif (
+            self.interleave_chunks
+            and self._consecutive_prefills >= self.interleave_chunks
+            and not self.running_batch.is_empty()
+            and not self.running_batch.is_prefill_only
+        ):
+            # Decide before the prefill adder reserves any request or KV slots.
+            new_batch = None
+        elif (
             self.interleave_first_decode
             and self.last_batch is not None
             and self.last_batch.forward_mode.is_extend()
@@ -2858,6 +2875,12 @@ class Scheduler(
 
         # Handle ngram embedding
         ret = self._maybe_prepare_ngram_embedding(ret)
+        if self.interleave_chunks:
+            self._consecutive_prefills = (
+                min(self._consecutive_prefills + 1, self.interleave_chunks)
+                if ret is not None and ret.forward_mode.is_extend()
+                else 0
+            )
 
         if ret:
             set_schedule_time_batch(ret)

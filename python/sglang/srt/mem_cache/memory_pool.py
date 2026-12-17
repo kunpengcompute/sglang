@@ -1334,6 +1334,7 @@ class HybridLinearKVPool(KVCache):
         qk_rope_head_dim: int = None,
         start_layer: Optional[int] = None,
         end_layer: Optional[int] = None,
+        mha_pool_factory=None,
     ):
         self.size = size
         self.dtype = dtype
@@ -1357,7 +1358,7 @@ class HybridLinearKVPool(KVCache):
         self.use_mla = use_mla
         if not use_mla:
 
-            TokenToKVPoolClass = MHATokenToKVPool
+            TokenToKVPoolClass = mha_pool_factory or MHATokenToKVPool
 
             if current_platform.is_out_of_tree():
                 TokenToKVPoolClass = current_platform.get_mha_kv_pool_cls()

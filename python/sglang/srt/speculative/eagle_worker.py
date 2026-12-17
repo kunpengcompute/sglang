@@ -193,6 +193,27 @@ def _organize_draft_results_topk1_chain(parents_list, token_list):
     return parent_list, top_scores_index, draft_tokens
 
 
+@contextmanager
+def speculative_draft_state_context(model, req_pool_indices, enabled=True):
+    """Keep temporary draft-chain state separate from accepted-token replay.
+
+    Models with recurrent/index-compression state can opt in. Their chain
+    writes are discarded even on success: draft-extend subsequently rebuilds
+    the accepted rows using the Target hidden states. Other models retain
+    their existing behavior.
+    """
+    begin = getattr(model, "begin_speculative_draft_chain", None)
+    if not enabled or begin is None:
+        yield
+        return
+    end = model.end_speculative_draft_chain
+    begin(req_pool_indices)
+    try:
+        yield
+    finally:
+        end(req_pool_indices)
+
+
 class EAGLEWorker(TpModelWorker):
 
     def __init__(        self,
@@ -985,23 +1006,27 @@ class EAGLEWorker(TpModelWorker):
         can_cuda_graph = self.cuda_graph_runner and self.cuda_graph_runner.can_run(
             forward_batch
         )
-        if can_cuda_graph:
-            parent_list, top_scores_index, draft_tokens = self.cuda_graph_runner.replay(
-                forward_batch
-            )
-        else:
-            forward_batch.can_run_dp_cuda_graph = False
-            if (
-                not forward_batch.forward_mode.is_idle()
-                and self.speculative_num_steps > 1
-            ):
-                # Skip attention backend init for idle mode or 1-step draft
-                self.draft_attn_backend.init_forward_metadata(forward_batch)
-            # Run forward steps
-            with _sched_span("draft_fwd"):
-                parent_list, top_scores_index, draft_tokens = self.draft_forward(
+        with speculative_draft_state_context(
+            self.draft_model_runner.model, forward_batch.req_pool_indices,
+            enabled=not batch.forward_mode.is_idle() and self.speculative_num_steps > 1,
+        ):
+            if can_cuda_graph:
+                parent_list, top_scores_index, draft_tokens = self.cuda_graph_runner.replay(
                     forward_batch
                 )
+            else:
+                forward_batch.can_run_dp_cuda_graph = False
+                if (
+                    not forward_batch.forward_mode.is_idle()
+                    and self.speculative_num_steps > 1
+                ):
+                    # Skip attention backend init for idle mode or 1-step draft
+                    self.draft_attn_backend.init_forward_metadata(forward_batch)
+                # Run forward steps
+                with _sched_span("draft_fwd"):
+                    parent_list, top_scores_index, draft_tokens = self.draft_forward(
+                        forward_batch
+                    )
 
         if batch.forward_mode.is_idle():
             return EagleVerifyInput.create_idle_input(
@@ -1089,6 +1114,9 @@ class EAGLEWorker(TpModelWorker):
         # Forward multiple steps
         scores = None
         topk1 = _is_cpu_920f and self.topk == 1
+        prepare_step = getattr(
+            self.draft_model_runner.model, "prepare_speculative_draft_step", None
+        )
         for i in range(self.speculative_num_steps):
             with _sched_span("draft_select"):
                 if topk1:
@@ -1157,6 +1185,8 @@ class EAGLEWorker(TpModelWorker):
                 self.draft_attn_backend.prepare_step_metadata(i, forward_batch)
 
             # Run forward
+            if prepare_step is not None:
+                prepare_step(forward_batch, i)
             with _sched_span("draft_step_fwd"):
                 logits_output = self.draft_model_runner.forward(
                     forward_batch, skip_attn_backend_init=True
@@ -1469,6 +1499,12 @@ class EAGLEWorker(TpModelWorker):
             model=self.target_worker.model_runner.model,
         )
 
+        commit = getattr(
+            self.target_worker.model_runner.model, "commit_speculative_states", None
+        )
+        if commit is not None:
+            commit(batch.req_pool_indices, accepted_steps)
+
     def forward_draft_extend(
         self,
         batch: ScheduleBatch,
@@ -1545,6 +1581,19 @@ class EAGLEWorker(TpModelWorker):
             self.capture_for_decode(logits_output, forward_batch.spec_info)
 
     def forward_draft_extend_after_decode(self, batch: ScheduleBatch):
+        loc = getattr(batch.spec_info, "unfinished_cache_loc", None)
+        if loc is None:
+            return self._forward_draft_extend_after_decode(batch)
+        if loc.numel() != batch.spec_info.verified_id.numel():
+            raise ValueError("Draft token and cache slot counts must agree")
+        original = batch.out_cache_loc
+        batch.out_cache_loc = loc
+        try:
+            return self._forward_draft_extend_after_decode(batch)
+        finally:
+            batch.out_cache_loc = original
+
+    def _forward_draft_extend_after_decode(self, batch: ScheduleBatch):
         assert isinstance(batch.spec_info, EagleDraftInput)
         with _sched_span("draft_extend_backup"):
             # Backup fields that will be modified in-place

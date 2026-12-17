@@ -918,6 +918,30 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         sync_group_size = len(global_num_tokens)
         attn_tp_size = get_attention_tp_size()
 
+        # This capability means each TP/EP rank consumes the complete token
+        # rows and merges full-H partials. MLA/socket row scattering does not
+        # apply. Keep both M and request count intact, especially accepted
+        # variable-length Draft extends. Existing models keep their defaults.
+        if (
+            _is_cpu_920f
+            and getattr(model_runner.model, "_kunpeng_replicated_token_rows", False)
+            and sync_group_size == 1
+            and get_attention_cp_size() == 1
+        ):
+            num_tokens = int(self.input_ids.numel())
+            global_num_tokens = [num_tokens]
+            self.dp_padding_mode = DpPaddingMode.get_dp_padding_mode(
+                self.is_extend_in_batch, global_num_tokens
+            )
+            self.global_dp_buffer_len = num_tokens
+            set_dp_buffer_len(num_tokens, num_tokens,
+                              self.dp_padding_mode.is_max_len(), global_num_tokens)
+            set_is_extend_in_batch(self.is_extend_in_batch)
+            self.global_num_tokens_cpu = global_num_tokens
+            self.global_num_tokens_gpu.copy_(torch.tensor(global_num_tokens, dtype=self.global_num_tokens_gpu.dtype))
+            TboForwardBatchPreparer.prepare(batch=self, is_draft_worker=model_runner.is_draft_worker)
+            return
+
         if _is_kunpeng_extend_pad and self.forward_mode == ForwardMode.EXTEND:
             # Step mode (SGLANG_KUNPENG_EXTEND_PAD_STEP) rounds to a fixed
             # multiple so the same reference width yields fewer prefill graph

@@ -18,6 +18,7 @@ import uuid
 
 from instances import write_json
 import runtime_logging
+import releases
 
 TOOL = Path(__file__).resolve().parents[1]
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -44,6 +45,7 @@ def base_environment(config):
     # Config is the user's existing trusted shell config, not a new parser/format.
     code = 'import os,json; print(json.dumps(dict(os.environ)))'
     env = {k: v for k, v in os.environ.items() if k not in ('LD_PRELOAD', 'PYTHONPATH', 'PYTHONHOME')}
+    env['DEPLOY_TOOLS'] = str(TOOL)
     out = subprocess.check_output(['bash', '-c', 'set -a; source "$1"; exec "$2" -B -S -c "$3"',
                                    '_', str(config), sys.executable, code], env=env, text=True)
     return json.loads(out.splitlines()[-1])
@@ -187,6 +189,10 @@ def render(plan):
     run = root / 'runs' / (time.strftime('%Y%m%d_%H%M%S') + '_' + uuid.uuid4().hex[:10])
     run.mkdir(parents=True)
     plan = dict(plan, run=str(run), token=uuid.uuid4().hex)
+    if os.environ.get('QWEN_MODEL_CONFIG') and os.environ.get('DEPLOY_RELEASE'):
+        version = Path(os.environ['DEPLOY_RELEASE'])
+        if version.parent.name == 'releases':
+            plan['release_id'] = version.name
     for node in plan['nodes']:
         folder = run / node['id']
         folder.mkdir()
@@ -204,6 +210,8 @@ def render(plan):
             CLUSTER_STATE_FILE=node['state_file'], CLUSTER_TOKEN=plan['token'],
             PD_START_TIMEOUT=plan['start_timeout'],
             CPU_REMAP_SAME_NUMA=0, SGLANG_ENABLE_TOKENIZER_SEPERATE=0, SGLANG_DISAGG_STAGING_BUFFER=0)
+        if plan.get('release_id'):
+            overrides['RELEASE_ID'] = plan['release_id']
         overrides.update(node.get('runtime_overrides', {}))
         if node['pp_size'] > 1:
             overrides['WORLD_SIZE'] = node['tp_size'] * node['pp_size']
@@ -253,6 +261,8 @@ def node_probe(plan, node):
     config = Path(node['config'])
     env = base_environment(config)
     deploy = Path(env['DEPLOY_DIR'])
+    if env.get('QWEN_MODEL_CONFIG'):
+        deploy = releases.selected(deploy, env.get('RELEASE_ID')) or deploy
     for path in (deploy / 'release/RUNTIME_LOCK.json', deploy / 'PACKAGE.json', deploy / 'numa_images/images.json'):
         if not path.is_file():
             raise FileNotFoundError('先完成build/pack，所有节点须可见：' + str(path))

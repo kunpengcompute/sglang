@@ -8,11 +8,17 @@ def declare_projection(module, role):
 
 
 def prepare_dense(module):
+    if getattr(module, "_qwen4_fixed_pack", False):
+        from ..qwen4.linear import prepare_dense as prepare_qwen4_dense
+        return prepare_qwen4_dense(module)
     if tuple(module.weight.shape) != (6, 5120):
         torch.ops.sgl_kernel.bf16_gemm_prepack_kunpeng(module.weight, 1)
 
 
 def apply_dense(module, x, bias=None):
+    if getattr(module, "_qwen4_fixed_pack", False):
+        from ..qwen4.linear import apply_dense as apply_qwen4_dense
+        return apply_qwen4_dense(module, x, bias)
     if bias is not None:
         raise ValueError('Explicit text projection expects bias=False')
     shape = x.shape

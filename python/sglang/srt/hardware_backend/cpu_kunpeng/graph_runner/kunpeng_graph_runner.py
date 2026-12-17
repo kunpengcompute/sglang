@@ -656,6 +656,10 @@ class KunpengGraphRunner:
         for name, param in self.model_runner.model.named_parameters():
             if "embed_tokens" in name:
                 continue
+            if getattr(self.model_runner.model, "_kunpeng_explicit_graph", False):
+                owner = self.model_runner.model.get_submodule(name.rpartition(".")[0])
+                if getattr(owner, "_kunpeng_weight_memory_tier", None) == "ddr":
+                    continue
             if "mlp.experts" in name:
                 if _is_kunpeng_swap_expert or not _hbw_resident_expert:
                     continue
@@ -815,6 +819,13 @@ class KunpengGraphRunner:
 
             self._qwen_graph_resources = GraphResources(self.model_runner)
 
+    def _bind_model_resources(self):
+        move = getattr(self.model_runner.model, "move_kunpeng_resources", None)
+        if move is not None:
+            move(self.weight_hbw_pool)
+        if _is_kunpeng_graph_capture:
+            self.init_graph_capture()
+
     def init_after_model_load(self):
         """Post model-load initialization (HBW weight move + graph capture).
 
@@ -847,8 +858,7 @@ class KunpengGraphRunner:
                 # this the MTP pre-fc stays a plain aten::mm on every draft
                 # step, which dominates draft decode and draft-extend.
                 prepare_mtp_fc(self.model_runner.model, self.weight_hbw_pool)
-            if _is_kunpeng_graph_capture:
-                self.init_graph_capture()
+            self._bind_model_resources()
             return  # No second move/pack/reservation of target-owned weights.
         if _is_kunpeng_hbw_pool:
             self.move_weights_to_hbw()
@@ -864,8 +874,7 @@ class KunpengGraphRunner:
             # them before the first graph fixes their storage addresses.
             prepare_mtp_fc(self.model_runner.model, self.weight_hbw_pool)
             prepare(self.model_runner.model.lm_head, self.weight_hbw_pool)
-        if _is_kunpeng_graph_capture:
-            self.init_graph_capture()
+        self._bind_model_resources()
 
     def is_graph_active(self) -> bool:
         """Check if sglang graph capture/replay is enabled."""
@@ -1010,7 +1019,17 @@ class KunpengGraphRunner:
                         1, dtype=residual.dtype
                     )[:0].view(residual.shape)
 
-                output = self._forward_idle(forward_batch, async_submit=async_submit, **kwargs)
+                if (
+                    getattr(self.model_runner.model, "_kunpeng_replicated_token_rows", False)
+                    and self.model_runner.server_args.dp_size == 1
+                    and self.model_runner.pp_size == 1
+                    and forward_batch.input_ids.numel() == 0
+                ):
+                    output = self.model_runner.model.forward(
+                        forward_batch.input_ids, forward_batch.positions, forward_batch, **kwargs
+                    )
+                else:
+                    output = self._forward_idle(forward_batch, async_submit=async_submit, **kwargs)
             else:
                 # ── Decode ──
                 if not skip_attn_backend_init:
@@ -1402,8 +1421,14 @@ class KunpengGraphRunner:
             time.time() - started,
         )
 
+    def _uses_explicit_graph(self):
+        return (
+            getattr(self.model_runner.attn_backend, "_kunpeng_explicit_graph", False)
+            or getattr(self.model_runner.model, "_kunpeng_explicit_graph", False)
+        )
+
     def _provider_for_forward(self):
-        if getattr(self.model_runner.attn_backend, "_kunpeng_explicit_graph", False):
+        if self._uses_explicit_graph():
             return None
         if not self._graph_provider_resolved:
             from sglang.srt.graph.bindings import resolve_graph_provider
@@ -1493,9 +1518,10 @@ class KunpengGraphRunner:
                 getattr(self.model_runner, "pp_rank", -1),
             )
             return False
-        if getattr(self.model_runner.attn_backend, "_kunpeng_explicit_graph", False):
+        if self._uses_explicit_graph():
             if self._explicit_backend_veto(forward_batch) is not None:
                 return False
+            return self._explicit_backend_unsupported_reason(forward_batch, kwargs) is None
         provider = self._provider_for_forward()
         if getattr(self.model_runner, "borrowed_qwen_target_runner", None) is not None:
             # Attached MTP draft: only the dedicated draft provider may capture
@@ -1673,6 +1699,9 @@ class KunpengGraphRunner:
         use_hbw = not self.model_runner.is_draft_worker
         if self._qwen_graph_resources:
             use_hbw = self._qwen_graph_resources.extend_hbw(forward_batch, use_hbw)
+            buckets = self._qwen_graph_resources.draft_buckets
+            if buckets is not None and forward_batch.forward_mode.name == "DRAFT_EXTEND":
+                return buckets.forward(self, forward_batch, use_hbw, kwargs)
         inputs = self._build_kunpeng_graph_inputs(forward_batch, kwargs)
         return self._graph_forward(
             forward_batch,
@@ -1739,9 +1768,15 @@ class KunpengGraphRunner:
         self, forward_batch: ForwardBatch, kwargs: dict
     ) -> List[torch.Tensor]:
         backend = self._resolve_attn_backend(self.model_runner, forward_batch)
+        model = self.model_runner.model
+        model_inputs = getattr(model, "get_kunpeng_graph_inputs", None)
+        if model_inputs is not None:
+            model.prepare_forward_batch(forward_batch)
         if hasattr(backend, "get_graph_inputs"):
             self._graph_bindings = None
             inputs = list(backend.get_graph_inputs(forward_batch))
+            if model_inputs is not None:
+                inputs.extend(model_inputs(forward_batch))
             proxy = kwargs.get("pp_proxy_tensors")
             if self.model_runner.support_pp and proxy is not None:
                 seen = {tensor.untyped_storage().data_ptr() for tensor in inputs}
@@ -1752,6 +1787,9 @@ class KunpengGraphRunner:
                             inputs.append(tensor)
                             seen.add(base)
             return inputs
+        if model_inputs is not None:
+            self._graph_bindings = None
+            return list(model_inputs(forward_batch))
         provider = self._provider_for_forward()
         if provider is not None:
             with self._forward_hbw_scope():
@@ -2160,8 +2198,12 @@ class KunpengGraphRunner:
                 )
                 raise
 
+        model_fixed = getattr(self.model_runner.model, "get_kunpeng_graph_fixed_tensors", None)
+        if model_fixed is not None:
+            fixed.extend(model_fixed(forward_batch))
         if hasattr(backend, "get_graph_fixed_tensors"):
             fixed.extend(backend.get_graph_fixed_tensors(forward_batch))
+        if model_fixed is not None or hasattr(backend, "get_graph_fixed_tensors"):
             seen = set()
             return [t for t in fixed if not (t.untyped_storage().data_ptr() in seen or seen.add(t.untyped_storage().data_ptr()))]
         for kv in self.model_runner.token_to_kv_pool.kv_buffer:
@@ -2552,6 +2594,9 @@ class KunpengGraphRunner:
             ),)
         if self._graph_bindings is not None:
             graph_cache_key += (self._graph_bindings.cache_signature(),)
+        signature = getattr(self.model_runner.model, "get_kunpeng_graph_cache_signature", None)
+        if signature is not None:
+            graph_cache_key += (signature(forward_batch),)
 
         decode_coverage = None
         if self._graph_bindings is not None and forward_batch.forward_mode.is_decode():
@@ -2594,7 +2639,8 @@ class KunpengGraphRunner:
                 # partial views of its registered inputs (the verify index
                 # tables are sliced to the verify batch).
                 capture_options = getattr(
-                    self.model_runner.attn_backend, "capture_options", {}
+                    self.model_runner.model, "capture_options",
+                    getattr(self.model_runner.attn_backend, "capture_options", {}),
                 )
             with capture(inputs=inputs, fixed=fixed, **capture_options), context:
                 # pp_proxy_tensors must be passed to model.forward() even in
@@ -2791,6 +2837,10 @@ class KunpengGraphRunner:
                 has_pp_topk,
                 has_mtp_topk,
             ) = self._sglang_graph_cache[graph_cache_key]
+
+        if getattr(forward_batch, "_warm_capture_only", False):
+            # Synthetic draft inputs have no real request or KV ownership.
+            return None
 
         t0 = time.time()
         # With SGLANG_SCHEDULER_SKIP_ALL_GATHER the scheduler issues an idle

@@ -1,2 +1,2 @@
-# Default example: 4P+1D. Use config.single.sh for one-node mixed service.
-source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/config.pd.sh" # 兼容旧示例入口；实际参数统一在config.pd.sh中维护。
+# 兼容旧入口。修改 config/model/config.qwen38_27b.pd.sh，复制到源码外时请复制整个 config 目录。
+source "$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/config/model/config.qwen38_27b.pd.sh"

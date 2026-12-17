@@ -83,7 +83,8 @@ static void paged_mqa_logits_topk_kunpeng_impl(
     const at::Tensor &q, const at::Tensor &cur_kv_cache, const at::Tensor &weight,
     const at::Tensor &block_tables, const at::Tensor &seq_lens, const at::Tensor &cur_lens,
     const at::Tensor &output, const at::Tensor &workspace,
-    int64_t topk, int64_t output_coord, int64_t mode, int64_t row_start, int64_t row_rows)
+    int64_t topk, int64_t output_coord, int64_t mode, int64_t row_start, int64_t row_rows,
+    bool window_only = false)
 {
 #if SGLANG_KUTACC_HAS_DSA_INDEXER
     auto kt_q = to_kutacc<bfloat16_t, 3>(q);
@@ -104,13 +105,15 @@ static void paged_mqa_logits_topk_kunpeng_impl(
     schedule.row_start = static_cast<int32_t>(row_start);
     schedule.row_rows = static_cast<int32_t>(row_rows);
 
-    // Windowed (TP-sharded) scoring only writes the rows inside this rank's
-    // window; rows outside keep whatever the buffer held from a previous
-    // batch (raw heap bytes / stale index ids) and a NaN query row produces no
-    // candidate at all, so the consumer would read that residue as KV slot
-    // ids. Pre-fill with the "no candidate" sentinel -1 so every unwritten
-    // row is a no-op for the consumer's pos >= 0 filter.
-    if (row_start != 0 || row_rows >= 0) {
+    // Ordinary consumers may inspect the entire output, including unscored rows.
+    // Qwen4 gathers only the local query window, so other ranks' rows stay untouched.
+    if (window_only) {
+        TORCH_CHECK(output.dim() == 2 && output.is_contiguous() && row_start >= 0 &&
+                    row_rows > 0 && row_start <= output.size(0) - row_rows,
+                    "qwen4_topk_window: invalid output layout or row range");
+        auto *first = output.data_ptr<int32_t>() + row_start * output.size(1);
+        std::fill_n(first, row_rows * output.size(1), -1);
+    } else if (row_start != 0 || row_rows >= 0) {
         int32_t *out_p = output.data_ptr<int32_t>();
         std::fill(out_p, out_p + output.numel(), -1);
     }
@@ -136,6 +139,16 @@ void paged_mqa_logits_topk_kunpeng(at::Tensor q, at::Tensor cur_kv_cache,
     paged_mqa_logits_topk_kunpeng_impl(q, cur_kv_cache, weight, block_tables, seq_lens, cur_lens,
                                        output, workspace, topk, output_coord,
                                        mode, row_start, row_rows);
+}
+
+void qwen4_topk_window(at::Tensor q, at::Tensor cur_kv_cache, at::Tensor weight,
+                       at::Tensor block_tables, at::Tensor seq_lens, at::Tensor cur_lens,
+                       at::Tensor output, at::Tensor workspace, int64_t topk, int64_t output_coord,
+                       int64_t mode, int64_t row_start, int64_t row_rows)
+{
+    paged_mqa_logits_topk_kunpeng_impl(q, cur_kv_cache, weight, block_tables, seq_lens, cur_lens,
+                                       output, workspace, topk, output_coord,
+                                       mode, row_start, row_rows, /*window_only=*/true);
 }
 
 // Workspace bytes for paged_mqa_logits_topk_kunpeng, sized by kutacc: one
