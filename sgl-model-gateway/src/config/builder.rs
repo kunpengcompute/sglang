@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use smg_mcp::McpConfig;
 
 use super::{
@@ -211,6 +213,27 @@ impl RouterConfigBuilder {
 
     pub fn rate_limit_tokens_per_second(mut self, tokens: i32) -> Self {
         self.config.rate_limit_tokens_per_second = Some(tokens);
+        self
+    }
+
+    /// Replace the per-worker concurrency limit map (URL -> max in-flight).
+    /// Workers not present are unlimited.
+    pub fn worker_concurrency_limits(mut self, limits: HashMap<String, usize>) -> Self {
+        self.config.worker_concurrency_limits = limits;
+        self
+    }
+
+    /// Replace the per-worker in-flight prompt-token limit map (URL -> max
+    /// tokens). Workers not present are unlimited.
+    pub fn worker_token_limits(mut self, limits: HashMap<String, usize>) -> Self {
+        self.config.worker_token_limits = limits;
+        self
+    }
+
+    /// Automatically limit in-flight prefill prompt tokens on PP > 1 workers
+    /// by their reported `max_total_num_tokens` capacity.
+    pub fn worker_pp_prefill_token_limit(mut self, enabled: bool) -> Self {
+        self.config.worker_pp_prefill_token_limit = enabled;
         self
     }
 

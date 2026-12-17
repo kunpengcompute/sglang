@@ -327,6 +327,44 @@ struct CliArgs {
     #[arg(long, help_heading = "Rate Limiting")]
     rate_limit_tokens_per_second: Option<i32>,
 
+    /// Per-worker concurrency limit as `URL=LIMIT` (repeatable). Only the
+    /// listed worker is throttled; unlisted workers stay unlimited. LIMIT must
+    /// be > 0. At routing time a worker at its limit is skipped in favor of
+    /// another idle worker; if all are at limit the request waits up to
+    /// queue-timeout-secs, then returns 408.
+    #[arg(
+        long = "worker-concurrency-limit",
+        value_name = "URL=LIMIT",
+        help_heading = "Rate Limiting"
+    )]
+    worker_concurrency_limits: Vec<String>,
+
+    /// Per-worker in-flight prompt-token limit as `URL=LIMIT` (repeatable).
+    /// Caps the sum of prompt tokens of in-flight requests routed to the
+    /// listed worker; unlisted workers stay unlimited. Prompt tokens are
+    /// counted with the gateway tokenizer, so `--model-path` (or
+    /// `--tokenizer-path`) is required for this to take effect. Requests larger
+    /// than the limit, or whose prompt size cannot be determined, are rejected.
+    /// If all candidates are full the request waits up to queue-timeout-secs,
+    /// then returns 408.
+    #[arg(
+        long = "worker-token-limit",
+        value_name = "URL=LIMIT",
+        help_heading = "Rate Limiting"
+    )]
+    worker_token_limits: Vec<String>,
+
+    /// Automatically limit in-flight prompt tokens on prefill workers whose
+    /// reported pipeline-parallel size is greater than one, using each
+    /// worker's reported `max_total_num_tokens` as the limit. Explicit
+    /// `--worker-token-limit URL=LIMIT` entries take precedence.
+    #[arg(
+        long = "worker-pp-prefill-token-limit",
+        default_value_t = false,
+        help_heading = "Rate Limiting"
+    )]
+    worker_pp_prefill_token_limit: bool,
+
     // ==================== Retry Configuration ====================
     /// Maximum number of retry attempts
     #[arg(long, default_value_t = 5, help_heading = "Retry Configuration")]
@@ -632,6 +670,61 @@ fn parse_role_mapping(mapping: &str) -> Option<(String, Role)> {
         }
     };
     Some((idp_role, gateway_role))
+}
+
+/// Parse repeatable `URL=LIMIT` entries into a per-worker concurrency limit map.
+///
+/// Uses `rsplit_once('=')` so URLs that themselves contain `=` (e.g. query
+/// strings) keep parsing as long as the final segment is the numeric limit.
+fn parse_worker_concurrency_limits(
+    entries: &[String],
+) -> ConfigResult<HashMap<String, usize>> {
+    parse_worker_limits(entries, "worker_concurrency_limit")
+}
+
+/// Parse repeatable `URL=LIMIT` entries into a per-worker token limit map.
+fn parse_worker_token_limits(entries: &[String]) -> ConfigResult<HashMap<String, usize>> {
+    parse_worker_limits(entries, "worker_token_limit")
+}
+
+fn parse_worker_limits(
+    entries: &[String],
+    field: &str,
+) -> ConfigResult<HashMap<String, usize>> {
+    let mut limits = HashMap::new();
+    for entry in entries {
+        let (url, limit_str) =
+            entry
+                .rsplit_once('=')
+                .ok_or_else(|| ConfigError::InvalidValue {
+                    field: field.to_string(),
+                    value: entry.clone(),
+                    reason: "Expected format URL=LIMIT".to_string(),
+                })?;
+        if url.is_empty() {
+            return Err(ConfigError::InvalidValue {
+                field: field.to_string(),
+                value: entry.clone(),
+                reason: "URL must not be empty".to_string(),
+            });
+        }
+        let limit = limit_str
+            .parse::<usize>()
+            .map_err(|_| ConfigError::InvalidValue {
+                field: field.to_string(),
+                value: entry.clone(),
+                reason: "LIMIT must be a positive integer".to_string(),
+            })?;
+        if limit == 0 {
+            return Err(ConfigError::InvalidValue {
+                field: field.to_string(),
+                value: entry.clone(),
+                reason: "LIMIT must be > 0 (omit the worker for unlimited)".to_string(),
+            });
+        }
+        limits.insert(url.to_string(), limit);
+    }
+    Ok(limits)
 }
 
 /// Parse control plane API key from CLI format "id:name:role:key"
@@ -989,6 +1082,10 @@ impl CliArgs {
             None
         };
 
+        let worker_concurrency_limits =
+            parse_worker_concurrency_limits(&self.worker_concurrency_limits)?;
+        let worker_token_limits = parse_worker_token_limits(&self.worker_token_limits)?;
+
         let builder = RouterConfig::builder()
             .mode(mode)
             .policy(policy)
@@ -1041,6 +1138,9 @@ impl CliArgs {
                 (!self.request_id_headers.is_empty()).then(|| self.request_id_headers.clone()),
             )
             .maybe_rate_limit_tokens_per_second(self.rate_limit_tokens_per_second)
+            .worker_concurrency_limits(worker_concurrency_limits)
+            .worker_token_limits(worker_token_limits)
+            .worker_pp_prefill_token_limit(self.worker_pp_prefill_token_limit)
             .maybe_model_path(self.model_path.as_ref())
             .maybe_tokenizer_path(self.tokenizer_path.as_ref())
             .maybe_chat_template(self.chat_template.as_ref())

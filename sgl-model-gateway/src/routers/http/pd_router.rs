@@ -1,4 +1,7 @@
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use async_trait::async_trait;
 use axum::{
@@ -13,14 +16,16 @@ use reqwest::Client;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio_stream::wrappers::UnboundedReceiverStream;
-use tracing::{debug, error, warn};
+use tracing::{debug, error, info, warn};
 
 use super::pd_types::api_path;
 use crate::{
     config::types::RetryConfig,
     core::{
-        is_retryable_status, HashRing, RetryExecutor, Worker, WorkerLoadGuard, WorkerRegistry,
-        WorkerType, UNKNOWN_MODEL_ID,
+        is_retryable_status, wait_for_capacity, HashRing, RetryExecutor, Worker,
+        WorkerCapacityError, WorkerConcurrencyLimiter, WorkerLoadGuard, WorkerRegistry,
+        WorkerTokenGuard, WorkerType, UNKNOWN_MODEL_ID, WORKER_LIMIT_TIMEOUT_MESSAGE,
+        WORKER_REQUEST_TOO_LARGE_MESSAGE, WORKER_WAIT_POLL_INTERVAL,
     },
     observability::{
         events::{self, Event},
@@ -31,7 +36,7 @@ use crate::{
     protocols::{
         chat::{ChatCompletionRequest, ChatMessage, MessageContent},
         classify::ClassifyRequest,
-        common::{InputIds, StringOrArray},
+        common::{GenerationRequest, InputIds, StringOrArray},
         completion::CompletionRequest,
         embedding::EmbeddingRequest,
         generate::GenerateRequest,
@@ -40,11 +45,15 @@ use crate::{
     routers::{
         error,
         grpc::utils::{error_type_from_status, route_to_endpoint},
-        header_utils, RouterTrait,
+        header_utils,
+        prompt_tokens::{
+            count_chat_prompt_tokens, count_completion_prompt_tokens, count_prompt_tokens,
+        },
+        RouterTrait,
     },
+    tokenizer::TokenizerRegistry,
 };
 
-#[derive(Debug)]
 pub struct PDRouter {
     pub worker_registry: Arc<WorkerRegistry>,
     pub policy_registry: Arc<PolicyRegistry>,
@@ -52,6 +61,27 @@ pub struct PDRouter {
     pub retry_config: RetryConfig,
     pub api_key: Option<String>,
     pub enable_igw: bool,
+    /// Per-worker concurrency limits (empty = disabled).
+    pub worker_limits: WorkerConcurrencyLimiter,
+    /// Gateway tokenizer registry, used to count prompt tokens for
+    /// token-based per-worker admission.
+    pub tokenizer_registry: Arc<TokenizerRegistry>,
+    /// How long to wait for a worker slot when all candidates are at their
+    /// per-worker limit (reuses `queue_timeout_secs`).
+    pub worker_limit_wait_timeout: Duration,
+}
+
+impl std::fmt::Debug for PDRouter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PDRouter")
+            .field("worker_registry", &self.worker_registry)
+            .field("policy_registry", &self.policy_registry)
+            .field("retry_config", &self.retry_config)
+            .field("enable_igw", &self.enable_igw)
+            .field("worker_limits", &self.worker_limits)
+            .field("worker_limit_wait_timeout", &self.worker_limit_wait_timeout)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone)]
@@ -61,6 +91,8 @@ struct PDRequestContext<'a> {
     is_stream: bool,
     return_logprob: bool,
     request_text: Option<String>,
+    /// Prompt token cost used by the per-worker token limit.
+    prompt_tokens: Option<usize>,
     model_id: Option<&'a str>,
     headers: Option<HeaderMap>,
 }
@@ -158,6 +190,13 @@ impl PDRouter {
     }
 
     pub async fn new(ctx: &Arc<crate::app_context::AppContext>) -> Result<Self, String> {
+        info!(
+            worker_concurrency_limits = ?ctx.router_config.worker_concurrency_limits,
+            worker_token_limits = ?ctx.router_config.worker_token_limits,
+            worker_pp_prefill_token_limit = ctx.router_config.worker_pp_prefill_token_limit,
+            queue_timeout_secs = ctx.router_config.queue_timeout_secs,
+            "Per-worker request/token limiter configuration"
+        );
         Ok(PDRouter {
             worker_registry: Arc::clone(&ctx.worker_registry),
             policy_registry: Arc::clone(&ctx.policy_registry),
@@ -165,6 +204,15 @@ impl PDRouter {
             retry_config: ctx.router_config.effective_retry_config(),
             api_key: ctx.router_config.api_key.clone(),
             enable_igw: ctx.router_config.enable_igw,
+            worker_limits: WorkerConcurrencyLimiter::new_with_token_limits(
+                ctx.router_config.worker_concurrency_limits.clone(),
+                ctx.router_config.worker_token_limits.clone(),
+            )
+            .with_pp_prefill_token_limit(
+                ctx.router_config.worker_pp_prefill_token_limit,
+            ),
+            tokenizer_registry: ctx.tokenizer_registry.clone(),
+            worker_limit_wait_timeout: Duration::from_secs(ctx.router_config.queue_timeout_secs),
         })
     }
 
@@ -306,16 +354,31 @@ impl PDRouter {
                     let shared_request = Arc::clone(&shared_request);
                     let context = context.clone();
                     async move {
-                        let (prefill, decode) = match self
+                        let (prefill, decode, prefill_token_guard) = match self
                             .select_pd_pair(
                                 context.request_text.as_deref(),
                                 context.model_id,
                                 context.headers.as_ref(),
+                                context.prompt_tokens,
                             )
                             .await
                         {
                             Ok(pair) => pair,
                             Err(e) => {
+                                if e == WORKER_LIMIT_TIMEOUT_MESSAGE {
+                                    return error::create_error(
+                                        StatusCode::REQUEST_TIMEOUT,
+                                        "worker_concurrency_timeout",
+                                        e,
+                                    );
+                                }
+                                if e == WORKER_REQUEST_TOO_LARGE_MESSAGE {
+                                    return error::create_error(
+                                        StatusCode::PAYLOAD_TOO_LARGE,
+                                        "worker_request_too_large",
+                                        e,
+                                    );
+                                }
                                 return Self::handle_server_selection_error(e);
                             }
                         };
@@ -348,6 +411,7 @@ impl PDRouter {
                                 context,
                                 Arc::clone(&prefill),
                                 Arc::clone(&decode),
+                                prefill_token_guard,
                                 start_time,
                             )
                             .await;
@@ -419,8 +483,9 @@ impl PDRouter {
         &self,
         res: reqwest::Response,
         context: &PDRequestContext<'_>,
-        prefill: Arc<dyn Worker>,
         decode: Arc<dyn Worker>,
+        load_guards: (WorkerLoadGuard, WorkerLoadGuard),
+        prefill_token_guard: Option<WorkerTokenGuard>,
     ) -> Response {
         let status = res.status();
 
@@ -454,8 +519,8 @@ impl PDRouter {
                 context.return_logprob,
                 Some(decode_url),
                 Some(response_headers),
-                prefill,
-                decode,
+                load_guards,
+                prefill_token_guard,
             )
         } else {
             // Handle non-streaming error response
@@ -537,14 +602,20 @@ impl PDRouter {
         context: PDRequestContext<'_>,
         prefill: Arc<dyn Worker>,
         decode: Arc<dyn Worker>,
+        prefill_token_guard: Option<WorkerTokenGuard>,
         _start_time: Instant,
     ) -> Response {
-        // For non-streaming: use guard for automatic load management
-        // For streaming: load will be managed in create_streaming_response
-        let _prefill_guard =
-            (!context.is_stream).then(|| WorkerLoadGuard::new(prefill.clone(), headers));
-        let _decode_guard =
-            (!context.is_stream).then(|| WorkerLoadGuard::new(decode.clone(), headers));
+        // Admission and load accounting must start before the prefill request
+        // is sent, including for streaming requests. Attaching the guards only
+        // after the prefill response would leave the entire prefill (and its
+        // HiCache prefetch) outside the in-flight limits.
+        let prefill_guard = WorkerLoadGuard::new(prefill.clone(), headers);
+        let decode_guard = WorkerLoadGuard::new(decode.clone(), headers);
+        let _prefill_token_guard = prefill_token_guard;
+        // Prompt-token limiting exists to pace L3 prefetch on prefill
+        // workers (the PP16 entry point). Decode workers never run prefill
+        // or touch the L3 prefetch path, so charging them would only
+        // throttle unrelated decode capacity.
 
         let mut headers_with_trace = headers.cloned().unwrap_or_default();
         inject_trace_context_http(&mut headers_with_trace);
@@ -596,7 +667,13 @@ impl PDRouter {
                     );
 
                     return self
-                        .handle_decode_error_response(res, &context, prefill, decode)
+                        .handle_decode_error_response(
+                            res,
+                            &context,
+                            decode,
+                            (prefill_guard, decode_guard),
+                            _prefill_token_guard,
+                        )
                         .await;
                 }
 
@@ -646,8 +723,8 @@ impl PDRouter {
                         context.return_logprob,
                         None,
                         Some(response_headers),
-                        prefill,
-                        decode,
+                        (prefill_guard, decode_guard),
+                        _prefill_token_guard,
                     )
                 } else {
                     // Non-streaming response
@@ -704,7 +781,8 @@ impl PDRouter {
         request_text: Option<&str>,
         model_id: Option<&str>,
         headers: Option<&HeaderMap>,
-    ) -> Result<(Arc<dyn Worker>, Arc<dyn Worker>), String> {
+        prompt_tokens: Option<usize>,
+    ) -> Result<(Arc<dyn Worker>, Arc<dyn Worker>, Option<WorkerTokenGuard>), String> {
         let effective_model_id = if !self.enable_igw { None } else { model_id };
 
         debug!(
@@ -742,16 +820,39 @@ impl PDRouter {
             .worker_registry
             .get_hash_ring(effective_model_id.unwrap_or(UNKNOWN_MODEL_ID));
 
-        let prefill = Self::pick_worker_by_policy_arc(
-            &prefill_workers,
-            &*prefill_policy,
-            request_text,
-            headers,
-            hash_ring.clone(),
-            "prefill",
-        )
-        .await?;
+        let deadline = Instant::now() + self.worker_limit_wait_timeout;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let (prefill, prefill_token_guard) = if let Some(tokens) = prompt_tokens {
+            Self::pick_prefill_worker_waiting_token_capacity(
+                &prefill_workers,
+                &*prefill_policy,
+                request_text,
+                headers,
+                hash_ring.clone(),
+                &self.worker_limits,
+                tokens,
+                remaining,
+            )
+            .await?
+        } else {
+            // Health checks and other routes without a prompt bypass token
+            // reservation.
+            let prefill = Self::pick_worker_by_policy_arc(
+                &prefill_workers,
+                &*prefill_policy,
+                request_text,
+                headers,
+                hash_ring.clone(),
+                "prefill",
+                &self.worker_limits,
+                remaining,
+                None,
+            )
+            .await?;
+            (prefill, None)
+        };
 
+        let remaining = deadline.saturating_duration_since(Instant::now());
         let decode = Self::pick_worker_by_policy_arc(
             &decode_workers,
             &*decode_policy,
@@ -759,6 +860,11 @@ impl PDRouter {
             headers,
             hash_ring,
             "decode",
+            &self.worker_limits,
+            remaining,
+            // The token budget protects prefill workers' L3 prefetch path.
+            // Decode workers are governed by the request-count limit only.
+            None,
         )
         .await?;
 
@@ -777,7 +883,154 @@ impl PDRouter {
             decode_policy.name(),
         );
 
-        Ok((prefill, decode))
+        Ok((prefill, decode, prefill_token_guard))
+    }
+
+    /// Select one prefill worker via the policy, then wait for that same
+    /// worker's capacity instead of falling back to another worker when its
+    /// per-worker limit is currently full.
+    ///
+    /// Policies such as grouped long/short routing intentionally pin a request
+    /// to a particular worker. Filtering out a full worker before policy
+    /// selection would silently reroute its queued requests to an unrelated
+    /// worker; here the policy picks first and the request queues for that
+    /// worker until budget frees up or the deadline expires.
+    async fn pick_prefill_worker_waiting_token_capacity(
+        workers: &[Arc<dyn Worker>],
+        policy: &dyn LoadBalancingPolicy,
+        request_text: Option<&str>,
+        headers: Option<&HeaderMap>,
+        hash_ring: Option<Arc<HashRing>>,
+        worker_limits: &WorkerConcurrencyLimiter,
+        prompt_tokens: usize,
+        wait_timeout: Duration,
+    ) -> Result<(Arc<dyn Worker>, Option<WorkerTokenGuard>), String> {
+        if workers.is_empty() {
+            return Err(
+                "No prefill workers available. Please check if prefill servers are configured and healthy."
+                    .to_string(),
+            );
+        }
+
+        let wait_started = Instant::now();
+        let deadline = wait_started + wait_timeout;
+        let available: Vec<Arc<dyn Worker>> = workers
+            .iter()
+            .filter(|w| w.is_available())
+            .cloned()
+            .collect();
+        if available.is_empty() {
+            return Err(
+                "No available prefill workers (all circuits open or unhealthy)".to_string(),
+            );
+        }
+
+        // Only discard workers whose single-request token limit can never fit
+        // this prompt. A full worker stays selectable so the policy can pin
+        // the request to it and we wait for its budget to be released.
+        let feasible: Vec<Arc<dyn Worker>> = available
+            .iter()
+            .filter(|w| {
+                worker_limits
+                    .effective_token_limit_for_worker(w.as_ref())
+                    .is_none_or(|limit| prompt_tokens <= limit)
+            })
+            .cloned()
+            .collect();
+        if feasible.is_empty() {
+            let limits: Vec<String> = workers
+                .iter()
+                .map(|w| {
+                    let limit = worker_limits.effective_token_limit_for_worker(w.as_ref());
+                    match limit {
+                        Some(v) => format!("{}={}", w.url(), v),
+                        None => format!("{}=unlimited", w.url()),
+                    }
+                })
+                .collect();
+            warn!(
+                worker_type = "prefill",
+                request_tokens = prompt_tokens,
+                limits = ?limits,
+                "Request prompt exceeds per-worker token limit"
+            );
+            return Err(WORKER_REQUEST_TOO_LARGE_MESSAGE.to_string());
+        }
+
+        let selected_idx = policy
+            .select_worker(
+                &feasible,
+                &SelectWorkerInfo {
+                    request_text,
+                    tokens: None,
+                    headers,
+                    hash_ring,
+                },
+            )
+            .await
+            .ok_or_else(|| {
+                format!(
+                    "Policy {} failed to select a prefill worker",
+                    policy.name()
+                )
+            })?;
+        let prefill = feasible[selected_idx].clone();
+        let token_limit = worker_limits.effective_token_limit_for_worker(prefill.as_ref());
+        let request_limit = worker_limits.limit_for(prefill.url());
+
+        loop {
+            if !prefill.is_available() {
+                return Err(
+                    "No available prefill workers (all circuits open or unhealthy)".to_string(),
+                );
+            }
+
+            let request_blocked =
+                !worker_limits.has_capacity(prefill.url(), prefill.load());
+            if !request_blocked {
+                if let Some(limit) = token_limit {
+                    if let Some(guard) =
+                        WorkerTokenGuard::try_reserve(prefill.clone(), prompt_tokens, limit)
+                    {
+                        let inflight_tokens = prefill.token_load();
+                        if inflight_tokens >= limit {
+                            info!(
+                                worker_type = "prefill",
+                                worker = %prefill.url(),
+                                request_tokens = prompt_tokens,
+                                inflight_tokens,
+                                token_limit = limit,
+                                waited_ms = wait_started.elapsed().as_millis() as u64,
+                                "Worker prompt-token budget reached limit"
+                            );
+                        }
+                        return Ok((prefill, Some(guard)));
+                    }
+                } else {
+                    return Ok((prefill, None));
+                }
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                warn!(
+                    worker_type = "prefill",
+                    worker = %prefill.url(),
+                    request_tokens = prompt_tokens,
+                    inflight_tokens = prefill.token_load(),
+                    token_limit = ?token_limit,
+                    request_limit = ?request_limit,
+                    waited_ms = wait_started.elapsed().as_millis() as u64,
+                    "Timed out waiting for worker prompt-token budget"
+                );
+                return Err(WORKER_LIMIT_TIMEOUT_MESSAGE.to_string());
+            }
+
+            // Stay quiet while queued. Only the timeout path (or the
+            // "reached limit" event on admission) emits a log.
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            tokio::time::sleep(WORKER_WAIT_POLL_INTERVAL.min(remaining)).await;
+        }
     }
 
     async fn pick_worker_by_policy_arc(
@@ -787,6 +1040,9 @@ impl PDRouter {
         headers: Option<&HeaderMap>,
         hash_ring: Option<Arc<HashRing>>,
         worker_type: &str,
+        worker_limits: &WorkerConcurrencyLimiter,
+        wait_timeout: Duration,
+        prompt_tokens: Option<usize>,
     ) -> Result<Arc<dyn Worker>, String> {
         if workers.is_empty() {
             return Err(format!(
@@ -795,18 +1051,60 @@ impl PDRouter {
             ));
         }
 
-        let available_workers: Vec<Arc<dyn Worker>> = workers
-            .iter()
-            .filter(|w| w.is_available())
-            .cloned()
-            .collect();
-
-        if available_workers.is_empty() {
-            return Err(format!(
-                "No available {} workers (all circuits open or unhealthy)",
-                worker_type
-            ));
-        }
+        // Wait (bounded) until a worker is under its per-worker concurrency
+        // limit. With no per-worker limits this only filters by availability.
+        let wait_started = Instant::now();
+        let wait_result = wait_for_capacity(worker_limits, workers, prompt_tokens, wait_timeout).await;
+        let waited_ms = wait_started.elapsed().as_millis() as u64;
+        let available_workers = match wait_result {
+            Ok(workers) => {
+                if waited_ms >= 50 {
+                    info!(
+                        worker_type = %worker_type,
+                        request_tokens = ?prompt_tokens,
+                        waited_ms,
+                        available = workers.len(),
+                        "Waited for worker capacity"
+                    );
+                }
+                workers
+            }
+            Err(WorkerCapacityError::NoWorkers) => {
+                return Err(format!(
+                    "No available {} workers (all circuits open or unhealthy)",
+                    worker_type
+                ));
+            }
+            Err(WorkerCapacityError::Timeout) => {
+                warn!(
+                    worker_type = %worker_type,
+                    request_tokens = ?prompt_tokens,
+                    waited_ms,
+                    timeout_ms = wait_timeout.as_millis() as u64,
+                    "Timed out waiting for worker request/token capacity"
+                );
+                return Err(WORKER_LIMIT_TIMEOUT_MESSAGE.to_string());
+            }
+            Err(WorkerCapacityError::RequestTooLarge) => {
+                let limits: Vec<String> = workers
+                    .iter()
+                    .map(|w| {
+                        let limit = worker_limits.effective_token_limit_for_worker(w.as_ref());
+                        match limit {
+                            Some(v) => format!("{}={}", w.url(), v),
+                            None => format!("{}=unlimited", w.url()),
+                        }
+                    })
+                    .collect();
+                warn!(
+                    worker_type = %worker_type,
+                    request_tokens = ?prompt_tokens,
+                    limits = ?limits,
+                    "Request prompt exceeds per-worker token limit"
+                );
+                return Err(WORKER_REQUEST_TOO_LARGE_MESSAGE.to_string());
+            }
+        };
 
         let selected_idx = policy
             .select_worker(
@@ -839,8 +1137,8 @@ impl PDRouter {
         return_logprob: bool,
         decode_url: Option<String>,
         headers: Option<HeaderMap>,
-        prefill: Arc<dyn Worker>,
-        decode: Arc<dyn Worker>,
+        load_guards: (WorkerLoadGuard, WorkerLoadGuard),
+        prefill_token_guard: Option<WorkerTokenGuard>,
     ) -> Response {
         use crate::core::AttachedBody;
 
@@ -882,10 +1180,9 @@ impl PDRouter {
         let stream = UnboundedReceiverStream::new(rx);
         let body = Body::from_stream(stream);
 
-        let guards = vec![
-            WorkerLoadGuard::new(prefill, headers.as_ref()),
-            WorkerLoadGuard::new(decode, headers.as_ref()),
-        ];
+        let guards = vec![load_guards.0, load_guards.1];
+        let token_guards: Vec<WorkerTokenGuard> =
+            prefill_token_guard.into_iter().collect();
 
         let mut response = Response::new(body);
         *response.status_mut() = status;
@@ -894,7 +1191,7 @@ impl PDRouter {
         response_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
         *response.headers_mut() = response_headers;
 
-        AttachedBody::wrap_response(response, guards)
+        AttachedBody::wrap_response(response, (guards, token_guards))
     }
 
     // Helper to process non-streaming decode response with logprob merging
@@ -1146,7 +1443,7 @@ impl RouterTrait for PDRouter {
         // Note: This endpoint actually causes the model to generate tokens, so we only test one pair
 
         // Select a random worker pair using the policy
-        let (prefill, decode) = match self.select_pd_pair(None, None, None).await {
+        let (prefill, decode, _) = match self.select_pd_pair(None, None, None, None).await {
             Ok(pair) => pair,
             Err(e) => {
                 return error::service_unavailable(
@@ -1260,6 +1557,29 @@ impl RouterTrait for PDRouter {
             None
         };
 
+        let prompt_tokens = if self.worker_limits.is_token_enabled() {
+            if body.input_ids.is_some() {
+                return error::bad_request(
+                    "prompt_token_count_unsupported",
+                    "input_ids prompts are not supported while worker token limiting is enabled; send text instead",
+                );
+            }
+            let Some(text) = body.text.as_deref() else {
+                return error::bad_request(
+                    "prompt_token_count_unavailable",
+                    "a text prompt is required while worker token limiting is enabled",
+                );
+            };
+            match count_prompt_tokens(&self.tokenizer_registry, model_id, text) {
+                Ok(tokens) => Some(tokens),
+                Err(error) => {
+                    return error::bad_request("prompt_token_count_failed", error);
+                }
+            }
+        } else {
+            None
+        };
+
         let batch_size = Self::get_generate_batch_size(body);
 
         let context = PDRequestContext {
@@ -1268,6 +1588,7 @@ impl RouterTrait for PDRouter {
             is_stream,
             return_logprob,
             request_text,
+            prompt_tokens,
             model_id,
             headers: headers.cloned(),
         };
@@ -1304,12 +1625,24 @@ impl RouterTrait for PDRouter {
         // Calculate batch size
         let batch_size = Self::get_chat_batch_size(body);
 
+        let prompt_tokens = if self.worker_limits.is_token_enabled() {
+            match count_chat_prompt_tokens(&self.tokenizer_registry, model_id, body) {
+                Ok(tokens) => Some(tokens),
+                Err(error) => {
+                    return error::bad_request("prompt_token_count_failed", error);
+                }
+            }
+        } else {
+            None
+        };
+
         let context = PDRequestContext {
             route: "/v1/chat/completions",
             batch_size,
             is_stream,
             return_logprob,
             request_text,
+            prompt_tokens,
             model_id,
             headers: headers.cloned(),
         };
@@ -1338,12 +1671,28 @@ impl RouterTrait for PDRouter {
         // Calculate batch size
         let batch_size = Self::get_completion_batch_size(body);
 
+        let prompt_tokens = if self.worker_limits.is_token_enabled() {
+            match count_completion_prompt_tokens(
+                &self.tokenizer_registry,
+                model_id,
+                &body.prompt,
+            ) {
+                Ok(tokens) => Some(tokens),
+                Err(error) => {
+                    return error::bad_request("prompt_token_count_failed", error);
+                }
+            }
+        } else {
+            None
+        };
+
         let context = PDRequestContext {
             route: "/v1/completions",
             batch_size,
             is_stream,
             return_logprob,
             request_text,
+            prompt_tokens,
             model_id,
             headers: headers.cloned(),
         };
@@ -1370,6 +1719,7 @@ impl RouterTrait for PDRouter {
             is_stream: false,
             return_logprob: false,
             request_text: req_text,
+            prompt_tokens: None,
             model_id,
             headers: headers.cloned(),
         };
@@ -1427,6 +1777,9 @@ mod tests {
             retry_config: RetryConfig::default(),
             api_key: Some("test_api_key".to_string()),
             enable_igw: false,
+            worker_limits: WorkerConcurrencyLimiter::default(),
+            tokenizer_registry: Arc::new(TokenizerRegistry::new()),
+            worker_limit_wait_timeout: Duration::from_secs(1),
         }
     }
 
@@ -1463,20 +1816,73 @@ mod tests {
         router.worker_registry.register(Arc::from(healthy_worker));
         router.worker_registry.register(Arc::from(decode_worker));
 
-        let result = router.select_pd_pair(None, None, None).await;
+        let result = router.select_pd_pair(None, None, None, None).await;
 
         assert!(result.is_ok());
-        let (prefill, _decode) = result.unwrap();
+        let (prefill, _decode, _token_guard) = result.unwrap();
 
         assert_eq!(prefill.url(), "http://healthy");
         assert!(prefill.is_healthy());
     }
 
     #[tokio::test]
+    async fn test_prefill_token_limit_waits_on_selected_worker() {
+        let limited_url = "http://prefill-limited".to_string();
+        let limited: Arc<dyn Worker> = Arc::from(create_test_worker(
+            limited_url.clone(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+            true,
+        ));
+        let unlimited: Arc<dyn Worker> = Arc::from(create_test_worker(
+            "http://prefill-unlimited".to_string(),
+            WorkerType::Prefill {
+                bootstrap_port: None,
+            },
+            true,
+        ));
+        limited.add_tokens(100);
+
+        let mut token_limits = std::collections::HashMap::new();
+        token_limits.insert(limited_url.clone(), 100);
+        let limiter = WorkerConcurrencyLimiter::new_with_token_limits(
+            std::collections::HashMap::new(),
+            token_limits,
+        );
+        let policy = crate::policies::RoundRobinPolicy::new();
+        let workers = vec![limited.clone(), unlimited];
+
+        let releaser = limited.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            releaser.sub_tokens(100);
+        });
+
+        let (selected, guard) = PDRouter::pick_prefill_worker_waiting_token_capacity(
+            &workers,
+            &policy,
+            None,
+            None,
+            None,
+            &limiter,
+            10,
+            Duration::from_millis(500),
+        )
+        .await
+        .expect("should wait for the selected worker's token budget");
+
+        assert_eq!(selected.url(), limited_url);
+        assert_eq!(limited.token_load(), 10);
+        drop(guard);
+        assert_eq!(limited.token_load(), 0);
+    }
+
+    #[tokio::test]
     async fn test_empty_worker_lists() {
         let router = create_test_pd_router();
 
-        let result = router.select_pd_pair(None, None, None).await;
+        let result = router.select_pd_pair(None, None, None, None).await;
 
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("No prefill workers available"));
@@ -1541,6 +1947,10 @@ mod tests {
 
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let stream = UnboundedReceiverStream::new(rx);
+        let load_guards = (
+            WorkerLoadGuard::new(prefill_ref.clone(), None),
+            WorkerLoadGuard::new(decode_ref.clone(), None),
+        );
 
         {
             let response = router.create_streaming_response(
@@ -1550,8 +1960,8 @@ mod tests {
                 false,
                 None,
                 None,
-                prefill_ref.clone(),
-                decode_ref.clone(),
+                load_guards,
+                None,
             );
 
             // Guards are now attached to response body, so load should be 1

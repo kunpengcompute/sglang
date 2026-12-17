@@ -736,8 +736,33 @@ class Engine(EngineScoreMixin, EngineBase):
 
         # Launch scheduler processes
         if _is_http_only:
+            # The tokenizer-only HTTP server runs no scheduler/ModelRunner, so
+            # it cannot report the real KV capacity or PP size on its own.
+            # Expose the upstream instance's configured values (passed by
+            # server_tokenizer.sh) so /server_info clients like the gateway
+            # can discover them.
+            http_only_info: Dict[str, Any] = {"max_req_input_len": 0}
+            for env_name, key in (
+                ("SGLANG_KUNPENG_WORKER_PP_SIZE", "pp_size"),
+                (
+                    "SGLANG_KUNPENG_WORKER_MAX_TOTAL_NUM_TOKENS",
+                    "max_total_num_tokens",
+                ),
+            ):
+                raw = os.environ.get(env_name)
+                if not raw:
+                    continue
+                try:
+                    value = int(raw)
+                except ValueError:
+                    logger.warning(
+                        f"Ignoring invalid {env_name}={raw!r} for /server_info"
+                    )
+                    continue
+                if value > 0:
+                    http_only_info[key] = value
             scheduler_init_result = SchedulerInitResult(
-                scheduler_infos=[{"max_req_input_len": 0}],
+                scheduler_infos=[http_only_info],
                 wait_for_ready=lambda: None,
                 wait_for_completion=lambda: None,
                 engine_info_bootstrap_server=engine_info_bootstrap_server,

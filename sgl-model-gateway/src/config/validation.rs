@@ -299,6 +299,28 @@ impl ConfigValidator {
             }
         }
 
+        for (worker_url, limit) in &config.worker_concurrency_limits {
+            if *limit == 0 {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("worker_concurrency_limits[{}]", worker_url),
+                    value: limit.to_string(),
+                    reason: "Per-worker concurrency limit must be > 0 (omit the entry for unlimited)"
+                        .to_string(),
+                });
+            }
+        }
+
+        for (worker_url, limit) in &config.worker_token_limits {
+            if *limit == 0 {
+                return Err(ConfigError::InvalidValue {
+                    field: format!("worker_token_limits[{}]", worker_url),
+                    value: limit.to_string(),
+                    reason: "Per-worker token limit must be > 0 (omit the entry for unlimited)"
+                        .to_string(),
+                });
+            }
+        }
+
         if config.worker_startup_timeout_secs == 0 {
             return Err(ConfigError::InvalidValue {
                 field: "worker_startup_timeout_secs".to_string(),

@@ -62,6 +62,11 @@ if [[ "$TOK_SIDE" == "prefill" ]]; then
     TOK_DP_SIZE="$PREFILL_DP_SIZE"
     TOK_DIST_ADDR="$PREFILL_MASTER_ADDR:$PREFILL_MASTER_PORT"
     TOK_NUMA_BASE="$PREFILL_NUMA_BASE"
+    # Instance metadata exposed via /server_info for the gateway. The
+    # tokenizer-only process runs no scheduler, so these come from the same
+    # per-instance env the real prefill server uses (see server_cluster.sh).
+    TOK_WORKER_PP_SIZE="${PREFILL_PP_SIZE:-1}"
+    TOK_WORKER_MAX_TOTAL_NUM_TOKENS="${PREFILL_MAX_TOTAL_TOKENS:-131072}"
     export SGLANG_KUNPENG_BOOTSTRAP_SERVER_CPU="$PREFILL_BOOTSTRAP_CPU"
 else
     TOK_PORT="${DECODE_TOK_PORT:-30002}"
@@ -69,6 +74,8 @@ else
     TOK_DP_SIZE="$DECODE_DP_SIZE"
     TOK_DIST_ADDR="$DECODE_MASTER_ADDR:$DECODE_MASTER_PORT"
     TOK_NUMA_BASE="$DECODE_NUMA_BASE"
+    TOK_WORKER_PP_SIZE="${DECODE_PP_SIZE:-1}"
+    TOK_WORKER_MAX_TOTAL_NUM_TOKENS="${DECODE_MAX_TOTAL_TOKENS:-180000}"
 fi
 
 # Common args for tokenizer-side HTTP server
@@ -127,6 +134,8 @@ mkdir -p "$LOG_ENV_PATH" "$LOG_RUNTIME_PATH"
 _tok_log="$LOG_RUNTIME_PATH/tokenizer_${TOK_SIDE}${TOK_INSTANCE:+_$TOK_INSTANCE}_http.log"
 echo "[$(date +%T)] command: SGLANG_KUNPENG_TOKENIZER_BASE_NUMA=$TOK_NUMA_BASE LD_PRELOAD=$LIBPTHREAD_HOOK_PATH python -m sglang.launch_server ${HTTP_COMMON_ARGS[*]} --dp-size $TOK_DP_SIZE --port $TOK_PORT --dist-init-addr $TOK_DIST_ADDR --disaggregation-mode $TOK_SIDE" > "$_tok_log"
 SGLANG_KUNPENG_TOKENIZER_BASE_NUMA="$TOK_NUMA_BASE" \
+SGLANG_KUNPENG_WORKER_PP_SIZE="$TOK_WORKER_PP_SIZE" \
+SGLANG_KUNPENG_WORKER_MAX_TOTAL_NUM_TOKENS="$TOK_WORKER_MAX_TOTAL_NUM_TOKENS" \
 LD_PRELOAD="$LIBPTHREAD_HOOK_PATH" \
 python -m sglang.launch_server \
     "${HTTP_COMMON_ARGS[@]}" \
