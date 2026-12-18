@@ -121,14 +121,16 @@ def main():
         elif action == 'status':
             print(json.dumps(state, ensure_ascii=False, indent=2))
         elif action == 'bench':
+            from tools.bench import run_benchmark
+
             instances.require_local_http(state)
-            assert state['phase'] == 'READY', '先启动服务并等待 READY'
-            subprocess.run([os.environ['CLIENT_PYTHON'], '-u', '-B', '-S',
-                            kit/'tools/benchmark.py', '--run', r,
-                            '--input-tokens', os.environ['BENCH_INPUT_TOKENS'],
-                            '--output-tokens', os.environ['BENCH_OUTPUT_TOKENS'],
-                            '--concurrency', os.environ['BENCH_CONCURRENCY'],
-                            '--warmup-tokens', os.environ['BENCH_WARMUP_TOKENS']], check=True)
+            run_benchmark(
+                r, state,
+                input_tokens=int(os.environ['BENCH_INPUT_TOKENS']),
+                output_tokens=int(os.environ['BENCH_OUTPUT_TOKENS']),
+                concurrency=int(os.environ['BENCH_CONCURRENCY']),
+                warmup_tokens=int(os.environ['BENCH_WARMUP_TOKENS']),
+            )
         else:
             instances.require_local_http(state)
             assert state['phase'] == 'READY' , '服务尚未 READY；先查看 status 和实例logs目录'

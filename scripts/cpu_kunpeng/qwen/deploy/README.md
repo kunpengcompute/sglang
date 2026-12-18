@@ -17,7 +17,7 @@ CFG=config/model/config.qwen4_35a3b.single.sh
 | Qwen3.8 27B | [config/model/config.qwen38_27b.single.sh](config/model/config.qwen38_27b.single.sh) | 单机，TP16、MTP3，保留视觉入口 |
 | Qwen3.8 27B PD | [config/model/config.qwen38_27b.pd.sh](config/model/config.qwen38_27b.pd.sh) | 四个 Prefill 节点加一个 Decode 节点，先看 [PD 步骤](ADVANCED.md#pd) |
 
-每次只读三份用户配置。先读路径，再读当前模式，最后读所选模型。可以把整个 `config/` 复制到自己的目录，把 `CFG` 改成副本中模型文件的绝对路径。保留目录层次。
+Qwen 部署统一使用 `bash run.sh <操作> "$CFG"`。脚本先应用[内部默认值](tools/deployment_defaults.sh)，再按**路径 → 单机或 PD 公共配置 → 模型配置**的顺序读取三份用户文件。同名参数以后一次显式赋值为准。要覆盖默认值，直接在对应文件中写 `export 参数名=值`。可以把整个 `config/` 复制到自己的目录，保留目录层次，将 `CFG` 改成副本中模型文件的绝对路径。
 
 ## 2. 换成机器上的路径
 
@@ -31,23 +31,24 @@ CFG=config/model/config.qwen4_35a3b.single.sh
 | `BISHENG_ROOT`、`KUPL_PREFIX`、`KUTACC_PREFIX` | 毕昇根目录、KuPL 安装前缀、配套 KuTACC 安装前缀。后两者包含 `include/` 和 `lib/` |
 | `PERF_TUNE`、`TL_ROOT`、`EXTRA_LIBRARY_PATH` | 授权代理及配套脚本目录、Qwen3.8 验证所需的 TileLang、额外动态库目录 |
 
-单机端口、频率、大页和测试长度在 [config/config.single.common.sh](config/config.single.common.sh)。默认监听 `0.0.0.0:31086`，仅本机访问时可改为 `127.0.0.1`。本版前缀缓存保持关闭。Qwen3.8 默认需要含 `T.sve.dot` 和 `T.sve.fma` 的 TileLang，请先核对[配套版本](ADVANCED.md#tilelang)。Qwen4 默认不加载 TileLang。
+单机端口、通信窗口、测试长度和频率、大页的覆盖示例在 [config/config.single.common.sh](config/config.single.common.sh)。默认监听 `0.0.0.0:31086`，仅本机访问时可改为 `127.0.0.1`。本版前缀缓存保持关闭。Qwen3.8 默认需要含 `T.sve.dot` 和 `T.sve.fma` 的 TileLang，请先核对[配套版本](ADVANCED.md#tilelang)。Qwen4 默认不加载 TileLang。
 
 ## 3. 准备 KuTACC 并启动
 
-若已有本次配套的 KuTACC，直接执行下面的 `check`。只有源码时，先在同级 `kutacc/` 编译安装一次。选一个独立的 `KUTACC_PREFIX`，不要覆盖其他服务的库。需要节点上已有毕昇、KuPL、CMake 和对应系统依赖。
+若已有本次配套的 KuTACC，直接执行下面的 `check`。只有源码时，先进入同级 `kutacc/`，用 KuTACC 自带的构建脚本安装一次。选一个独立的 `KUTACC_PREFIX`，不要覆盖其他服务的库。需要节点上已有毕昇、KuPL、CMake 和对应系统依赖。
 
 ```bash
 (
   set -e
   export DEPLOY_TOOLS="$PWD"
-  source "$CFG"
+  source "$DEPLOY_TOOLS/tools/deployment_defaults.sh"
+  qwen_load_config "$CFG"
   source "$BISHENG_ROOT/env/setvars.sh"
   export CPATH="$KUPL_PREFIX/include:${CPATH:-}"
   export LIBRARY_PATH="$KUPL_PREFIX/lib:${LIBRARY_PATH:-}"
   export LD_LIBRARY_PATH="$KUPL_PREFIX/lib:$EXTRA_LIBRARY_PATH:${LD_LIBRARY_PATH:-}"
   cd "$SGLANG_SOURCE/../kutacc"
-  bash build.sh --cleanup=off --parallel_backend=kupl --install_path="$KUTACC_PREFIX"
+  bash ./build.sh --cleanup=off --parallel_backend=kupl --install_path="$KUTACC_PREFIX"
 )
 ```
 
@@ -57,7 +58,7 @@ CFG=config/model/config.qwen4_35a3b.single.sh
 bash run.sh check "$CFG" && bash run.sh deploy "$CFG"
 ```
 
-想逐步定位问题，可以用下面四步代替 `deploy`。已发布之后的单机 `check` 还会核对运行库、镜像、核表和大页容量。
+分步部署时，用 `run.sh build` 编译 sgl_kernel，用 `run.sh pack` 打包，再检查并启动。已发布之后的单机 `check` 还会核对运行库、镜像、核表和大页容量。
 
 ```bash
 bash run.sh build "$CFG" &&
@@ -77,7 +78,7 @@ bash run.sh request "$CFG"
 bash run.sh bench "$CFG"
 ```
 
-`bench` 默认用重复短文本，先做 16k/16 预热，再做一轮 16k/1k 单并发。输出路径里有 `SUMMARY.json`。这是合成输入，不能代替 coding 测试。结束时执行下列命令，等待状态显示 `STOPPED` 并核对清理结果。
+单机 `bench` 由 [tools/bench.py](tools/bench.py) 统一执行，读取 [config.single.common.sh](config/config.single.common.sh) 的 `BENCH_*` 参数。默认用重复短文本，先做 16k/16 预热，再做一轮 16k/1k 单并发。输出路径里有 `SUMMARY.json`。这是合成输入，不能代替 coding 测试。结束时执行下列命令，等待状态显示 `STOPPED` 并核对清理结果。
 
 ```bash
 bash run.sh stop "$CFG"

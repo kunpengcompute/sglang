@@ -11,27 +11,16 @@ if [[ "$action" == help ]]; then
 fi
 export DEPLOY_CONFIG
 DEPLOY_CONFIG="${2:-$DEPLOY_TOOLS/config.sh}"
-while IFS= read -r key; do
-  case "$key" in SGLANG_*|KUTACC_*|KUPL_*|QWEN_*) unset "$key" ;; esac
-done < <(compgen -e)
-unset PYTHONHOME PYTHONPATH LD_PRELOAD
-unset DEPLOY_PAYLOAD_ROOT DEPLOY_RELEASE RELEASE_ID
-# Ownership and topology must come from this invocation's configuration.
-unset DEPLOY_MODE CLUSTER_STATE_FILE CLUSTER_TOKEN
-unset DISAGGREGATION_MODE DISAGGREGATION_BOOTSTRAP_PORT DISAGGREGATION_IB_DEVICE
-unset TP_SIZE PP_SIZE NNODES NODE_RANK DIST_INIT_ADDR SHM_MIB
 if [[ ! -f "$DEPLOY_CONFIG" ]]; then
   echo '请指定模型配置，例如 config/model/config.qwen4_35a3b.single.sh' >&2
   exit 2
 fi
 DEPLOY_CONFIG=$(realpath "$DEPLOY_CONFIG")
-source "$DEPLOY_CONFIG"
+source "$DEPLOY_TOOLS/tools/deployment_defaults.sh"
+qwen_load_config "$DEPLOY_CONFIG"
 if [[ "${QWEN_PREFIX_CACHE:-0}" != 0 && "$action" != status && "$action" != stop ]]; then
   echo '本版保留 --disable-radix-cache。请在单机或 PD 公共配置中设置 QWEN_PREFIX_CACHE=0' >&2
   exit 2
-fi
-if [[ "${QWEN_DEPLOY_CONFIG:-0}" == 1 ]]; then
-  source "$DEPLOY_TOOLS/tools/deployment_defaults.sh"
 fi
 mode=${DEPLOY_MODE:-single}
 if [[ "$mode" != single && "$mode" != pd ]]; then
@@ -44,20 +33,9 @@ if [[ "${SGLANG_KUNPENG_QWEN_SINGLE_DECODE_PRIORITY:-0}" == 1 ]]; then
     exit 2
   fi
 fi
-if [[ "$mode" == single ]]; then
-  : "${SHM_MIB:?Fill SHM_MIB for a single node; PD derives it from its role quota}"
-  export SERVER_HOST="${SERVER_HOST:-0.0.0.0}"
-  export SGLANG_KUNPENG_SHARED_HBW_BACKING=split
-  export SGLANG_KUNPENG_SHARED_HBW_TOTAL_MIB="$SGLANG_KUNPENG_WEIGHTS_HBW_POOL_SIZE_MB"
-  export SGLANG_KUNPENG_SHARED_HBW_SHM_PREFIX_MIB="$SHM_MIB"
-  export SGLANG_KUNPENG_PREFILL_SHM_SIZE_MB="$SHM_MIB"
-  export SGLANG_KUNPENG_DECODE_SHM_SIZE_MB="$SHM_MIB"
-  export SGLANG_KUNPENG_MAX_SEQ_LEN="$CONTEXT_LENGTH"
-  export SGLANG_KUNPENG_MAX_SEQ_NUM="${SGLANG_KUNPENG_MAX_SEQ_NUM:-$MAX_RUNNING_REQUESTS}"
-fi
 if [[ "${SGLANG_KUNPENG_QWEN4:-0}" == 1 ]]; then
   if [[ "$mode" != single || "$TP_SIZE" != 16 || "$EP_SIZE" != 16 || "$PP_SIZE" != 1 ||
-        "$NNODES" != 1 || "$QWEN_KV_SWAP" != 0 || "$MAX_RUNNING_REQUESTS" -lt 1 || "$MAX_RUNNING_REQUESTS" -gt 8 ||
+        "$NNODES" != 1 || "$SGLANG_KUNPENG_SWAP_KV_IN" != 0 || "$MAX_RUNNING_REQUESTS" -lt 1 || "$MAX_RUNNING_REQUESTS" -gt 8 ||
         "$SGLANG_KUNPENG_KV_SHARE_GROUP" != 4 || "$SGLANG_KUNPENG_INDEXER_SHARE_GROUP" != 8 ]]; then
     echo 'Qwen4 requires a single TP16/EP16 node, 1..8 requests, DDR groups 4/8 and KV swap off' >&2
     exit 2

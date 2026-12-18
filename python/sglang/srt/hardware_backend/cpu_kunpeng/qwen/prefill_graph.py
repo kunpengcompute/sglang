@@ -590,7 +590,10 @@ class GraphResources:
         self.draft_buckets = (
             make_buckets(model_runner) if model_runner.is_draft_worker and make_buckets else None
         )
-        self.small_hbw = os.environ.get("SGLANG_KUNPENG_QWEN_PREFILL_SMALL_WORKSPACE_HBM") == "1"
+        self.small_hbw = os.environ.get(
+            "SGLANG_KUNPENG_QWEN_PREFILL_SMALL_WORKSPACE_HBW",
+            os.environ.get("SGLANG_KUNPENG_QWEN_PREFILL_SMALL_WORKSPACE_HBM", "0"),
+        ) == "1"
         self.cap_bytes = int(os.environ.get("SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB", "0")) * 2**20
         if self.cap_bytes < 0:
             raise ValueError("GRAPH_HBW_CAP_MIB must be nonnegative")

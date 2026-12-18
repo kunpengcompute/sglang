@@ -15,13 +15,11 @@ export WORLD_SIZE=16 # 单机 PP1
 export CONTEXT_LENGTH=17536 # 16k 输入、1k 输出及 128 行余量
 export MAX_TOTAL_TOKENS=141312 # 全部活跃请求共享的 KV 槽上限
 export MAX_RUNNING_REQUESTS=8 # 本版支持 1 至 8
-export SGLANG_KUNPENG_MAX_REQS="$MAX_RUNNING_REQUESTS" # 后端请求槽同步调整
 
 # 每 rank 的 HBW 与 DDR
 export SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB=0 # 图池按私有池剩余容量分配
-export SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=0 # 仅验证中间检查点放 DDR
-export QWEN_KV_SWAP=0 # 共享 DDR 直接读取，不建 GQA 换入镜像
-export QWEN_PACKED_KV_HBW=0 # 不启用 Qwen3.8 大工作区
+export SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=0 # GDN 验证快照放 DDR，持久状态另行管理
+export SGLANG_KUNPENG_SWAP_KV_IN=0 # 共享 DDR 直接读取，不建 GQA 换入镜像
 export SGLANG_KUNPENG_KV_SHARE_GROUP=4 # 主 KV 每 4 个 rank 一组
 export SGLANG_KUNPENG_INDEXER_SHARE_GROUP=8 # 索引每 8 个 rank 一组
 export SGLANG_KUNPENG_INDEXER_K_FP8=0 # 索引 K 保持 BF16
@@ -30,9 +28,7 @@ export SGLANG_KUNPENG_SWAP_INDEX_K_BLOCKWISE=0 # 关闭分块换入
 
 # QSA 和 GDN
 export SGLANG_KUNPENG_QWEN4_PREFILL_READ_SNAPSHOT=1 # 形状和容量允许时使用临时快照
-export SGLANG_KUNPENG_GDN_PREFILL_TILELANG=0 # 使用原生 Prefill
 export SGLANG_KUNPENG_GDN_VERIFY_TILELANG=0 # 使用原生验证
-export SGLANG_KUNPENG_GDN_VERIFY_FUSED=1 # 保留融合验证
 
 # MTP、图捕获和调度
 export SGLANG_ENABLE_MTP=1 # 本版固定开启

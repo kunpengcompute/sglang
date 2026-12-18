@@ -46,63 +46,70 @@ def base_environment(config):
     code = 'import os,json; print(json.dumps(dict(os.environ)))'
     env = {k: v for k, v in os.environ.items() if k not in ('LD_PRELOAD', 'PYTHONPATH', 'PYTHONHOME')}
     env['DEPLOY_TOOLS'] = str(TOOL)
-    out = subprocess.check_output(['bash', '-c', 'set -a; source "$1"; exec "$2" -B -S -c "$3"',
-                                   '_', str(config), sys.executable, code], env=env, text=True)
+    env['DEPLOY_CONFIG'] = str(config)
+    load = ('source "$DEPLOY_TOOLS/tools/deployment_defaults.sh"; '
+            'qwen_load_config "$DEPLOY_CONFIG"; exec "$1" -B -S -c "$2"')
+    out = subprocess.check_output(['bash', '-eu', '-c', load, '_', sys.executable, code],
+                                  env=env, text=True)
     return json.loads(out.splitlines()[-1])
 
 
 def role_runtime_overrides(role):
     # A narrow list of typed configuration fields, never an arbitrary env map.
     prefix = 'PD_' + role.upper() + '_'
-    fields = {
-        'PACKED_KV_HBW': 'QWEN_PACKED_KV_HBW',
-        'KV_SWAP': 'QWEN_KV_SWAP',
-        'SWAP_KV_IN': 'SGLANG_KUNPENG_SWAP_KV_IN',
-        'QWEN_DRAFT_MIRROR_REUSE': 'SGLANG_KUNPENG_QWEN_DRAFT_MIRROR_REUSE',
-        'QWEN_DRAFT_RESIDENCY_V2': 'SGLANG_KUNPENG_QWEN_DRAFT_RESIDENCY_V2',
-        'PREFILL_WORKSPACE_HBM': 'SGLANG_KUNPENG_QWEN_PREFILL_WORKSPACE_HBM',
-        'GQA_DOUBLE_PAIR': 'SGLANG_KUNPENG_QWEN_GQA_DOUBLE_PAIR',
-        'IS_PREFILL': 'IS_PREFILL',
+    shm = f'SGLANG_KUNPENG_{role.upper()}_SHM_SIZE_MB'
+    swap = f'{role.upper()}_SWAP_KV_IN'
+    packed = 'SGLANG_KUNPENG_QWEN_PREFILL_PACKED_KV_HBW'
+    flags = {
+        swap: 'SGLANG_KUNPENG_SWAP_KV_IN',
+        prefix + 'QWEN_PACKED_KV_HBW': packed,
+        prefix + 'QWEN_DRAFT_MIRROR_REUSE': 'SGLANG_KUNPENG_QWEN_DRAFT_MIRROR_REUSE',
+        prefix + 'QWEN_DRAFT_RESIDENCY_V2': 'SGLANG_KUNPENG_QWEN_DRAFT_RESIDENCY_V2',
+        prefix + 'QWEN_GQA_DOUBLE_PAIR': 'SGLANG_KUNPENG_QWEN_GQA_DOUBLE_PAIR',
+        prefix + 'IS_PREFILL': 'IS_PREFILL',
     }
     integers = {
-        'MAX_RUNNING_REQUESTS': 'MAX_RUNNING_REQUESTS',
-        'MAX_TOTAL_TOKENS': 'MAX_TOTAL_TOKENS',
-        'MAX_SEQ_NUM': 'SGLANG_KUNPENG_MAX_SEQ_NUM',
-        'SHARED_HBW_SHM_MIB': 'SHM_MIB',
-        'GRAPH_MAX_REQUESTS': 'SGLANG_KUNPENG_QWEN_DECODE_MAX_REQUESTS',
-        'GRAPH_MAX_TOKENS': 'SGLANG_KUNPENG_QWEN_DECODE_MAX_TOKENS',
-        'GRAPH_HBW_CAP_MIB': 'SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB',
-        'PRE_ALLOCATE_REQUESTS': 'SGLANG_DISAGGREGATION_NUM_PRE_ALLOCATE_REQS',
+        shm: shm,
+        prefix + 'MAX_RUNNING_REQUESTS': 'MAX_RUNNING_REQUESTS',
+        prefix + 'MAX_TOTAL_TOKENS': 'MAX_TOTAL_TOKENS',
+        prefix + 'MAX_SEQ_NUM': 'SGLANG_KUNPENG_MAX_SEQ_NUM',
+        prefix + 'GRAPH_MAX_REQUESTS': 'SGLANG_KUNPENG_QWEN_DECODE_MAX_REQUESTS',
+        prefix + 'GRAPH_MAX_TOKENS': 'SGLANG_KUNPENG_QWEN_DECODE_MAX_TOKENS',
+        prefix + 'GRAPH_HBW_CAP_MIB': 'SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB',
+        prefix + 'PRE_ALLOCATE_REQUESTS': 'SGLANG_DISAGGREGATION_NUM_PRE_ALLOCATE_REQS',
     }
-    fields.update(integers)
+    # Older external configs are inputs only. Render one final name per setting.
+    aliases = {
+        shm: (prefix + 'SHARED_HBW_SHM_MIB',),
+        swap: (prefix + 'SWAP_KV_IN', prefix + 'KV_SWAP'),
+        prefix + 'QWEN_GQA_DOUBLE_PAIR': (prefix + 'GQA_DOUBLE_PAIR',),
+        prefix + 'QWEN_PACKED_KV_HBW': (prefix + 'PACKED_KV_HBW', prefix + 'PREFILL_WORKSPACE_HBM'),
+    }
     values = {}
-    for field, target in fields.items():
-        value = os.environ.get(prefix + field, '').strip()
-        if not value:
-            continue  # Unspecified fields preserve the existing base config.
+    for field, target in {**flags, **integers}.items():
+        for name in (field, *aliases.get(field, ())):
+            value = os.environ.get(name, '').strip()
+            if value:
+                break
+        else:
+            continue
         if field in integers:
-            minimum = 0 if field == 'PRE_ALLOCATE_REQUESTS' else 1
+            minimum = 0 if field == prefix + 'PRE_ALLOCATE_REQUESTS' else 1
             if not re.fullmatch(r'[0-9]+', value) or int(value) < minimum:
-                raise ValueError(prefix + field + ('必须为非负整数' if minimum == 0 else '必须为正整数'))
+                raise ValueError(name + ('必须为非负整数' if minimum == 0 else '必须为正整数'))
             value = str(int(value))
         elif value not in ('0', '1'):
-            raise ValueError(prefix + field + '必须为0或1；留空继承base')
-        if field == 'IS_PREFILL' and value != ('1' if role == 'prefill' else '0'):
-            raise ValueError(prefix + field + '与角色不匹配')
+            raise ValueError(name + '必须为0或1，留空继承模型配置')
+        if target == 'IS_PREFILL' and value != ('1' if role == 'prefill' else '0'):
+            raise ValueError(name + '与角色不匹配')
         values[target] = value
-    if role == 'prefill' and (
-        values.get('SGLANG_KUNPENG_SWAP_KV_IN') == '1'
-        or values.get('QWEN_KV_SWAP') == '1'
-    ):
-        raise ValueError('此Qwen配方仅在Decode启用GQA换入；Prefill保持SWAP_KV_IN=0')
-    if role == 'prefill' and values.get('SGLANG_KUNPENG_QWEN_DRAFT_MIRROR_REUSE') == '1':
-        raise ValueError('Qwen draft mirror reuse仅用于Decode；Prefill保持0')
-    if role == 'prefill' and values.get('SGLANG_KUNPENG_QWEN_DRAFT_RESIDENCY_V2') == '1':
-        raise ValueError('Qwen draft residency v2仅用于Decode；Prefill保持0')
-    shm = values.get('SHM_MIB')
-    if shm is not None:
-        if int(shm) >= 4000:
-            raise ValueError(prefix + 'SHARED_HBW_SHM_MIB必须小于4000MiB总预算')
+    if role == 'prefill' and values.get('SGLANG_KUNPENG_SWAP_KV_IN') == '1':
+        raise ValueError('此Qwen配方仅在Decode启用GQA换入，Prefill保持SWAP_KV_IN=0')
+    if role == 'prefill' and any(values.get('SGLANG_KUNPENG_QWEN_' + key) == '1'
+                                 for key in ('GQA_DOUBLE_PAIR', 'DRAFT_MIRROR_REUSE', 'DRAFT_RESIDENCY_V2')):
+        raise ValueError('Prefill 不使用 Target 或 Draft 镜像')
+    if shm in values and int(values[shm]) >= int(os.environ['SGLANG_KUNPENG_WEIGHTS_HBW_POOL_SIZE_MB']):
+        raise ValueError(shm + '必须小于每个 rank 的 HBW 总预算')
     return values
 
 
@@ -209,7 +216,7 @@ def render(plan):
             DISAGGREGATION_BOOTSTRAP_PORT=plan['bootstrap_port'], DISAGGREGATION_IB_DEVICE=plan['ib_device'],
             CLUSTER_STATE_FILE=node['state_file'], CLUSTER_TOKEN=plan['token'],
             PD_START_TIMEOUT=plan['start_timeout'],
-            CPU_REMAP_SAME_NUMA=0, SGLANG_ENABLE_TOKENIZER_SEPERATE=0, SGLANG_DISAGG_STAGING_BUFFER=0)
+            SGLANG_ENABLE_TOKENIZER_SEPERATE=0, SGLANG_DISAGG_STAGING_BUFFER=0)
         if plan.get('release_id'):
             overrides['RELEASE_ID'] = plan['release_id']
         overrides.update(node.get('runtime_overrides', {}))

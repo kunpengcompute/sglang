@@ -56,7 +56,7 @@ def build(kit, deploy, reuse_from=None):
     receipt = Path(env.get('KERNEL_BUILD_RECEIPT') or deploy / 'KERNEL_BUILD.json')
     kernel_build = json.loads(receipt.read_text())
     if kernel_build['phase'] != 'COMPLETE':
-        raise RuntimeError('先从源码完成 build.sh')
+        raise RuntimeError('构建记录未完成，请先在部署目录执行 bash run.sh build "$CFG"')
     allowed_kernel_roots = {Path(kernel_build['kernel_root']).resolve()}
     if parent:
         allowed_kernel_roots.add(parent/'release/app/kernel')

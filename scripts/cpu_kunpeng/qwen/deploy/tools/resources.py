@@ -16,10 +16,10 @@ SYS = Path('/sys/devices/system')
 
 
 def budget():
-    total = int(os.environ['SGLANG_KUNPENG_WEIGHTS_HBW_POOL_SIZE_MB'])
-    shm = int(os.environ['SHM_MIB'])
+    total = int(os.environ['SGLANG_KUNPENG_SHARED_HBW_TOTAL_MIB'])
+    shm = int(os.environ['SGLANG_KUNPENG_SHARED_HBW_SHM_PREFIX_MIB'])
     if total != 4000 or not 0 < shm < total:
-        raise ValueError('当前split配方要求总预算4000MiB，当前角色SHM_MIB须小于总预算')
+        raise ValueError('当前split配方要求总预算4000MiB，当前角色 SHM 须为正且小于总预算')
     private = total - shm
     configured = os.environ.get('HBM_HUGEPAGE_MB_PER_NODE', 'auto')
     # SLS allocates two explicit windows plus three internal fence windows.

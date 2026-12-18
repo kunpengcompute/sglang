@@ -15,18 +15,24 @@ config/
     └── config.qwen4_35a3b.single.sh
 ```
 
-`run.sh` 接收一个模型文件。该文件先加载本模式的公共配置，公共配置先加载路径。最终生效顺序为路径 → 当前模式 → 当前模型。后读的模型参数覆盖本模式默认值。
+单机和 PD 都从 [run.sh](run.sh) 进入。启动脚本与 [PD 节点检查和 Router](tools/pd_cluster.py) 共用 [deployment_defaults.sh](tools/deployment_defaults.sh) 里的 `qwen_load_config`。加载顺序如下，后读文件的显式赋值覆盖前面同名的值。
+
+1. `qwen_apply_defaults` 设置内部默认值。
+2. `config.paths.sh` 设置站点路径和本机通用选项。
+3. `config.single.common.sh` 或 `config.pd.common.sh` 设置部署模式。
+4. `config/model/config.*.sh` 设置模型参数。PD 还会把模型文件里 P、D 各自的配置写入对应子节点，连同实际地址、角色和 PP 编号一起使用。
+5. 最后补齐 Draft 路径和控制器 Python。单机和 PD 子节点调用 `qwen_resolve_node`，按实际角色确定请求槽数、通信窗口、split 预算和 KV 镜像策略。PD 控制器跳过节点资源解析。
 
 | 需要改什么 | 文件 |
 |---|---|
 | 换机器、权重、Python、工具链、输出位置 | [config.paths.sh](config/config.paths.sh) |
-| 单机端口、SHM、测试长度、公共调度、频率和大页 | [config.single.common.sh](config/config.single.common.sh) |
-| PD 节点、网络、Router、频率和大页 | [config.pd.common.sh](config/config.pd.common.sh) |
+| 单机端口、SHM、测试长度、公共调度、频率和大页覆盖项 | [config.single.common.sh](config/config.single.common.sh) |
+| PD 节点、网络、Router、频率和大页覆盖项 | [config.pd.common.sh](config/config.pd.common.sh) |
 | 容量、图、MTP、KV 策略、指定版本 | [Qwen3.8 单机](config/model/config.qwen38_27b.single.sh)、[Qwen3.8 PD](config/model/config.qwen38_27b.pd.sh)、[Qwen4 单机](config/model/config.qwen4_35a3b.single.sh) |
 
-[deployment_defaults.sh](tools/deployment_defaults.sh) 是部署工具内部的参数转换和缺省值。工具先清除调用环境中的 `SGLANG_*`、`QWEN_*`、`KUPL_*` 和 `KUTACC_*`，再读用户配置。需要覆盖默认值时请写进对应文件，单独在终端 `export` 这些变量不会生效。
+例如 `KUPL_EXECUTOR_COUNT` 默认为 32。只为一个模型改值，在该模型文件直接赋值，如 `export KUPL_EXECUTOR_COUNT=28`。写成 `export KUPL_EXECUTOR_COUNT="${KUPL_EXECUTOR_COUNT:-28}"` 只会补空值，已有的 32 会保留。调整线程数量还需核对绑核方案。启动时会先清除终端继承的 `SGLANG_*`、`QWEN_*`、`KUPL_*`、`KUTACC_*` 变量，避免带入其他服务的设置。
 
-旧入口 `config.single.sh` 指向 Qwen3.8 单机，`config.pd.sh`、`config.example.sh` 指向 Qwen3.8 PD，`config.qwen4.single.sh` 指向 Qwen4 单机。旧入口只是转发文件，复制配置请复制整个 `config/`。旧版独立部署目录保留原工具和原配置，首次使用新结构请另选部署根目录。
+部署根目录的五个配置转发文件已移除。请把启动命令的 `CFG` 改为上表中对应的模型文件。需要独立维护配置时，复制整个 `config/`，保留目录层次。更新工具后先执行 `bash run.sh update "$CFG"` 或 `deploy`，单独 `start` 会用已选版本中冻结的脚本。回退到旧启动器时使用该版本的配套配置。
 
 新模型若沿用相同部署方式，可复制一份 `config/model/config.<模型名>.single.sh`，独立设置权重、`DEPLOYMENTS_ROOT`、并行参数与容量。文件名保留 `.single.sh` 或 `.pd.sh` 后缀。不同架构的加载器、量化和后端仍需各自验证。
 
@@ -69,9 +75,13 @@ bash run.sh check "$CFG"
 - [Kunpeng TileLang](https://gitcode.com/gfdskl/tilelang-kunpeng) 使用 `sve_instruction` 分支的 `8535e4c0d1f0e38e05488a6a78937bda75455ec3`。旧版 `sve_instruction_1116` 缺少 `gdn_prefill` 需要的 `T.sve.dot` 和 `T.sve.fma`。Python 环境需含 Cython、ml_dtypes 和 tornado。
 - `run.sh build` 只编译 sgl_kernel。Qwen4 默认关闭 TileLang，可跳过下面步骤。Qwen3.8 已有匹配环境也可跳过。
 
-请先在部署工具目录运行 `export DEPLOY_TOOLS="$PWD"` 和 `source "$CFG"`。以下示例要求新的 `TL_ROOT` 和可登记 SDK 的专用 Python 环境。离线集群先在联网环境准备含子模块的对应源码，再到获分配的计算节点从 `mkdir` 开始编译。
+以下示例假定已在部署目录选好 `CFG`，使用新的 `TL_ROOT` 和可登记 SDK 的专用 Python 环境。单独 `source` 默认配置脚本只定义函数，手动准备依赖时还要调用 `qwen_load_config`。离线集群先在联网环境准备含子模块的对应源码，再到获分配的计算节点加载配置，从 `mkdir` 开始编译。
 
 ```bash
+export DEPLOY_TOOLS="$PWD"
+source "$DEPLOY_TOOLS/tools/deployment_defaults.sh"
+qwen_load_config "$CFG"
+
 git clone --recursive --branch sve_instruction https://gitcode.com/gfdskl/tilelang-kunpeng "$TL_ROOT"
 git -C "$TL_ROOT" checkout 8535e4c0d1f0e38e05488a6a78937bda75455ec3
 git -C "$TL_ROOT" submodule update --init --recursive
@@ -105,7 +115,22 @@ cmake --build "$TL_ROOT/build" --target tilelang_module --parallel 32
 | Qwen3.8 PD Decode | 128 | 3872 | 174 | DDR | 开 |
 | Qwen4 单机 | 256 | 3744 | 0，按剩余量 | QSA 自有临时区 | 关 |
 
-单机调整 `SHM_MIB`。PD 调整 `PD_PREFILL_SHARED_HBW_SHM_MIB` 和 `PD_DECODE_SHARED_HBW_SHM_MIB`。内部从通信额度推导私有池，增大 128 MiB 的 SHM 会少 128 MiB 私有容量。请复核权重、KV 镜像和图的峰值。
+当前 `split` 配方沿用 `SGLANG_KUNPENG_WEIGHTS_HBW_POOL_SIZE_MB=4000` 表示每 rank **含 SHM 的总预算**。单机混合与独立 P 取 `SGLANG_KUNPENG_PREFILL_SHM_SIZE_MB`，独立 D 取 `SGLANG_KUNPENG_DECODE_SHM_SIZE_MB`。通信模块和大页预算使用同一个角色的值。每个 rank 只用一份窗口，`KunpengHBWPool` 会扣掉实际窗口大小。不要先扣 SHM 再把余量填回总预算。
+
+旧外部配置按下表迁移。同一功能同时填写新旧名称时，优先使用新名称。
+
+| 原入口 | 当前配置入口 |
+|---|---|
+| `SHM_MIB`、`PD_PREFILL_SHARED_HBW_SHM_MIB` | `SGLANG_KUNPENG_PREFILL_SHM_SIZE_MB` |
+| `PD_DECODE_SHARED_HBW_SHM_MIB` | `SGLANG_KUNPENG_DECODE_SHM_SIZE_MB` |
+| 单机 `QWEN_KV_SWAP` | `SGLANG_KUNPENG_SWAP_KV_IN` |
+| `PD_PREFILL_KV_SWAP`、`PD_DECODE_KV_SWAP` 或 `PD_*_SWAP_KV_IN` | `PREFILL_SWAP_KV_IN`、`DECODE_SWAP_KV_IN`，按角色转为公共 `SGLANG_KUNPENG_SWAP_KV_IN` |
+| 单机 `QWEN_PACKED_KV_HBW`、旧 `SGLANG_KUNPENG_QWEN_PREFILL_WORKSPACE_HBM` | `SGLANG_KUNPENG_QWEN_PREFILL_PACKED_KV_HBW` |
+| `PD_PREFILL_PACKED_KV_HBW`、`PD_DECODE_PACKED_KV_HBW` 或 `PD_*_PREFILL_WORKSPACE_HBM` | `PD_PREFILL_QWEN_PACKED_KV_HBW`、`PD_DECODE_QWEN_PACKED_KV_HBW`，按角色选取同一个 packed KV 参数 |
+| `SGLANG_KUNPENG_QWEN_PREFILL_SMALL_WORKSPACE_HBM` | `SGLANG_KUNPENG_QWEN_PREFILL_SMALL_WORKSPACE_HBW` |
+| `PD_*_GQA_DOUBLE_PAIR` | `PD_*_QWEN_GQA_DOUBLE_PAIR`，仅用于 Qwen GQA 的 Target 双缓冲 |
+
+表中的 `*` 代表 `PREFILL` 或 `DECODE`。Qwen3.8 的 Target 双缓冲和 Draft 镜像复用默认跟随公共换入开关，Draft 驻留 V2 默认跟随镜像复用。允许单独关闭。比如只在独立 D 关闭 Draft 复用，在 PD 模型文件设置 `export PD_DECODE_QWEN_DRAFT_MIRROR_REUSE=0`，V2 随之关闭，Target 保持原配置。独立 P 和 Qwen4 保持关闭 KV 换入，所有角色都关闭异步换出。
 
 [resources.py](tools/resources.py) 的 `budget()` 单独计算两个显式窗口及三个内部同步窗口的大页开销。按上述偶数 MiB 默认值，每个 HBW NUMA 需要 2005 个 2 MiB 大页。
 
@@ -121,8 +146,8 @@ cmake --build "$TL_ROOT/build" --target tilelang_module --parallel 32
 
 | 占用 | Qwen3.8 | Qwen4 |
 |---|---|---|
-| 持久 KV | DDR 留存完整历史。开启 `QWEN_KV_SWAP` 后，Target 在 HBW 轮换两对缓冲，Draft 复用镜像，异步换出关闭 | 主 KV 每 4 个 rank 共享一份 DDR 存储，索引每 8 个 rank 共享。Target、Draft 分别管理自己的池 |
-| Prefill 临时量 | `QWEN_PACKED_KV_HBW` 控制大块 packed KV 的位置。设为 0 后仍打包。单机和独立 P 的小工作区默认在 HBW | `QWEN_KV_SWAP=0`，由 QSA 按输入形状选择索引、V 快照和打分工作区 |
+| 持久 KV | DDR 留存完整历史。开启 `SGLANG_KUNPENG_SWAP_KV_IN` 后，Target 在 HBW 轮换两对缓冲，Draft 复用镜像，异步换出关闭 | 主 KV 每 4 个 rank 共享一份 DDR 存储，索引每 8 个 rank 共享。Target、Draft 分别管理自己的池 |
+| Prefill 临时量 | 大块 packed KV 选 DDR 时仍会打包。单机和独立 P 的小工作区默认在 HBW。大块设为 HBW 时，小工作区也使用 HBW | `SGLANG_KUNPENG_SWAP_KV_IN=0`，由 QSA 按输入形状选择索引、V 快照和打分工作区 |
 | GDN 和 MTP | 单机默认 `SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=1` | 设置为 0，将验证检查点放在 DDR。持久状态和验证快照的生命周期分开 |
 | 图 | `SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB` 限制可用图池。复用已有图资源管理 | 上限 0 表示按剩余容量决定。`SGLANG_KUNPENG_GRAPH_CACHE_SIZE` 计图条目，不能按条目数乘图池大小 |
 | NUMA 副本 | 两个模型都在打包时准备每个 rank 使用的运行文件 | 副本落在部署目录，服务进程启动后才分配模型前向使用的 HBW |
@@ -135,7 +160,7 @@ cmake --build "$TL_ROOT/build" --target tilelang_module --parallel 32
 | `MAX_TOTAL_TOKENS` | 358400 | 524544 / 358400 | 141312 |
 | `MAX_RUNNING_REQUESTS` | 8 | 32 / 8 | 8 |
 
-`CONTEXT_LENGTH` 管单条请求，`MAX_TOTAL_TOKENS` 管实例内所有活跃请求的 token 池。`MAX_RUNNING_REQUESTS` 只限制同时运行的请求数。PD 的后两项在文件中带 `PD_PREFILL_` 或 `PD_DECODE_` 前缀。
+`CONTEXT_LENGTH` 管单条请求，`MAX_TOTAL_TOKENS` 管实例内所有活跃请求的 token 池。`MAX_RUNNING_REQUESTS` 只限制同时运行的请求数。PD 的后两项在文件中带 `PD_PREFILL_` 或 `PD_DECODE_` 前缀。`SGLANG_KUNPENG_MAX_SEQ_NUM` 默认取本角色的 `MAX_RUNNING_REQUESTS`。Qwen4 的 PLE 和 HC 请求槽随最终并发上限同步，部署时无需再填 `SGLANG_KUNPENG_MAX_REQS`。
 
 Qwen4 默认 16k/1k 占 17408 个 token，单条还余 128 个位置。8 条共 139264 个 token，仍需考虑分页、调度、推测和其他保留槽。改客户端输入长度前先核对三项服务上限。128k 请求超出本配方。
 
@@ -155,7 +180,7 @@ Qwen4 默认 16k/1k 占 17408 个 token，单条还余 128 个位置。8 条共 
 
 | 配置 | 行为 |
 |---|---|
-| `QWEN_PREFIX_CACHE=0` | 单机和 PD 各自定义。启动参数固定带 `--disable-radix-cache`，仍保存当前请求的历史 KV。改成 1 会提示尚未开放 |
+| `QWEN_PREFIX_CACHE=0` | 单机和 PD 共用默认值。启动参数固定带 `--disable-radix-cache`，仍保存当前请求的历史 KV。改成 1 会提示尚未开放 |
 | `SGLANG_ENABLE_GRAPH_CAPTURE=1` | 启用显式计算图。`SGLANG_ENABLE_GRAPH_PROFILE=0` 关闭图采集，正式测速保持该值 |
 | `SGLANG_KUNPENG_GRAPH_CACHE_SIZE` | Qwen3.8 默认 40，Qwen4 默认 192。调大之前先确认图键数量与复用情况 |
 | `PREFILL_GRAPH_WARMUP_TOKENS` | Qwen3.8 默认 `64,128,256,512,1024,2048,4096`，按配置做两遍单请求预热。Qwen4 默认空串，跳过这一组额外请求 |
@@ -209,6 +234,13 @@ $HOME/qwen_deployments/qwen4_35a3b/
     │   └── logs/pack/           准备副本的日志
     ├── instances/<实例名>/      状态和本次使用的配置
     └── logs/                    控制、构建和服务日志
+```
+
+部署目录只保留 `run.sh` 作为命令入口。已有自动化脚本可改用以下命令，配置路径和附加选项保持原顺序。
+
+```bash
+bash run.sh build "$CFG"
+bash run.sh pack "$CFG"
 ```
 
 | 操作 | 编译与版本行为 |

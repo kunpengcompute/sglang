@@ -1,16 +1,11 @@
 #!/usr/bin/env bash
 export QWEN_CONFIG_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)" # 供发布工具定位外部配置
 source "$QWEN_CONFIG_ROOT/config.paths.sh" # 五节点须可读取同一套环境
-export QWEN_DEPLOY_CONFIG=1 # 启用精简配置翻译，底层优化参数由内部默认文件补齐。
+# 下列覆盖示例按需取消注释并调整。
+# export KUPL_EXECUTOR_COUNT=32    # 每 rank 的 KuPL 工作线程
+# export CPU_FREQ_MODE=keep        # 默认 apply，目标 2000 MHz，恢复 1550 MHz
+# export HBM_HUGEPAGE_MODE=check   # 默认 ensure，仅检查时改为 check
 export DEPLOY_MODE=pd # 由集群控制器编排P、D和Router，请求发给Router。
-export QWEN_PREFIX_CACHE=0 # 本版关闭跨请求前缀缓存，PD 两侧按原有协议交接状态
-export SGLANG_ENABLE_GRAPH_CAPTURE=1 # 启用计算图
-export SGLANG_ENABLE_GRAPH_PROFILE=0 # 正式测试不采集
-export HBM_HUGEPAGE_MODE=ensure # 在各节点按角色检查及准备大页
-export CPU_FREQ_MODE=apply # keep 保持原频率
-export CPU_FREQ_TARGET_MHZ=2000 # 计算核目标频率
-export CPU_FREQ_TOLERANCE_MHZ=20 # 允许的实测偏差
-export CPU_FREQ_RESTORE_MHZ=1550 # 本集群恢复值，换机请核对
 
 # 节点名称仅作示例，部署前请替换为已实际分配的五台机器。
 export PD_NODE_HOSTS="cn22401 cn22402 cn22403 cn22404 cn22405" # 前四台用于 Prefill，最后一台用于 Decode

@@ -25,7 +25,7 @@
 
 ### 模型权重下载
 
-从 ModelScope 获取 Qwen3.8-27B-W8A8 量化权重（即后续 config.sh 中 `MODEL` 要填写的目录）。
+从 ModelScope 获取 Qwen3.8-27B-W8A8 量化权重（即后续 `config/config.paths.sh` 中 `QWEN38_27B_MODEL_PATH` 要填写的目录）。
 
 模型页：<https://modelscope.cn/models/Eco-Tech/Qwen3.8-27B-w8a8/files>
 
@@ -249,7 +249,7 @@ cd "$PERFORMANCE_TUNE" && sh set_cpu_frequency.sh 0-607 2.00GHz
 > **参数说明**：`hugepage.sh` 的 8 个参数依次为 node0~15（DDR）与 node16~31（HBM）两组 NUMA 的 4 种页大小（64KiB / 2MiB / 32MiB / 1GiB）预留页数，按给定值直接设置（不是增量累加）。本例第 6 个参数 1810 是每个 HBM 节点预留的 2MiB 大页数，换算方式：每 rank HBM 总预算 4000MiB − 共享 SHM 384MiB = 私有 HBW 池 3616MiB，按 2MiB 向上取整得 1808 页、再留 2 页余量。
 >
 > **注意**：
-> - 大页数须与 4.2 节 config.sh 的 HBM 划分配套：共享 SHM 为 384MiB 时对应 1810 页，为 768MiB 时对应 1616 页；
+> - 上面的 1810 页仅用于说明旧配方。当前部署由工具按实际配置计算大页需求，详见[部署说明](../../scripts/cpu_kunpeng/qwen/deploy/ADVANCED.md)。
 > - 为 0 的参数会将对应组/页大小的预留清零，节点上已有其他大页预留时，请对照 `$WORK/original-hbm-pages.txt` 中的原值填写，避免误清；
 > - `set_cpu_frequency.sh` 的核号范围（0-607）请按实际节点情况确认。
 
@@ -268,23 +268,20 @@ cd "$PERFORMANCE_TUNE" && sh set_cpu_frequency.sh 0-607 2.00GHz
 > 完整说明（部署目录结构、多节点复用、部署工具自身升级等）见
 > [`scripts/cpu_kunpeng/qwen/deploy/README.md`](../../scripts/cpu_kunpeng/qwen/deploy/README.md)。
 
-### 4.2 准备部署目录与 config.sh
+### 4.2 选择单机配置
+
+在 SGLang 源码根目录执行以下命令。切换终端后重新设置这两个变量。
 
 ```bash
-export TOOL=<sglang 源码目录>/scripts/cpu_kunpeng/qwen/deploy
-export DEPLOY=<部署目录>   # 用版本/依赖/拓扑命名（如 qwen_20261106_920f_tp16），不含节点名
-
-mkdir -p "$DEPLOY"
-cp "$TOOL/config.example.sh" "$DEPLOY/config.sh"
+export TOOL="$PWD/scripts/cpu_kunpeng/qwen/deploy"
+export CFG="$TOOL/config/model/config.qwen38_27b.single.sh"
 ```
 
-编辑 `$DEPLOY/config.sh`，主要内容：
+如需在源码外维护配置，请复制整个 `$TOOL/config/`，并将 `CFG` 指向副本里的 `model/config.qwen38_27b.single.sh`。按以下顺序配置，后面的显式赋值可以覆盖前面的值。
 
-- **路径**：`SGLANG_SOURCE`（sglang 源码目录）、`PYTHON`（配套 Python 解释器）、`CC`/`CXX`（毕昇编译器）、`KUTACC_PREFIX`、`KUPL_PREFIX`、`COMPILER_RUNTIME_LIB`（毕昇运行库）、`MODEL`（Qwen3.8-27B-w8a8 权重目录，获取方式见第 1 节「模型权重下载」）、`PERF_TUNE`（已授权的 performance_tune 目录，即第 3 节的 `$PERFORMANCE_TUNE`）；
-- **服务参数**：`QWEN_HOST`、`QWEN_HTTP_PORT`（config 示例默认 31086，本文示例统一用 30000）、`QWEN_DIST_PORT`（示例默认 29986）、`QWEN_CONTEXT_LENGTH`、`QWEN_MAX_TOTAL_TOKENS`、`QWEN_MAX_RUNNING_REQUESTS`；
-- **资源与调频**（示例已给出默认值）：`SGLANG_KUNPENG_WEIGHTS_HBW_POOL_SIZE_MB=4000`、`SGLANG_KUNPENG_PREFILL/DECODE_SHM_SIZE_MB=384`、`HBM_HUGEPAGE_MODE=ensure`、`HBM_HUGEPAGE_MB_PER_NODE=auto`（对应每 HBM 节点 1810 个 2MiB 大页，换算见第 3 节）、`CPU_FREQ_MODE=apply`、`CPU_FREQ_TARGET_MHZ=2000`、`CPU_FREQ_TOLERANCE_MHZ=20`；无法可靠识别原标称频率时，按管理员确认值填写 `CPU_FREQ_RESTORE_MHZ`；
-- **MTP**：`SGLANG_ENABLE_MTP=0` 关闭；开启设 `1` 并配置 `SGLANG_SPECULATIVE_NUM_STEPS`（默认 3）；共享 checkpoint 时 `SPECULATIVE_DRAFT_MODEL_PATH` 可留空；
-- **默认配方**（`config.example.sh` 已配好，一般无需改动）：prefill 走 KuTACC（`SGLANG_KUNPENG_QWEN_PREFILL_BACKEND=kutacc`）、M4096（`SGLANG_KUNPENG_COLLECTIVE_MAX_TOKENS=4096`）、M96（`KUTACC_INT8_LARGE_M_MACRO_M96=1`）、图捕获与 CPU 绑核开启、**默认关闭 thinking**（`SGLANG_QWEN_DEFAULT_THINKING=0`）。
+1. [机器路径](../../scripts/cpu_kunpeng/qwen/deploy/config/config.paths.sh) 中填写 `QWEN38_27B_MODEL_PATH`、Python、编译器、KuTACC、KuPL、TileLang、`PERF_TUNE` 和输出根目录 `DEPLOYMENTS_BASE`。
+2. [单机公共配置](../../scripts/cpu_kunpeng/qwen/deploy/config/config.single.common.sh) 中确认端口、通信窗口、资源管理选项和 `BENCH_*` 参数。
+3. [模型配置](../../scripts/cpu_kunpeng/qwen/deploy/config/model/config.qwen38_27b.single.sh) 中确认上下文、并发、KV 策略和 MTP 步数。默认开启 MTP 3 步。下文 `$DEPLOY` 表示模型配置中的 `DEPLOY_DIR`，默认位于 `$DEPLOYMENTS_BASE/qwen38_27b/single`。
 
 ---
 
@@ -293,12 +290,12 @@ cp "$TOOL/config.example.sh" "$DEPLOY/config.sh"
 ### 5.1 首次构建与打包
 
 ```bash
-bash "$TOOL/run.sh" build "$DEPLOY/config.sh"
-bash "$TOOL/run.sh" pack "$DEPLOY/config.sh"
+bash "$TOOL/run.sh" build "$CFG"
+bash "$TOOL/run.sh" pack "$CFG"
 ```
 
 - `build` 用 CMake 从源码生成 `sgl_kernel`；`pack` 校验构建记录、源码、SDK 与 DSO，冻结应用，并在相同 920F 拓扑的节点上制作 16 份 NUMA 副本（`numa_images/rank0..rank15`）；
-- `start` 不执行编译、pack 或镜像复制；已有同版本、同依赖的完整构建记录时，可在 config.sh 填 `KERNEL_BUILD_RECEIPT` 跳过 build、只 pack；
+- `start` 不执行编译、pack 或镜像复制；已有同版本、同依赖的完整构建记录时，可在模型配置中填 `KERNEL_BUILD_RECEIPT` 跳过 build、只 pack；
 - 源码或原生依赖更新时**换一个新的部署目录**重新 build/pack，已有 release 与副本不会被覆盖。
 
 ### 5.2 启动服务
@@ -306,8 +303,8 @@ bash "$TOOL/run.sh" pack "$DEPLOY/config.sh"
 在已分配的独占 920F 计算节点上执行：
 
 ```bash
-bash "$TOOL/run.sh" verify "$DEPLOY/config.sh"
-bash "$TOOL/run.sh" start "$DEPLOY/config.sh"
+bash "$TOOL/run.sh" verify "$CFG"
+bash "$TOOL/run.sh" start "$CFG"
 ```
 
 `start` 内部流程（大页、调频、选核换核均自动完成）：
@@ -335,31 +332,31 @@ bash "$TOOL/run.sh" start "$DEPLOY/config.sh"
 
 ## 6. 请求、测试与停止
 
-READY 后在同一节点另开终端（设置相同的 `TOOL`/`DEPLOY`）执行：
+READY 后在同一节点另开终端（设置相同的 `TOOL`/`CFG`）执行：
 
 ```bash
 # 短请求验证（服务可用性）
-bash "$TOOL/run.sh" request "$DEPLOY/config.sh"
+bash "$TOOL/run.sh" request "$CFG"
 
-# 基准测试：输入/输出 token 数、并发与预热取 config.sh 的 QWEN_TEST_* 配置，
-# 示例默认 1024×1024、并发 1
-bash "$TOOL/run.sh" bench "$DEPLOY/config.sh"
+# 基准测试：输入/输出 token 数、并发与预热取 config.single.common.sh 的 BENCH_* 配置
+# 默认先预热 16k/16，再测 16k/1k，均为单并发
+bash "$TOOL/run.sh" bench "$CFG"
 
 # 查看实例状态
-bash "$TOOL/run.sh" status "$DEPLOY/config.sh"
+bash "$TOOL/run.sh" status "$CFG"
 
 # 停止服务；stop 会清理自有进程/SHM 并恢复本次资源改动（大页/频率）
-bash "$TOOL/run.sh" stop "$DEPLOY/config.sh"
+bash "$TOOL/run.sh" stop "$CFG"
 ```
 
-**curl 直接请求示例**（OpenAI 兼容接口；端口取 config.sh 的 `QWEN_HTTP_PORT`，下例为 30000）：
+**curl 直接请求示例**（OpenAI 兼容接口；端口取单机公共配置的 `SERVER_PORT`，默认 31086）：
 
 ```bash
 # 查询服务实际模型名
-curl --noproxy '*' http://127.0.0.1:30000/v1/models
+curl --noproxy '*' http://127.0.0.1:31086/v1/models
 
 # 非流式对话请求
-curl --noproxy '*' http://127.0.0.1:30000/v1/chat/completions \
+curl --noproxy '*' http://127.0.0.1:31086/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
     "model": "<上一步返回的模型名>",
@@ -432,6 +429,6 @@ curl --noproxy '*' http://127.0.0.1:30000/v1/chat/completions \
 
 ```
 环境变量 → KuTACC/KUPL → KUPL 版 PyTorch → sgl-kernel → python 包
-    → config.sh → build → pack → verify/start（大页/调频/选核换核/预热）
+    → 选择模型配置 → build → pack → verify/start（大页/调频/选核换核/预热）
     → request/bench/status → stop（清理进程并恢复资源）
 ```

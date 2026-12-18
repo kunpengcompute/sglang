@@ -38,9 +38,13 @@ def gating(A_log, a, b, dt_bias, beta=1., threshold=20.):
 def _shared_flash_workspace(max_length, chunk, heads, dim):
     br, _ = torch.ops.sgl_kernel.get_flash_attention_block_kunpeng()
     capacity = (max_length + 1023) // 1024 * 1024
-    use_hbm = os.environ.get("SGLANG_KUNPENG_QWEN_PREFILL_WORKSPACE_HBM", "0") == "1"
+    use_hbm = os.environ.get(
+        "SGLANG_KUNPENG_QWEN_PREFILL_PACKED_KV_HBW",
+        os.environ.get("SGLANG_KUNPENG_QWEN_PREFILL_WORKSPACE_HBM", "0"),
+    ) == "1"
     small_hbm = use_hbm or os.environ.get(
-        "SGLANG_KUNPENG_QWEN_PREFILL_SMALL_WORKSPACE_HBM", "0"
+        "SGLANG_KUNPENG_QWEN_PREFILL_SMALL_WORKSPACE_HBW",
+        os.environ.get("SGLANG_KUNPENG_QWEN_PREFILL_SMALL_WORKSPACE_HBM", "0"),
     ) == "1"
     if small_hbm:
         from sglang.srt.hardware_backend.cpu_kunpeng.allocator.kunpeng_hbw_allocator import KunpengHBWPool

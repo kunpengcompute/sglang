@@ -2,7 +2,7 @@
   "name": "Qwen 920F source build and deployment",
   "base_commit": "1a8f3de11fdfb95eaf9cd479779801ee585c1c60",
   "mode": "Qwen3.8 27B single or PD, Qwen4 35B-A3B Y100 single text MTP3",
-  "tool_revision": "20261217_y100_02",
-  "launcher_revision": "20261217_y100_02",
+  "tool_revision": "20261218_y100_config_03",
+  "launcher_revision": "20261218_y100_config_03",
   "validation": "Native build, package and service validation are recorded separately per deployment."
 }
