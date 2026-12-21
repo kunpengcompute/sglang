@@ -1315,9 +1315,9 @@ class EAGLEWorker(TpModelWorker):
                 logits_output.next_token_logits = logits_output.next_token_logits[
                     res.accepted_indices
                 ]
-            logits_output.hidden_states = logits_output.hidden_states[
-                res.accepted_indices
-            ]
+                logits_output.hidden_states = logits_output.hidden_states[
+                    res.accepted_indices
+                ]
 
         with _sched_span("verify_tail"):
             if (
