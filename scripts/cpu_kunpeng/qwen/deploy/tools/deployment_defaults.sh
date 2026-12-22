@@ -162,6 +162,7 @@ qwen_apply_defaults() {
   export SGLANG_KUNPENG_SDMA_THRESHOLD="${SGLANG_KUNPENG_SDMA_THRESHOLD:-5}" # 传给SDMA初始化的硬件阈值配方为5；不作为时间或容量单位。
   export SGLANG_KUNPENG_HBW_BIND_BEFORE_MMAP="${SGLANG_KUNPENG_HBW_BIND_BEFORE_MMAP:-1}" # HBW映射沿用先绑定再mmap的已验证分配顺序。
   export SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW="${SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW:-1}" # Qwen3.8 默认在 HBW 保留验证快照，Qwen4 配置可覆盖。
+  export SGLANG_KUNPENG_MAMBA_STATE_DDR="${SGLANG_KUNPENG_MAMBA_STATE_DDR:-0}" # 1=Mamba主状态池(conv+SSM)改放DDR，可突破HBW池对--max-mamba-cache-size的限制；0保持HBW。
 }
 
 # PD 子节点在读取模型配置和节点覆盖项后，按实际角色派生资源。

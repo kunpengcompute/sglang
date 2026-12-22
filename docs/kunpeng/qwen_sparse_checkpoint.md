@@ -54,7 +54,7 @@ export SGLANG_KUNPENG_QWEN_SHARED_PREFILL_KV=1
 | `MAX_SEQ_NUM=2048` | 让所有 prefill batch 落进同一个 SHM small 缓存。超过该值会走 large 分支逐级分配，图捕获占满池后容易出现 `Not enough shared memory ... remain 0`；设为 chunk 大小即可，不要盲目调大 |
 | `COLLECTIVE_MAX_TOKENS=4096` | 单批 collective 行数上限，与图捕获的 4096 token 上限对齐 |
 | `EXTEND_POWER_2_PADDING` | 0/1 均可。=0 不额外计算；=1 按 2 的幂桶 pad，减少 EXTEND 图数量，但多出的行仍参与 GEMM，prefill 计算量会增加。仓库 `env_base.sh` 默认 1 |
-| `--max-mamba-cache-size 128` | 必须显式设置。不设时按 `--mamba-full-memory-ratio 0.9` 自动计算，得到的 slot 数会超出 HBW 池最大连续空闲块，启动阶段直接报 `HBW pool exhausted`。128 是当前验证值；调大前先确认 HBW 池有空闲块，调小会减少可缓存的 checkpoint 数 |
+| `--max-mamba-cache-size 128` | 必须显式设置。不设时按 `--mamba-full-memory-ratio 0.9` 自动计算，得到的 slot 数会超出 HBW 池最大连续空闲块，启动阶段直接报 `HBW pool exhausted`。128 是当前验证值；调大前先确认 HBW 池有空闲块（或按下一节改用 DDR 状态池），调小会减少可缓存的 checkpoint 数 |
 
 ## 怎么确认生效
 
@@ -73,3 +73,43 @@ grep -i "cached-token" <log> | tail -20
 - stride 越小，checkpoint slot 越多，容量不足会频繁淘汰，命中率下降；
 - `no_buffer` 模式不支持本特性；
 - `SGLANG_KUNPENG_EXTEND_POWER_2_PADDING=1` 需要包含多 checkpoint padding 适配的 sgl-kernel；旧内核会在首个 checkpoint 批次报 `GDN extend requires complete live token coverage`。
+
+## 调大 `--max-mamba-cache-size`
+
+Qwen3.8-27B / TP16 下每个 slot 的主状态（conv + SSM）约 9.18 MiB：
+
+   48 个 linear 层 × (conv 640×3×2 B + SSM 3×128×128×4 B) = 9,621,504 B / slot
+
+因此 `--max-mamba-cache-size 128` 的主状态池（含 padding slot，共 129 个）约 1.16 GiB。默认这块连续内存
+从 `KunpengHBWPool` 的 4000 MiB/rank HBW 池里切；同一块池还被常驻权重（W8A8 约 1.8 GiB/rank）、
+KV 换入镜像、MTP checkpoint 和图 arena 占用，剩余的最大连续块只放得下实测的 128 个 slot（1.16 GiB）；
+256 个 slot 需要约 2.30 GiB，会在分配时报 `HBW pool exhausted`。总预算 4000 MiB 和每 HBM NUMA 的大页数
+由 `SGLANG_KUNPENG_WEIGHTS_HBW_POOL_SIZE_MB` 与部署工具固定，不能只调 `--mamba-full-memory-ratio` 放大。
+
+`SGLANG_KUNPENG_MAMBA_STATE_DDR=1` 把 **Mamba 的 conv/SSM 主状态**改从 DDR 分配（`torch.zeros`），
+其他 HBW 住户不动，`--max-mamba-cache-size` 不再受 HBW 剩余连续块限制：
+
+```bash
+export SGLANG_KUNPENG_MAMBA_STATE_DDR=1
+# MTP checkpoint 仍按它自己的开关摆放；想一起放 DDR 再设：
+export SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=0
+
+# 128 → 384 个 slot：主状态约 3.45 GiB DDR
+--max-mamba-cache-size 384 --max-running-requests 8
+```
+
+`--max-mamba-cache-size S` 实际分配 `S + 1` 个 slot。`handle_max_mamba_cache` 会把这块内存从 DDR 的 KV
+预算里扣掉（`total_rest_memory - mamba_state_memory`），KV 池会自动相应缩小，不会超卖。
+`--max-mamba-cache-size` 仍需显式给出，不要依赖 `--mamba-full-memory-ratio` 自动算（那会按整块 DDR
+余量算出一个很大的 slot 数）。
+
+启动日志会打印实际占用：
+
+```text
+Mamba cache state: max_mamba_cache_size=384 backing=cpu-ddr per-slot=9.18 MiB main-state=3.45 GiB (includes the padding slot)
+```
+
+如果仍要把 Mamba 状态留在 HBW，只能先腾出同一 4000 MiB 池里的其他住户（按收益从大到小）：
+`SGLANG_KUNPENG_HBW_RESIDENT_NON_EXPERT_WEIGHTS=0`（权重约 1.8 GiB/rank）、`QWEN_KV_SWAP=0`
+（KV 换入镜像）、`SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=0`（MTP checkpoint，8 并发/4 draft token 约 0.33 GiB）、
+`SGLANG_KUNPENG_HBW_RESIDENT_GRAPH=0`（图 arena，约 0.17 GiB）；这些都会以吞吐/时延为代价。

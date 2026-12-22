@@ -90,6 +90,48 @@ def get_tensor_size_bytes(t: Union[torch.Tensor, List[torch.Tensor]]):
     return np.prod(t.shape) * t.dtype.itemsize
 
 
+def mamba_state_ddr_enabled() -> bool:
+    """Opt-in: allocate the Mamba conv/SSM state pool in DDR instead of HBW.
+
+    On Kunpeng 920F the HBW pool is one fixed-size mapping shared with the
+    resident weights, KV swap mirrors, MTP checkpoint buffers and the graph
+    arena. A large ``--max-mamba-cache-size`` needs one contiguous block from
+    that pool and stops fitting once the largest free block is smaller than
+    ``(size + 1) * mamba_cache_per_req``. Putting only the long-lived
+    conv/SSM state in DDR removes that cap while leaving every other HBW
+    resident unchanged.
+    """
+    return os.environ.get("SGLANG_KUNPENG_MAMBA_STATE_DDR", "0") == "1"
+
+
+def _zero_mamba_state(size, dtype, device, *, use_hbw: bool) -> torch.Tensor:
+    """Allocate one Mamba state buffer (Kunpeng HBW pool when allowed, else DDR)."""
+    from sglang.srt.utils import is_kunpeng_hbw_pool
+
+    if use_hbw and str(device) == "cpu" and is_kunpeng_hbw_pool():
+        from sglang.srt.hardware_backend.cpu_kunpeng.allocator.kunpeng_hbw_allocator import (
+            KunpengHBWPool,
+        )
+
+        try:
+            tensor = KunpengHBWPool.get_instance().alloc(size, dtype)
+        except RuntimeError as exc:
+            if "HBW pool exhausted" not in str(exc):
+                raise
+            num_bytes = int(np.prod(size)) * dtype.itemsize
+            raise RuntimeError(
+                f"{exc}; Mamba state needs one contiguous HBW block of "
+                f"{num_bytes / (1 << 20):.1f} MiB. Lower --max-mamba-cache-size, "
+                "free HBW residents (SGLANG_KUNPENG_HBW_RESIDENT_NON_EXPERT_WEIGHTS=0, "
+                "QWEN_KV_SWAP=0, SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=0, "
+                "SGLANG_KUNPENG_HBW_RESIDENT_GRAPH=0), or set "
+                "SGLANG_KUNPENG_MAMBA_STATE_DDR=1 to allocate the Mamba state "
+                "pool in DDR."
+            ) from exc
+        return tensor.zero_()
+    return torch.zeros(size=size, dtype=dtype, device=device)
+
+
 def _set_kv_buffer_impl(
     k: torch.Tensor,
     v: torch.Tensor,
@@ -251,14 +293,22 @@ class MambaPool:
         num_mamba_layers = len(mamba_layer_ids)
         rows = self._state_rows(size, spec_state_size, cache_params, num_mamba_layers,
                                 device, speculative_num_draft_tokens)
+        from sglang.srt.utils import is_kunpeng_hbw_pool
+
+        # Default keeps the historical placement (HBW pool on 920F).
+        # SGLANG_KUNPENG_MAMBA_STATE_DDR=1 moves only the long-lived
+        # conv/SSM main state to DDR; the MTP checkpoint buffers keep their
+        # own SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW switch below.
+        self.state_in_hbw = (
+            not mamba_state_ddr_enabled()
+            and str(device) == "cpu"
+            and is_kunpeng_hbw_pool()
+        )
 
         def state_zeros(*, size, dtype, device):
-            from sglang.srt.utils import is_kunpeng_hbw_pool
-            if str(device) == 'cpu' and is_kunpeng_hbw_pool():
-                from sglang.srt.hardware_backend.cpu_kunpeng.allocator.kunpeng_hbw_allocator import KunpengHBWPool
-                tensor = KunpengHBWPool.get_instance().alloc(size, dtype)
-                return tensor.zero_()
-            return torch.zeros(size=size, dtype=dtype, device=device)
+            return _zero_mamba_state(
+                size, dtype, device, use_hbw=self.state_in_hbw
+            )
 
         self.size = size
         self.device = device
@@ -302,13 +352,33 @@ class MambaPool:
                 dtype=ssm_dtype,
                 device=device,
             )
+            self.state_backing = (
+                "hbw"
+                if self.state_in_hbw
+                else ("cpu-ddr" if str(device) == "cpu" else str(device))
+            )
+            per_slot_bytes = (
+                int(get_tensor_size_bytes(conv_state))
+                + int(get_tensor_size_bytes(temporal_state))
+            ) // rows
+            logger.info(
+                "Mamba cache state: max_mamba_cache_size=%d backing=%s "
+                "per-slot=%.2f MiB main-state=%.2f GiB (includes the padding slot)",
+                size,
+                self.state_backing,
+                per_slot_bytes / (1 << 20),
+                rows * per_slot_bytes / (1 << 30),
+            )
             if speculative_num_draft_tokens is not None:
                 # Placement is chosen once at pool construction; the default is unchanged.
-                checkpoint_zeros = (
-                    state_zeros
-                    if os.environ.get("SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW", "0") == "1"
-                    else torch.zeros
+                checkpoint_hbw = (
+                    os.environ.get("SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW", "0") == "1"
                 )
+
+                def checkpoint_zeros(*, size, dtype, device):
+                    return _zero_mamba_state(
+                        size, dtype, device, use_hbw=checkpoint_hbw
+                    )
                 # Cache intermediate SSM states per draft token during target verify
                 # Shape: [num_layers, size + 1, speculative_num_draft_tokens, HV, K, V]
                 ssm_zeros = getattr(self, "ssm_checkpoint_allocator", checkpoint_zeros)
