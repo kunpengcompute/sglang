@@ -271,6 +271,9 @@ void init_graph_cpp(py::module& m)
     });
     m.def("gems_plans_freeze", []() { gems_replay::GemPlanCache::instance().freeze(); });
     m.def("gems_plans_frozen", []() { return gems_replay::GemPlanCache::instance().frozen(); });
+    m.def("gems_node_bypassed", [](const std::string& node) {
+        return gems_replay::GemPlanCache::instance().is_bypassed(node.c_str());
+    });
     m.def("gems_stats", []() {
         py::dict out;
         for (const auto& row : gems_replay::stats_snapshot()) {

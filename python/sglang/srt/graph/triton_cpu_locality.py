@@ -122,7 +122,10 @@ def localize_manifest(manifest_path):
             head, _, tail = line.partition(" so=")
             so_path, _, rest = tail.partition(" ")
             so_path = so_path.strip()  # keepends line: drop trailing newline
-            localized = select_library(so_path)
+            candidate = Path(so_path)
+            if not candidate.is_absolute():
+                candidate = source.parent / candidate
+            localized = select_library(str(candidate))
             if localized != so_path:
                 line = f"{head} so={localized} {rest}" if rest else f"{head} so={localized}\n"
                 changed = True

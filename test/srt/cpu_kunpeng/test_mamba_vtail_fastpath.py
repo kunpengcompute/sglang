@@ -111,6 +111,31 @@ class TestCommitStates:
         assert torch.equal(ref, dest2)
 
 
+    def test_bs1_fast_path(self):
+        torch.manual_seed(7)
+        L, S, D, HV, K, V = 4, 8, 4, 3, 8, 8
+        dst = torch.randn(L, S, HV, K, V)
+        ckp = torch.randn(L, S, D, HV, K, V)
+        slot = torch.tensor([5])
+        step = torch.tensor([2])
+        want = _reference_commit(dst, ckp, slot, step)
+        out = dst.clone()
+        commit_states(out, ckp, slot, step)
+        torch.testing.assert_close(out, want)
+
+    def test_mixed_validity(self):
+        torch.manual_seed(13)
+        L, S, D, HV, K, V = 4, 8, 4, 3, 8, 8
+        dst = torch.randn(L, S, HV, K, V)
+        ckp = torch.randn(L, S, D, HV, K, V)
+        slots = torch.tensor([5, 2, 7])
+        steps = torch.tensor([2, -1, 0])
+        want = _reference_commit(dst, ckp, slots, steps)
+        out = dst.clone()
+        commit_states(out, ckp, slots, steps)
+        torch.testing.assert_close(out, want)
+
+
 class _CaptureBackend:
     def __init__(self):
         self.calls = []

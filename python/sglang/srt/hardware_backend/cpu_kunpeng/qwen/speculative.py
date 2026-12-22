@@ -294,6 +294,13 @@ def commit_states(destination, checkpoints, slots, steps):
     # 状态张量上走 gather-temp + 逐元素 scatter 慢路径（静默探针 27ms vs
     # 逐行 6ms @ 48层×4slot×196KB），这里改为每 slot 一条
     # [n_layers, 状态扁平宽] 内层连续的 copy_，负 step 行按契约跳过。
+    valid = steps >= 0
+    if steps.numel() == 1 and bool(valid[0]):
+        # bs=1 fast path: int-index select turns the scatter into a plain
+        # strided copy; production 920F MTP verify commits a single accepted
+        # row per step.
+        destination[:, slots[0]] = checkpoints[:, 0, steps[0]]
+        return
     steps_list = steps.tolist()
     slots_list = slots.tolist()
     n_layers = destination.shape[0]
