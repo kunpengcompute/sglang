@@ -262,8 +262,9 @@ WARMUP = 10
 ITERS = 100
 ROUNDS = 3
 
-TORCH_DTYPE = {6: "torch.float32", 15: "torch.bfloat16", 3: "torch.int32",
-               4: "torch.int64", 11: "torch.bool"}
+TORCH_DTYPE = {1: "torch.int8", 3: "torch.int32", 4: "torch.int64",
+               5: "torch.float16", 6: "torch.float32",
+               11: "torch.bool", 15: "torch.bfloat16"}
 
 
 def build_harness() -> C.CDLL:
@@ -287,7 +288,8 @@ def build_harness() -> C.CDLL:
     return h
 
 
-DT_NUM = {"bf16": 15, "fp16": 5, "fp32": 6, "i32": 3, "i64": 4, "bool": 11}
+DT_NUM = {"bf16": 15, "fp16": 5, "fp32": 6, "i32": 3, "i64": 4, "bool": 11,
+          "i8": 1}
 
 
 def parse_manifest(path: Path):
@@ -465,7 +467,8 @@ def bench_native(row, tns):
         return timeit(lambda: out.zero_())
     if node == "tensor_unary":
         op = {0: torch.square, 1: torch.sqrt, 2: torch.reciprocal,
-              4: torch.sigmoid}[row["kind"]]
+              3: torch.exp, 4: torch.sigmoid,
+              5: torch.ops.aten.silu.out}[row["kind"]]
         return timeit(lambda: op(x, out=out))
     if node == "mul_scalar_add_kunpeng":
         return timeit(lambda: torch.add(x, out, alpha=row["f0"], out=out))
@@ -555,7 +558,10 @@ def build_tensors(row, dynamic_numel=1 << 20):
         return tns, hid
     if node == "cat_kunpeng":
         a = torch.randn(numel(row["dims"])).to(torch.bfloat16)
-        b = torch.randn(numel(row["ydims"])).to(torch.bfloat16)
+        # b is the production strided view [1,640,K] strides [640,1,640],
+        # i.e. row-major [K,640]; build the same view (not a dense tensor).
+        ybase = torch.randn(numel(row["ydims"])).to(torch.bfloat16)
+        b = ybase.as_strided(row["ydims"], row["ystrides"])
         out = torch.empty(numel(row["odims"]), dtype=torch.bfloat16)
         tns.update(x=a, y=b, out=out)
         return tns, numel(row["odims"])

@@ -1,9 +1,9 @@
 # triton-cpu 接入 sglang 部署操作指南
 
-本文面向需要在鲲鹏 CPU 环境上启用 triton-cpu / FlagGems 后端的开发者。按第 1–4 节顺序执行即可完成部署与启用；**启用 FlagGems/Triton-CPU 所需的 sglang 侧部署配置直接看 3.3**。
+本文面向需要在鲲鹏 CPU 环境上启用 triton-cpu / FlagGems 后端的开发者。按第 1–4 节顺序执行即可完成部署与启用；**启用 FlagGems/Triton-CPU 所需的 sglang 侧部署配置直接看 3.3；新部署尚无 manifest+artifacts 时先看 3.5**。
 
 取值来源说明：命令与参数原样取自环境的实际执行记录（pip/conda/llvm/triton 命令清单）、 sglang 仓库合入 triton-cpu 支持后的代码（新增环境变量契约）。
-本文统一使用工作区目录 `/home/sglang_triton` 与 conda 环境名 `sglang_triton`（原执行记录中的实际路径与环境名已按此改写），换目录时只需同步修改环境脚本中的 `WORKDIR` 一行。
+本文统一使用工作区目录 `${WORKDIR}` 与 conda 环境名 `sglang_triton`（原执行记录中的实际路径与环境名已按此改写）；环境脚本默认以脚本所在目录作为 `WORKDIR`，也可在外部预先导出 `WORKDIR`。`<SGLANG_ROOT>` 表示 sglang 仓库根目录。
 两处来源取值不一致时，以 triton-cpu 实际构建脚本/环境脚本为准并就地注明。
 
 ## 1. 前置依赖：conda 环境与 pip 依赖
@@ -35,7 +35,7 @@ pip install pytest-xdist
 pip install scipy
 # 实测：sglang 需要 Kunpeng kupl补丁 torch（不是 PyPI 默认包）。
 # 本指南实测版本：2.9.0+kunpeng.threads32.1；将 TORCH_WHEEL 替换为实际制品路径：
-export TORCH_WHEEL=/path/to/torch-2.9.0+kunpeng.threads32.1-cp311-cp311-linux_aarch64.whl
+export TORCH_WHEEL=<torch-wheel-path>
 pip install "${TORCH_WHEEL}"
 # 原安装记录中的 torch==2.10.0 已不再作为本分支的推荐版本。
 ```
@@ -62,7 +62,7 @@ cmake --version | head -1 && ninja --version
 
 ### 2.1 安装编译工具链（按操作系统选择）
 
-cmake 配置使用 `llvm-toolset-17` 的 clang/clang++（路径 `/opt/openEuler/llvm-toolset-17/root/usr/bin/`），按操作系统用 yum 安装：
+cmake 配置使用 `llvm-toolset-17` 的 clang/clang++（安装后按实际位置确认），按操作系统用 yum 安装：
 
 ```bash
 # openEuler 22.03 或 Kylin：
@@ -72,12 +72,12 @@ yum install llvm-toolset-17-clang llvm-toolset-17-compiler-rt
 yum install clang compiler-rt
 ```
 
-openEuler 24.03 安装后的 clang 路径可能与 22.03 不同，若 `/opt/openEuler/llvm-toolset-17/root/usr/bin/clang` 不存在，将 2.2 节 cmake 中两处 `-DCMAKE_C(XX)_COMPILER` 替换为 `which clang` 的实际路径。
+openEuler 24.03 安装后的 clang 路径可能与 22.03 不同；若预期的 clang 路径不存在，将 2.2 节 cmake 中两处 `-DCMAKE_C(XX)_COMPILER` 替换为 `which clang` / `which clang++` 的实际路径。
 
 ### 2.2 获取源码
 
 ```bash
-cd /home/sglang_triton
+cd ${WORKDIR}
 git clone https://atomgit.com/openeuler/llvm-project.git -b dev_20.1.8 --depth=1
 ```
 
@@ -89,7 +89,7 @@ git clone https://atomgit.com/openeuler/llvm-project.git -b dev_20.1.8 --depth=1
 cd llvm-project
 mkdir build
 cd build
-cmake -G Ninja -DCMAKE_C_COMPILER=/opt/openEuler/llvm-toolset-17/root/usr/bin/clang -DCMAKE_CXX_COMPILER=/opt/openEuler/llvm-toolset-17/root/usr/bin/clang++ -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON ../llvm -DLLVM_ENABLE_PROJECTS="mlir;llvm;clang;clang-tools-extra;lld;compiler-rt;openmp" -DLLVM_TARGETS_TO_BUILD="AArch64;NVPTX;AMDGPU" -DCMAKE_INSTALL_PREFIX=../install -DMLIR_ENABLE_BINDINGS_PYTHON=ON -DPython3_EXECUTABLE=$(which python3) -DMLIR_INCLUDE_INTEGRATION_TESTS=ON -DLLVM_ENABLE_RTTI=ON -DBUILD_SHARED_LIBS=OFF
+cmake -G Ninja -DCMAKE_C_COMPILER=$(which clang) -DCMAKE_CXX_COMPILER=$(which clang++) -DCMAKE_BUILD_TYPE=Release -DLLVM_ENABLE_ASSERTIONS=ON ../llvm -DLLVM_ENABLE_PROJECTS="mlir;llvm;clang;clang-tools-extra;lld;compiler-rt;openmp" -DLLVM_TARGETS_TO_BUILD="AArch64;NVPTX;AMDGPU" -DCMAKE_INSTALL_PREFIX=../install -DMLIR_ENABLE_BINDINGS_PYTHON=ON -DPython3_EXECUTABLE=$(which python3) -DMLIR_INCLUDE_INTEGRATION_TESTS=ON -DLLVM_ENABLE_RTTI=ON -DBUILD_SHARED_LIBS=OFF
 ninja
 ninja install
 ```
@@ -97,7 +97,7 @@ ninja install
 ### 2.4 验证
 
 ```bash
-/home/sglang_triton/llvm-project/install/bin/llvm-config --version    # 预期输出 20.1.8（对应 dev_20.1.8 分支）
+${WORKDIR}/llvm-project/install/bin/llvm-config --version    # 预期输出 20.1.8（对应 dev_20.1.8 分支）
 ```
 
 ### 2.5 常见报错
@@ -107,17 +107,17 @@ ninja install
 
 ## 3. 环境变量设置
 
-以下为完整环境脚本（按 `/home/sglang_triton` 工作区书写；换工作区目录时修改 `WORKDIR`，换 conda 安装位置时修改 `CONDA_ROOT`）。保存到工作区根目录 `/home/sglang_triton/env.sh`，之后 `source /home/sglang_triton/env.sh` 即完成本节全部设置；该脚本同时包含 conda 激活、llvm/triton 变量。
+以下为完整环境脚本（按 `${WORKDIR}` 工作区书写；换工作区目录时修改 `WORKDIR`，换 conda 安装位置时修改 `CONDA_ROOT`）。保存到工作区根目录 `${WORKDIR}/env.sh`，之后 `source ${WORKDIR}/env.sh` 即完成本节全部设置；该脚本同时包含 conda 激活、llvm/triton 变量。
 
 ```bash
 #!/bin/bash
 
 # conda 由用户自行安装；请将 CONDA_ROOT 设为实际 conda 根目录（或在外部先 source conda.sh）
-export CONDA_ROOT=${CONDA_ROOT:-/path/to/conda}
+export CONDA_ROOT=${CONDA_ROOT:-$HOME/miniforge3}  # 按实际 conda 安装位置调整
 source "${CONDA_ROOT}/etc/profile.d/conda.sh"
 conda activate sglang_triton
 
-export WORKDIR=/home/sglang_triton
+export WORKDIR=${WORKDIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 export LLVM_INSTALL_DIR=${WORKDIR}/llvm-project/install
 export LLVM_INCLUDE_DIRS=$LLVM_INSTALL_DIR/include
 export LLVM_LIBRARY_DIR=$LLVM_INSTALL_DIR/lib
@@ -136,16 +136,16 @@ export TRITON_ALWAYS_COMPILE=1
 export GEMS_VENDOR=kunpeng
 export OMP_NUM_THREADS=32
 
-cd /home/sglang_triton/triton-cpu
+cd ${WORKDIR}/triton-cpu
 ```
 
-> 取值差异说明：来源命令清单中 `WORKDIR` 出现过两个不同值，以环境脚本实际生效的值为准（本文统一为 `/home/sglang_triton`）。
+> 取值差异说明：来源命令清单中 `WORKDIR` 出现过两个不同值，以环境脚本实际生效的值为准（本文统一为 `${WORKDIR}`）。
 
 ### 3.1 环境变量说明
 
 | 变量名 | 作用 | 取值或示例 | 何时必须开启 | 影响的编译/运行路径 |
 |---|---|---|---|---|
-| `WORKDIR` | 工作区根目录，其余变量由它派生 | `/home/sglang_triton` | 必开（其余变量依赖） | 全部路径推导 |
+| `WORKDIR` | 工作区根目录，其余变量由它派生 | `${WORKDIR}` | 必开（其余变量依赖） | 全部路径推导 |
 | `LLVM_INSTALL_DIR` | llvm 安装前缀 | `${WORKDIR}/llvm-project/install` | 必开（须与第 2 节 `CMAKE_INSTALL_PREFIX` 一致） | 以下所有 llvm/triton 变量的基础 |
 | `LLVM_INCLUDE_DIRS` / `LLVM_LIBRARY_DIR` | llvm 头文件/库目录 | `${LLVM_INSTALL_DIR}/include`、`/lib` | 必开 | triton-cpu 编译期定位 llvm 头与库 |
 | `LLVM_SYSPATH` | llvm 系统路径 | `${LLVM_INSTALL_DIR}` | 必开 | triton 运行时定位 llvm 资源 |
@@ -172,15 +172,16 @@ cd /home/sglang_triton/triton-cpu
 
 | 变量名 | 作用 | 取值或示例 | 何时必须开启 | 不开会怎样 | 影响路径 |
 |---|---|---|---|---|---|
-| `SGLANG_KUNPENG_CONDA_ENV` | 指定 sglang 运行所用 conda 环境路径（gems replay 编译脚本据此拼 `LD_LIBRARY_PATH`，要求该 env 含 `lib/`） | conda 环境绝对路径，如 `/path/to/conda/envs/sglang_triton` | **新增**；在目标 conda env 内运行 gems replay 工具链时必开 | 回退为脚本自身的 `sys.prefix`；当运行 python 与目标 env 不一致时会拼错库路径，编译产物加载失败 | `scripts/cpu_kunpeng/triton/prepare_gems_replay.py` |
-| `SGLANG_KUNPENG_LLVM_DIR` | llvm 安装目录（同 3.1 `LLVM_INSTALL_DIR` 的值） | `/home/sglang_triton/llvm-project/install` | **新增**；运行 gems replay 编译工具链时必开（脚本硬校验，缺失即退出） | `prepare_gems_replay.py` 直接报错退出，列出四个必填变量 | 同上 |
-| `SGLANG_KUNPENG_TRITON_CPU_HOME` | triton-cpu 源码树根目录 | `/home/sglang_triton/triton-cpu` | **新增**；同上，脚本硬校验 | 同上，报错退出 | 同上 |
-| `SGLANG_KUNPENG_GEMS_CENSUS_DIR` | gems miss 普查 evidence 目录（增量编译的输入） | `/home/sglang_triton/gems_census_evidence`（按实际 census 输出位置） | **新增**；跑 `incremental_compile_census.py` 时开（或用第一个位置参数代替） | 脚本提示未定位到 evidence 目录并退出 | `scripts/cpu_kunpeng/triton/incremental_compile_census.py` |
-| `SGLANG_KUNPENG_KUTACC_ENV` | kutacc/毕昇编译器环境脚本路径，供编译类单测 `source` 获得 `CXX` | `/home/sglang_triton/env-kutacc.sh`（编译器环境脚本，按实际路径） | **新增**；按需开启（跑 gems 编译类单测时） | 相关单测因无编译器而 skip（`test_gems_plan_key_equals.py` 等头部注释约定） | `test/srt/cpu_kunpeng/test_gems_*.py` |
-| `SGLANG_KUNPENG_LLM_SO` | 显式指定 `libkunpeng_llm.so` 路径，覆盖默认探针顺序 | `/path/to/conda/envs/sglang_triton/lib/python3.11/site-packages/triton/_C/libkunpeng_llm.so` | **新增**；按需开启（库不在默认探针位置时） | 运行时按探针顺序自动定位：环境变量 → 自身同级 → `<site-packages>/triton/_C/` | `python/sglang/srt/hardware_backend/cpu_kunpeng/qwen/ops.py`、`qwen36_gqa_splitkv.cpp` |
+| `SGLANG_KUNPENG_CONDA_ENV` | 指定 sglang 运行所用 conda 环境路径（gems replay 编译脚本据此拼 `LD_LIBRARY_PATH`，要求该 env 含 `lib/`） | 目标 conda 环境路径，如 `<conda-env-path>` | **新增**；在目标 conda env 内运行 gems replay 工具链时必开 | 回退为脚本自身的 `sys.prefix`；当运行 python 与目标 env 不一致时会拼错库路径，编译产物加载失败 | `scripts/cpu_kunpeng/triton/prepare_gems_replay.py` |
+| `SGLANG_KUNPENG_LLVM_DIR` | llvm 安装目录（同 3.1 `LLVM_INSTALL_DIR` 的值） | `${WORKDIR}/llvm-project/install` | **新增**；运行 gems replay 编译工具链时必开（脚本硬校验，缺失即退出） | `prepare_gems_replay.py` 直接报错退出，列出四个必填变量 | 同上 |
+| `SGLANG_KUNPENG_TRITON_CPU_HOME` | triton-cpu 源码树根目录 | `${WORKDIR}/triton-cpu` | **新增**；同上，脚本硬校验 | 同上，报错退出 | 同上 |
+| `SGLANG_KUNPENG_GEMS_CENSUS_DIR` | gems miss 普查 evidence 目录（增量编译的输入） | `${WORKDIR}/gems_census_evidence`（按实际 census 输出位置） | **新增**；跑 `incremental_compile_census.py` 时开（或用第一个位置参数代替） | 脚本提示未定位到 evidence 目录并退出 | `scripts/cpu_kunpeng/triton/incremental_compile_census.py` |
+| `SGLANG_KUNPENG_KUTACC_ENV` | kutacc/毕昇编译器环境脚本路径，供编译类单测 `source` 获得 `CXX` | `${WORKDIR}/env-kutacc.sh`（编译器环境脚本，按实际路径） | **新增**；按需开启（跑 gems 编译类单测时） | 相关单测因无编译器而 skip（`test_gems_plan_key_equals.py` 等头部注释约定） | `test/srt/cpu_kunpeng/test_gems_*.py` |
+| `SGLANG_KUNPENG_LLM_SO` | 显式指定 `libkunpeng_llm.so` 路径，覆盖默认探针顺序 | `<conda-env-path>/lib/python3.12/site-packages/triton/_C/libkunpeng_llm.so` | **新增**；按需开启（库不在默认探针位置时） | 运行时按探针顺序自动定位：环境变量 → 自身同级 → `<site-packages>/triton/_C/` | `python/sglang/srt/hardware_backend/cpu_kunpeng/qwen/ops.py`、`qwen36_gqa_splitkv.cpp` |
 | `SGLANG_KUNPENG_GQA_SPLITKV` | GQA 注意力 split-KV 路径开关 | `0`（默认关闭；`1` 开启） | **默认关闭**；opt 测试已证实为负优化，除非重新验证有正收益，否则不要开启 | 维持原 GQA rows 整 KV 路径（当前推荐） | `qwen36_gqa_rows.cpp`、`qwen36_gqa_splitkv.cpp`、图注册 |
 | `SGLANG_KUNPENG_SPLITKV_MAX_ROWS` | split-KV 每次切分的最大行数 | 整数，默认 `2`（decode 几何） | **新增**；按需调整（默认已对准 decode 几何，无需设置） | 用默认值 2 | `qwen36_gqa_splitkv.cpp` |
 | `SGLANG_KUNPENG_SIGMOID_MUL_QUANT` | sigmoid_mul_quant 三合一融合算子开关 | `"false"`（默认关闭；`"true"` 开启） | **默认关闭**；opt 测试已证实会劣化，除非重新验证有正收益，否则不要开启 | 走逐算子路径（sigmoid、mul、quant 分开执行，当前推荐） | `python/sglang/srt/models/qwen3_5.py` |
+| `SGLANG_KUNPENG_PYTHON_VERSION` | 部署工具选用的 Python 版本 | 默认 `312`（3.12）；设为 `311` 使用 3.11 环境 | **按需**；仅 3.11 环境需要 | 按 3.12 校验 Python 版本并拼 `lib/python3.12/site-packages/torch/lib` | `scripts/cpu_kunpeng/qwen/deploy/tools/build_kernel.py`、`check_dependencies.py`、`runtime_contract.py` |
 | `SGLANG_KUNPENG_SCHED_SPANS` | MTP 迭代内 scheduler Python 段相位分解插桩 | `1` 开启 | **新增**；按需开启（性能分解诊断时），常态关闭 | 插桩不生效，仅剩单个 bool 检查的零开销直通 | `python/sglang/srt/speculative/kunpeng_sched_spans.py`、`eagle_worker.py` |
 
 ### 3.3 启用 FlagGems / Triton-CPU 的 sglang 部署配置
@@ -188,12 +189,14 @@ cd /home/sglang_triton/triton-cpu
 在 sglang 部署 config（例如 `config.sh` 的 export 区）中追加以下变量。**必须写入拉起服务进程的部署 config 或启动前 source 的环境脚本**；只在交互 shell 中 `export` 不会传给多 rank 服务进程。
 
 ```bash
-# 必开：FlagGems 启用 + 预编译 replay manifest（本次 1K/32K/128K 实测走此路径）
+# 必开：FlagGems 启用 + 预编译 replay manifest（manifest 需按 3.5 准备）
 export SGLANG_ENABLE_FLAGGEMS=1
 export SGLANG_FLAGGEMS_REPLAY=1
 export SGLANG_FLAGGEMS_REPLAY_MANIFEST=<SGLANG_ROOT>/sgl-kernel/csrc/cpu/cpu_kunpeng/gems_replay/artifacts/gems_replay.manifest
 # 必须为 1：使用 at::parallel_for 而不是逐 op 裸 OMP fork
 export SGLANG_GEMS_GRAIN_SERIAL=1
+# 含并行域切换实现时使用 32-worker kupl egroup；不支持该变量的分支可忽略
+export SGLANG_GEMS_PARALLEL_DOMAIN=1
 # 若进程 affinity 固定在一个 NUMA 节点，把 kernel .so/manifest 本地化到该节点
 export SGLANG_TRITON_NUMA_LOCAL=1
 # Triton-CPU 后端与 FlagGems vendor
@@ -208,27 +211,53 @@ export SGLANG_KUNPENG_SIGMOID_MUL_QUANT=false
 说明：
 
 - `SGLANG_GEMS_GRAIN_SERIAL=0` 会走裸 `#pragma omp parallel for`，在 TP16 下逐 op fork/join 开销极大（实测退化到 ~838ms/token）；生产不要关闭。
-- `SGLANG_GEMS_GRAIN_SERIAL=1` 下实际并行度取决于当前 torch：旧 wheel 的 `at::get_num_threads()==1` 会让 gem 路径**串行**；threads32 wheel 返回 32 后会进入 `at::parallel_for`（patched `ParallelOpenMP.h` 用 `kupl_get_num_executors()`，本部署为 33），而 native `kutacc::parallel_for` 用 32-worker egroup。`0511_1220` 分支的 B 改动新增 `SGLANG_GEMS_PARALLEL_DOMAIN=1`，可把 gem 路径切到 32-worker kupl egroup；本分支代码中不存在该变量，仅对含 B 提交的分支生效。
+- `SGLANG_GEMS_GRAIN_SERIAL=1` 下实际并行度取决于当前 torch：旧 wheel 的 `at::get_num_threads()==1` 会让 gem 路径**串行**；threads32 wheel 返回 32 后会进入 `at::parallel_for`（patched `ParallelOpenMP.h` 用 `kupl_get_num_executors()`，本部署为 33），而 native `kutacc::parallel_for` 用 32-worker egroup。支持并行域切换的实现可通过 `SGLANG_GEMS_PARALLEL_DOMAIN=1` 把 gem 路径切到 32-worker kupl egroup；不含该实现的分支忽略此变量。
 - `SGLANG_TRITON_NUMA_LOCAL=1` 只有在进程 affinity 精确落在单个 NUMA 节点时才会生成本地化副本；普通开发机全核 affinity 下不生效。
-- 预编译 replay 路径**不依赖** 5.1 的 `prepare_gems_replay.py`；只有扩展新的 miss 几何或覆盖时才需要 prepare 工具链。若没有 `gems_replay.manifest`，去掉 `SGLANG_FLAGGEMS_REPLAY*`，让 FlagGems 走运行期 JIT（首次运行明显更慢）。
+- 预编译 replay 需要可用的 `gems_replay.manifest` 及其 artifacts：新部署默认**没有**这两者，必须按 3.5 / 5.1 先生成，再通过 `pack` 一并发布；已有完整 manifest+artifacts 时只需按 3.3 设置环境变量。打包部署可省略 `SGLANG_FLAGGEMS_REPLAY_MANIFEST`（默认使用 release 内路径），或显式指向打包后的 manifest。尚未生成时不要设置 `SGLANG_FLAGGEMS_REPLAY=1` 指向不存在的路径；若去掉 `SGLANG_FLAGGEMS_REPLAY*`，FlagGems 会走运行期 JIT（首次运行明显更慢）。
 - `SGLANG_KUNPENG_TORCH_NUM_THREADS=32` 仅作为部署参数/日志核对，不保证改变 torch 线程数（Kunpeng wheel 的 setter 仍可能是 no-op）；以 `torch.get_num_threads()` 和启动日志 `Kunpeng torch_num_threads=32` 为准。
-- `SGLANG_KUNPENG_GQA_SPLITKV` 与 `SGLANG_KUNPENG_SIGMOID_MUL_QUANT` 已被opt测试证实为**负优化**，默认必须为 `0` / `false`；
+- `SGLANG_KUNPENG_GQA_SPLITKV` 与 `SGLANG_KUNPENG_SIGMOID_MUL_QUANT` 已被既有 opt 测试证实为**负优化**，默认必须为 `0` / `false`；
 
 ### 3.4 验证
 
 ```bash
-source /home/sglang_triton/env.sh
-echo $LLVM_SYSPATH                       # 预期 /home/sglang_triton/llvm-project/install
+source ${WORKDIR}/env.sh
+echo $LLVM_SYSPATH                       # 预期 ${WORKDIR}/llvm-project/install
 ls $TRITON_SHARED_OPT_PATH >/dev/null && echo shared-opt OK   # 第 4 节编译完成后预期 OK
 python -c "import triton" 2>/dev/null || echo "triton 尚未安装，见第 4 节"
 ```
+
+### 3.5 新部署（无 manifest + artifacts）的启用流程
+
+新部署默认**没有** `gems_replay.manifest` 和 `artifacts/`（二者由算子构建工具链生成，不属于 sglang 源码发布物）。要启用预编译 replay，必须先生成并随部署发布；只设置 3.3 的环境变量不够。
+
+1. 在目标 conda 环境内准备构建工具链（首次生成需要）：
+
+   ```bash
+   export WORKDIR=<workdir>
+   source ${WORKDIR}/env.sh
+   export SGLANG_KUNPENG_CONDA_ENV=<conda-env-path>
+   export SGLANG_KUNPENG_LLVM_DIR=${WORKDIR}/llvm-project/install
+   export SGLANG_KUNPENG_TRITON_CPU_HOME=${WORKDIR}/triton-cpu
+   ```
+
+2. 生成初始 manifest 与 kernel 产物。`bootstrap` 生成内置初始目标集；完整覆盖或新增算子按 5.1 继续扩展：
+
+   ```bash
+   cd <SGLANG_ROOT>
+   python scripts/cpu_kunpeng/triton/prepare_gems_replay.py bootstrap \
+     --out-dir sgl-kernel/csrc/cpu/cpu_kunpeng/gems_replay/artifacts
+   ```
+
+3. 安装到部署。`pack` 会自动处理 manifest 与 artifacts：它只复制 manifest 引用的 `.so`（跳过构建缓存），把 `so=` 改写为相对 manifest 的 basename，并放到 release 内的 `app/sglang/sgl-kernel/csrc/cpu/cpu_kunpeng/gems_replay/artifacts/`；`gem_plan` 加载时按 manifest 所在目录解析相对路径。`pack` 同时把 release 内 `config.sh` 的 `SGLANG_FLAGGEMS_REPLAY_MANIFEST` 指向该 manifest。若部署使用的是外部 config 且其中显式设置了该变量，请改为打包后的路径或删掉该行以使用 release 默认路径。
+
+4. 按 3.3 追加 FlagGems/replay 环境变量并重启服务；用 profile 或 `gems_replay_stats` 确认 `triton` 命中增长、fallback 类型符合预期。没有 manifest+artifacts 时不要设置 replay；若需要 JIT 路径则去掉 `SGLANG_FLAGGEMS_REPLAY*`。
 
 ## 4. triton-cpu 和 FlagGems 编译
 
 ### 4.1 获取 triton-cpu 源码
 
 ```bash
-cd /home/sglang_triton
+cd ${WORKDIR}
 git clone https://atomgit.com/openeuler/triton-cpu.git
 cd triton-cpu
 git submodule init
@@ -242,8 +271,8 @@ FlagGems 是 triton-cpu 仓库的普通子目录（非独立仓库、非 submodu
 ### 4.2 编译安装 triton-cpu
 
 ```bash
-cd /home/sglang_triton/triton-cpu
-source /home/sglang_triton/env.sh   # 第 3 节脚本，含 conda 激活与全部变量
+cd ${WORKDIR}/triton-cpu
+source ${WORKDIR}/env.sh   # 第 3 节脚本，含 conda 激活与全部变量
 pip install --no-build-isolation -v -e python
 ```
 
@@ -254,7 +283,7 @@ pip install --no-build-isolation -v -e python
 FlagGems 不需要单独编译，但**必须进入其目录**以可编辑方式安装一次：
 
 ```bash
-cd /home/sglang_triton/triton-cpu/FlagGems
+cd ${WORKDIR}/triton-cpu/FlagGems
 pip install scikit-build-core
 pip install --no-build-isolation -e .
 ```
@@ -264,7 +293,7 @@ pip install --no-build-isolation -e .
 ### 4.4 验证
 
 ```bash
-cd /home/sglang_triton/triton-cpu
+cd ${WORKDIR}/triton-cpu
 python -c "import triton; print(triton.__version__)"          # triton-cpu 安装成功
 python -c "import triton.language as tl; print('tl OK')"
 python -c "import flaggems" 2>/dev/null || python -c "import flag_gems; print('flag_gems OK')"   # FlagGems 安装成功
@@ -273,12 +302,15 @@ ls python/build/cmake.linux-aarch64-cpython-3.11/third_party/triton_shared/tools
 
 预期：三条 import 均成功，`TRITON_SHARED_OPT_PATH` 指向的产物存在。
 
-至此 triton-cpu 与 FlagGems 均已就绪。sglang 侧无需额外编译开关，也**不需要运行任何 prepare 编译步骤**：triton-cpu 的 `pip install -e python` 已将算子库 `libkunpeng_llm.so` 带入 triton 包的 `_C/` 目录，sglang 运行期按探针顺序自动发现它（环境变量 `SGLANG_KUNPENG_LLM_SO` → `triton.__file__` 同级 `_C/` → `<site-packages>/triton/_C/`，可编辑安装下自动从 `triton.__file__` 推导）；
-FlagGems 有两条运行路径：不设置 `SGLANG_FLAGGEMS_REPLAY` 时 kernel 在运行期按需 JIT 编译并缓存到 `TRITON_CACHE_DIR`（首次运行较慢属正常）；
-**实测部署使用预编译 replay 路径**：设置 `SGLANG_FLAGGEMS_REPLAY=1` 和 `SGLANG_FLAGGEMS_REPLAY_MANIFEST=<...>/gems_replay.manifest`（见 3.3），加载 `sgl-kernel/csrc/cpu/cpu_kunpeng/gems_replay/artifacts/gems_replay.manifest`，运行期不需要编译。
+至此 triton-cpu 与 FlagGems 均已就绪。sglang 侧无需额外编译开关；是否需要运行 prepare 工具链取决于部署是否已有 manifest+artifacts：
+
+- **已有完整 manifest+artifacts**：按 3.3 设置 `SGLANG_FLAGGEMS_REPLAY=1` 与 `SGLANG_FLAGGEMS_REPLAY_MANIFEST=...` 直接加载预编译 replay，运行期不需要编译。
+- **新部署（无 manifest+artifacts）**：按 3.5 先生成 manifest 与 artifacts，并随部署发布，再开启 replay。
+- **不启用 replay**：去掉 `SGLANG_FLAGGEMS_REPLAY*`，FlagGems 运行期按需 JIT 编译并缓存到 `TRITON_CACHE_DIR`（首次运行较慢）；生产推荐预编译 replay。
+
 `TRITON_ALWAYS_COMPILE=1` 只用于调试，生产必须关闭。
-`scripts/cpu_kunpeng/triton/` 下的 `prepare_gems_replay.py` 等属于**算子覆盖扩展工具链**——只有当开发者要为新的 miss 几何增量编译 triton plan、扩充 gems replay 的 manifest 覆盖时才需要（配合 3.2 节的 `SGLANG_KUNPENG_LLVM_DIR`/`TRITON_CPU_HOME`/`GEMS_CENSUS_DIR`），日常部署与启用不涉及。
-需要启用增量能力（如 GQA split-KV、sigmoid_mul_quant 融合等）时，按 3.2 节表格将对应 `SGLANG_KUNPENG_*` 变量写入 sglang 部署 config；但注意这两项在 2026-12-16/17 测试中已证实为负优化，默认应保持 `0` / `false`，仅在你重新验证有正收益后再开启。
+`scripts/cpu_kunpeng/triton/` 下的 `prepare_gems_replay.py` 等属于**算子覆盖与首次 manifest 生成工具链**：新部署生成初始 manifest、扩展 miss 几何或新增算子时使用；已有完整 manifest+artifacts 的日常部署不涉及。
+需要启用增量能力（如 GQA split-KV、sigmoid_mul_quant 融合等）时，按 3.2 节表格将对应 `SGLANG_KUNPENG_*` 变量写入 sglang 部署 config；但已有测试表明这两项为负优化，默认应保持 `0` / `false`，仅在你重新验证有正收益后再开启。
 
 ### 4.5 常见报错
 
@@ -290,15 +322,21 @@ FlagGems 有两条运行路径：不设置 `SGLANG_FLAGGEMS_REPLAY` 时 kernel �
 
 本节面向需要扩展 gems replay 算子覆盖、做算子微基准与功能验证的开发者。全部工具位于 sglang 仓库 `scripts/cpu_kunpeng/triton/`，单测位于 `test/srt/cpu_kunpeng/`；日常部署与启用（第 1–4 节）不涉及本节内容。
 
-### 5.1 gems replay 扩展流程（census → 编译 → 合并 → 生效）
+### 5.1 新增 Triton 算子覆盖流程（census → 编译 → 合并 → 生效）
 
-按顺序五步闭环：
+新增覆盖分两种接入方式，先选路径：
+
+- **AOT replay 覆盖（本指南主线）**：适用于几何可由 `gem_plan` 的 NODE/PLAN 命中、可用 `prepare_gems_replay.py` 编译为独立 `.so` 的 Triton kernel；按下面 1–6 步执行，运行时由 `gem_plan` 查找 plan 并调用产物。
+- **Python adapter / graph node 路径**：适用于动态几何、需要新 graph op 或在 adapter 中直接调用 FlagGems/Triton 的算子；除实现 kernel 外，还需要在 sglang 的 `flaggems_adapters.py`、对应的 `gems_replay` adapter 或 graph 注册表中增加节点/路径，并保证未命中时回退 native、默认配置关闭直到验证；不要绕过 `gem_plan` 的 env 门控和 fallback 统计。新增 graph 节点后同样要做数值单测、profile 命中率和 1K/32K/128K e2e 验证。
+
+
+按顺序完成以下闭环（首次部署尚无 manifest+artifacts 时先按 3.5 生成初始 manifest）：
 
 1. **运行期采集 miss 普查**。在 sglang 部署 config 中加入：
 
    ```bash
    export SGLANG_GEMS_MISS_CENSUS=1
-   export SGLANG_KUNPENG_STAGE_EVIDENCE_DIR=/home/sglang_triton/gems_census_evidence
+   export SGLANG_KUNPENG_STAGE_EVIDENCE_DIR=${WORKDIR}/gems_census_evidence
    ```
 
    运行目标负载后，每个 rank 会在 evidence 目录写出 `rank{N}_latest.json`，其中记录各自缓存图捕获到的 miss 几何（`gems_miss_census`）。采集完成后记得把开关从 config 中去掉，避免常态下的额外记录开销。
@@ -306,17 +344,17 @@ FlagGems 有两条运行路径：不设置 `SGLANG_FLAGGEMS_REPLAY` 时 kernel �
 2. **聚合分析**。按节点聚合缺失几何，输出频次表与 dtype/numel 分布摘要：
 
    ```bash
-   python scripts/cpu_kunpeng/triton/analyze_miss_census.py /home/sglang_triton/gems_census_evidence
+   python scripts/cpu_kunpeng/triton/analyze_miss_census.py ${WORKDIR}/gems_census_evidence
    ```
 
 3. **增量编译**。剔除主 manifest 已覆盖的几何，只编译新增项，产物 PLAN 行追加到 `gems_replay_phase5.plan`：
 
    ```bash
-   export SGLANG_KUNPENG_CONDA_ENV=/path/to/conda/envs/sglang_triton
-   export SGLANG_KUNPENG_LLVM_DIR=/home/sglang_triton/llvm-project/install
-   export SGLANG_KUNPENG_TRITON_CPU_HOME=/home/sglang_triton/triton-cpu
-   export SGLANG_KUNPENG_GEMS_CENSUS_DIR=/home/sglang_triton/gems_census_evidence
-   python scripts/cpu_kunpeng/triton/incremental_compile_census.py /home/sglang_triton/gems_census_evidence
+   export SGLANG_KUNPENG_CONDA_ENV=<conda-env-path>
+   export SGLANG_KUNPENG_LLVM_DIR=${WORKDIR}/llvm-project/install
+   export SGLANG_KUNPENG_TRITON_CPU_HOME=${WORKDIR}/triton-cpu
+   export SGLANG_KUNPENG_GEMS_CENSUS_DIR=${WORKDIR}/gems_census_evidence
+   python scripts/cpu_kunpeng/triton/incremental_compile_census.py ${WORKDIR}/gems_census_evidence
    ```
 
    前三个变量为脚本硬校验项（见 3.2 节），缺失即报错退出；需在目标 conda env 内运行。
@@ -333,7 +371,9 @@ FlagGems 有两条运行路径：不设置 `SGLANG_FLAGGEMS_REPLAY` 时 kernel �
    python scripts/cpu_kunpeng/triton/merge_census_plan.py
    ```
 
-   合并完成后，将 `sgl-kernel/csrc/cpu/cpu_kunpeng/gems_replay/artifacts/` 下更新后的 manifest 与 kernel 产物随部署发布，重启 sglang 服务后新几何即被 replay 命中。
+   合并完成后重新执行 `pack`；`pack` 会自动复制 manifest 引用的 `.so`、改写相对路径并更新 release 内 `config.sh` 的 manifest 路径。若不通过 `pack` 发布，则需手动把 manifest 与引用的 `.so` 同步到部署目录。重启 sglang 服务后新几何即被 replay 命中。
+
+6. **生效与验收**：确认 `gems_replay_stats` 中 triton 命中增长、fallback 类型符合预期；用 profile 对比该算子与 native 的每 replay 耗时；在固定环境/模型/请求下跑 1K/32K/128K 的 OFF/ON 对比，至少保证 1K 不回退。没有实测证据的覆盖不要默认开启，必要时保留 env 门控回退；新增 node/family 后补充对应的数值与 graph 单测。
 
 ### 5.2 工具速查
 
@@ -343,7 +383,7 @@ FlagGems 有两条运行路径：不设置 `SGLANG_FLAGGEMS_REPLAY` 时 kernel �
 | `incremental_compile_census.py` | census 增量编译（剔除已覆盖，只编新增） | `python incremental_compile_census.py <census_evidence_dir>` |
 | `mark_scalar_align.py` | 纯标量 kernel 的 align=2 标记（objdump 判定） | `python mark_scalar_align.py` |
 | `merge_census_plan.py` | phase5.plan 幂等合并进主 manifest | `python merge_census_plan.py` |
-| `collect_gems_targets.py` | 从服务 evidence 收集 tensor_unary (SiLU) plan 集，输出 targets JSON | `python collect_gems_targets.py <evidence_dir> -o /tmp/gems_targets.json` |
+| `collect_gems_targets.py` | 从服务 evidence 收集 tensor_unary (SiLU) plan 集，输出 targets JSON | `python collect_gems_targets.py <evidence_dir> -o gems_targets.json` |
 | `prepare_gems_replay.py` | 算子构建统一入口（见 5.4 子命令） | `python prepare_gems_replay.py <subcommand> ...` |
 | `bench_gems_replay.py` | 基准统一入口（见 5.3 子命令） | `python bench_gems_replay.py <subcommand> ...` |
 | `gems_plan_probe.cpp` | 编译生产 `gem_plan.cpp` 的 C++ 探针，供 plan key 一致性单测链接 | 由 `test_gems_plan_key_equals.py` 自动编译使用 |
@@ -364,7 +404,7 @@ FlagGems 有两条运行路径：不设置 `SGLANG_FLAGGEMS_REPLAY` 时 kernel �
 python scripts/cpu_kunpeng/triton/bench_gems_replay.py serving \
     --port 30001 --num-requests 64 --concurrency 16 \
     --input-len 1024 --output-len 256 --rounds 3 \
-    --result-json /home/sglang_triton/gems_serving_bench.json
+    --result-json ${WORKDIR}/gems_serving_bench.json
 ```
 
 各子命令的完整参数以 `python bench_gems_replay.py <subcommand> --help` 及脚本头部注释为准。
