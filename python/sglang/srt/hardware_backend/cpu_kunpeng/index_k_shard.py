@@ -57,6 +57,7 @@ import os
 from multiprocessing import shared_memory
 from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
 import torch
 
 from sglang.srt.hardware_backend.cpu_kunpeng.shared_kv_pool import (
@@ -288,6 +289,19 @@ def build_shard_tables(
     local selection order (larger score first, smaller id on a tie) a
     restriction of the global one, so merging the per-rank lists is bit-exact
     against an unsharded scan.
+
+    Cost: this runs once per decode step, OUTSIDE the graph, so it must stay
+    cheap. The preferred path is the kutacc op
+    ``index_k_shard_tables_kunpeng`` (one pass per row, parallel over rows),
+    called EAGERLY here -- this is metadata time, outside the capture, and the
+    two outputs are registered as graph inputs by the graph runner. The numpy
+    code below is the fallback for a build without the op: one int32 mask over
+    the columns the batch really uses plus a compaction over the owned pages
+    only (``np.nonzero`` index pairs, no cumsum, no full-width scatter). numpy
+    rather than torch for the same reason the block-table builder had a numpy
+    fast path -- small metadata, where torch's per-op dispatch and int64
+    promotion cost more than the arithmetic; ``.numpy()`` /
+    ``torch.from_numpy`` are zero-copy on these CPU tensors.
     """
     page_size = int(page_size)
     group_size = int(group_size)
@@ -303,41 +317,90 @@ def build_shard_tables(
         )
     local_width = (width + group_size - 1) // group_size
     device = block_table.device
-    cols = torch.arange(width, dtype=torch.int64, device=device).unsqueeze(0).expand(batch, width)
-    lens = seq_lens.reshape(-1).to(device=device, dtype=torch.int64)
-    if int(lens.numel()) != batch:
-        raise IndexKShardError(
-            f"seq_lens has {int(lens.numel())} entries for {batch} block-table rows"
-        )
-    n_pages = torch.div(lens + page_size - 1, page_size, rounding_mode="floor").unsqueeze(1)
-    phys = block_table.to(torch.int64)
-    owned = (cols < n_pages) & ((phys % group_size) == rank)
 
-    # Left-compact the owned pages per row without sorting: dst = rank of the
-    # column among the owned ones (cumsum), and every non-owned column dumps
-    # into one extra scratch column (all writes to it carry the same value, so
-    # the duplicate-index scatter stays deterministic).
-    rank_in_row = torch.cumsum(owned.to(torch.int64), dim=1) - 1
-    dst = torch.where(owned, rank_in_row, torch.full_like(rank_in_row, width))
-    local_pages = torch.div(phys, group_size, rounding_mode="floor")
-    buf_pages = torch.zeros((batch, width + 1), dtype=torch.int64, device=device).scatter_(
-        1, dst, torch.where(owned, cols, torch.zeros_like(cols))
-    )
-    buf_local = torch.zeros((batch, width + 1), dtype=torch.int64, device=device).scatter_(
-        1, dst, torch.where(owned, local_pages, torch.zeros_like(local_pages))
-    )
-    n_owned = torch.cumsum(owned.to(torch.int64), dim=1)[:, -1:]
-    local_cols = cols[:, :local_width]
-    if int(n_owned.max()) > local_width:
+    # Preferred path: the kutacc op. Its contract is narrower than the numpy
+    # fallback (int32 contiguous block table, int32 / int64 seq_lens), so only
+    # take it when the inputs already fit.
+    if (
+        block_table.device.type == "cpu"
+        and seq_lens.device.type == "cpu"
+        and block_table.dtype == torch.int32
+        and block_table.is_contiguous()
+        and seq_lens.dtype in (torch.int32, torch.int64)
+        and int(seq_lens.numel()) == batch
+    ):
+        try:
+            shard_tables_op = torch.ops.sgl_kernel.index_k_shard_tables_kunpeng
+        except AttributeError:
+            shard_tables_op = None
+        if shard_tables_op is not None:
+            try:
+                local, pos = shard_tables_op(
+                    block_table,
+                    seq_lens.reshape(-1),
+                    group_size,
+                    page_size,
+                    rank,
+                )
+            except RuntimeError as exc:
+                raise IndexKShardError(str(exc)) from exc
+            return local, pos
+
+    table = block_table.detach().to("cpu").contiguous().numpy()
+    lens = seq_lens.detach().reshape(-1).to("cpu").numpy().astype(np.int64, copy=False)
+    if int(lens.shape[0]) != batch:
         raise IndexKShardError(
-            f"a row owns {int(n_owned.max())} pages, more than the local table "
-            f"width {local_width} (block table width {width}, N={group_size})"
+            f"seq_lens has {int(lens.shape[0])} entries for {batch} block-table rows"
         )
-    pos_pages = torch.where(
-        local_cols < n_owned, buf_pages[:, :local_width], _SHARD_PAD_PAGE + local_cols
-    )
-    local_block_table = buf_local[:, :local_width]
-    return local_block_table.to(torch.int32), pos_pages.to(torch.int32)
+    n_pages = (lens + page_size - 1) // page_size
+
+    # Only the columns a sequence really uses take part: the block table is
+    # sized by the longest sequence, so shorter rows (and a caller that passes
+    # the pool-capacity width) would otherwise be scanned as padding. This mask
+    # is the one O(batch * used) step; everything below is O(owned pages).
+    used = min(width, max(int(n_pages.max()), 0)) if batch else 0
+    phys = table[:, :used].astype(np.int32, copy=False)
+    cols = np.arange(used, dtype=np.int32)[np.newaxis, :]
+    pages = np.clip(n_pages, 0, used).astype(np.int32)[:, np.newaxis]
+    # N is a power of two (8): mask / shift instead of the integer div / mod a
+    # runtime divisor would need.
+    power_of_two = group_size & (group_size - 1) == 0
+    if power_of_two:
+        owned = (cols < pages) & ((phys & (group_size - 1)) == rank)
+    else:
+        owned = (cols < pages) & (np.remainder(phys, group_size) == rank)
+
+    row, col = np.nonzero(owned)
+    nnz = int(row.shape[0])
+    pos_pages = np.empty((batch, local_width), dtype=np.int32)
+    pos_pages[:] = (_SHARD_PAD_PAGE + np.arange(local_width, dtype=np.int32))[
+        np.newaxis, :
+    ]
+    local_block_table = np.zeros((batch, local_width), dtype=np.int32)
+    if nnz:
+        owned_max = int(np.bincount(row, minlength=batch).max())
+        if owned_max > local_width:
+            raise IndexKShardError(
+                f"a row owns {owned_max} pages, more than the local table "
+                f"width {local_width} (block table width {width}, N={group_size})"
+            )
+        if power_of_two:
+            local = phys[row, col] >> (group_size.bit_length() - 1)
+        else:
+            local = phys[row, col] // group_size
+        # The owned pages come out row-major and ascending inside a row, so a
+        # page's slot in its row is its offset from the row's first entry.
+        row_start = np.searchsorted(row, np.arange(batch))
+        slot = np.arange(nnz) - row_start[row]
+        pos_pages[row, slot] = col.astype(np.int32)
+        local_block_table[row, slot] = local.astype(np.int32, copy=False)
+
+    out_local = torch.from_numpy(local_block_table)
+    out_pos = torch.from_numpy(pos_pages)
+    if device.type != "cpu":
+        out_local = out_local.to(device)
+        out_pos = out_pos.to(device)
+    return out_local, out_pos
 
 
 # ---------------------------------------------------------------------------
