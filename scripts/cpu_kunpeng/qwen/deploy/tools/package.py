@@ -2,6 +2,7 @@
 import argparse
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -38,6 +39,61 @@ def copy_tree(source, target, reuse=None, counts=None, ignore_native=False):
     if ignore_native: patterns += ['*.so', '*.so.*']
     shutil.copytree(source, target, symlinks=False, copy_function=copy_file,
                     ignore=shutil.ignore_patterns(*patterns))
+
+
+
+def stage_gems_artifacts(source, stage, parent, counts):
+    """Package only the replay DSOs referenced by the source manifest.
+
+    The development artifacts directory also holds large build caches; copying
+    it wholesale would bloat every release.  Rewrite each ARTIFACT so= entry
+    to a basename relative to the manifest; gem_plan.cpp resolves it against
+    the manifest directory at load time.
+    """
+    manifest = (Path(source) / 'sgl-kernel/csrc/cpu/cpu_kunpeng/gems_replay/artifacts'
+                / 'gems_replay.manifest')
+    if not manifest.is_file():
+        print('FlagGems replay manifest not found; skip packaging artifacts', flush=True)
+        return None
+    target = Path(stage) / 'gems_replay/artifacts'
+    target.mkdir(parents=True, exist_ok=True)
+    lines = manifest.read_text().splitlines()
+    by_name = {}
+    rewritten = []
+    for line in lines:
+        if not line.startswith('ARTIFACT '):
+            rewritten.append(line)
+            continue
+        parts = line.split()
+        found = False
+        for i, token in enumerate(parts):
+            if not token.startswith('so='):
+                continue
+            raw = token[3:]
+            src = Path(raw)
+            if not src.is_absolute():
+                src = manifest.parent / src
+            src = src.resolve()
+            if not src.is_file():
+                raise FileNotFoundError('FlagGems artifact missing: ' + str(src))
+            if src.name in by_name and by_name[src.name] != src:
+                raise RuntimeError('duplicate FlagGems artifact basename: ' + src.name)
+            by_name[src.name] = src
+            parts[i] = 'so=' + src.name
+            found = True
+        if not found:
+            raise RuntimeError('FlagGems ARTIFACT without so=: ' + line)
+        rewritten.append(' '.join(parts))
+    for name, src in sorted(by_name.items()):
+        old = (Path(parent) / 'release/gems_replay/artifacts' / name) if parent else None
+        if parent and not old.exists():
+            legacy = parent / 'release/app/sglang/sgl-kernel/csrc/cpu/cpu_kunpeng/gems_replay/artifacts' / name
+            if legacy.exists():
+                old = legacy
+        copy_or_link(src, target / name, old, counts)
+    (target / 'gems_replay.manifest').write_text('\n'.join(rewritten) + '\n')
+    print(f'FlagGems replay artifacts: {len(by_name)} DSOs -> {target}', flush=True)
+    return target
 
 
 def build(kit, deploy, reuse_from=None):
@@ -99,6 +155,7 @@ def build(kit, deploy, reuse_from=None):
             if target.exists(): target.unlink()
             old = parent/'release/app/kernel/sgl_kernel'/native_file.name if parent else None
             copy_or_link(native_file, target, old, counts)
+        gems_artifacts = stage_gems_artifacts(source, stage, parent, counts)
         # Do not accidentally distribute installed vendor runtimes inside a kernel package.
         banned = ('libkupl', 'libkutacc', 'libomp', 'libtorch', 'libc10', 'libopenblas',
                   'libflang', 'libbsmath', 'libstdc++', 'libgcc_s')
@@ -133,6 +190,16 @@ def build(kit, deploy, reuse_from=None):
                                 'export SGLANG_SOURCE="${DEPLOY_TOOLS}/app/sglang"')
         config = config.replace('export KERNEL_PACKAGE_ROOT=""',
                                 'export KERNEL_PACKAGE_ROOT="${DEPLOY_TOOLS}/app/kernel"')
+        if gems_artifacts is not None:
+            manifest_ref = '${DEPLOY_TOOLS}/gems_replay/artifacts/gems_replay.manifest'
+            line = 'export SGLANG_FLAGGEMS_REPLAY_MANIFEST="' + manifest_ref + '"'
+            pattern = r'(?m)^\s*export\s+SGLANG_FLAGGEMS_REPLAY_MANIFEST=.*$'
+            if re.search(pattern, config):
+                config = re.sub(pattern, line, config)
+            else:
+                if not config.endswith('\n'):
+                    config += '\n'
+                config += '# packaged FlagGems replay manifest\n' + line + '\n'
         (stage / 'config.sh').write_text(config)
         manifest = {str(p.relative_to(stage)): sha256(p) for p in sorted(stage.rglob('*'))
                     if p.is_file() and p != stage / 'config.sh'}

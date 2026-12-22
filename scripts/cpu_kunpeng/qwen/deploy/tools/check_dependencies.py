@@ -5,6 +5,10 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+try:
+    from tools.runtime_contract import python_tag
+except ImportError:
+    from runtime_contract import python_tag
 
 
 def inspect(env):
@@ -19,8 +23,8 @@ def inspect(env):
             report['missing_commands'].append(command)
     python = Path(env['PYTHON'])
     prefix = python.parent.parent
-    # This recipe targets Python 3.12; ignore other installations/compat aliases.
-    sites = [prefix / 'lib/python3.12/site-packages']
+    # Default recipe targets Python 3.12; SGLANG_KUNPENG_PYTHON_VERSION=311 opts into 3.11.
+    sites = [prefix / f'lib/python{python_tag()}/site-packages']
     search = [p for p in clean.get('PYTHONPATH', '').split(':') if p]
     search += [str(p) for p in sites]
     roots = {python}

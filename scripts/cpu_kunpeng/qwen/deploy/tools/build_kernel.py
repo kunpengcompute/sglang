@@ -9,7 +9,7 @@ import subprocess
 import time
 from instances import write_json
 from runtime_contract import (
-    check_qwen4_sdk, kernel_source_files, native_source_files, sha256, verify_kernel_source,
+    check_qwen4_sdk, kernel_source_files, native_source_files, python_tag, sha256, verify_kernel_source,
 )
 
 
@@ -49,7 +49,7 @@ def build_environment():
                CPATH=env['KUPL_PREFIX'] + '/include', LIBRARY_PATH=env['KUPL_PREFIX'] + '/lib')
     env['PATH'] = ':'.join((str(python.parent), str(Path(env['CXX']).parent), env['PATH']))
     libraries = [env['KUTACC_LIB'], env['KUPL_PREFIX'] + '/lib', str(vendor / 'lib'),
-                 str(vendor / 'lib/python3.12/site-packages/torch/lib'),
+                 str(vendor / f'lib/python{python_tag()}/site-packages/torch/lib'),
                  env.get('COMPILER_RUNTIME_LIB', ''), env.get('EXTRA_LIBRARY_PATH', '')]
     env['LD_LIBRARY_PATH'] = ':'.join(p for p in libraries if p)
     return env

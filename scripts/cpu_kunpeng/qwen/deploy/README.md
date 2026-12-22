@@ -18,6 +18,8 @@ Qwen3.8 单机请将 CFG 换成 [config/model/config.qwen38_27b.single.sh](confi
 
 首次部署先改 [config/config.paths.sh](config/config.paths.sh)，填好模型权重、Python、毕昇、KuPL、KuTACC、站点工具和部署目录。缺少配套 KuTACC 时先[编译安装](ADVANCED.md#kutacc-build)。确认站点允许启动脚本准备大页和调频后，其余参数可沿用模型默认值。
 
+部署工具默认按 Python 3.12 拼接 `site-packages/torch` 路径并校验解释器版本；在 Python 3.11 环境设置 `SGLANG_KUNPENG_PYTHON_VERSION=311` 切换到 3.11。
+
 | 配置文件 | 常用参数 | Qwen4 默认值 |
 |---|---|---|
 | [单机公共配置](config/config.single.common.sh) | `SERVER_HOST`、`SERVER_PORT` | `0.0.0.0:31086`，仅本机访问可改为 `127.0.0.1` |

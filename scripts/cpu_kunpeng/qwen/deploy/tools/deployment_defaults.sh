@@ -80,7 +80,7 @@ qwen_apply_defaults() {
   export KUTACC_BF16_SMALL_M_FULL_K="${KUTACC_BF16_SMALL_M_FULL_K:-1}" # 保留KuTACC小M BF16全K路径选择，具体实现由匹配SDK提供。
   export KUTACC_BF16_SMALL_OUTPUT_DOT="${KUTACC_BF16_SMALL_OUTPUT_DOT:-1}" # 保留KuTACC小输出BF16 dot路径选择。
   export MV2_COMM_WORLD_LOCAL_SIZE="${MV2_COMM_WORLD_LOCAL_SIZE:-16}" # 本机通信rank数量配方为16，不是PP4的全局64rank数量。
-  export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" # 普通OpenMP默认1线程；计算另由KuPL及32线程配方管理。
+  export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" # 普通OpenMP默认1线程；计算另由KuPL及33线程配方管理。
   export OMP_PROC_BIND="${OMP_PROC_BIND:-false}" # 不让普通OpenMP重新绑定CPU，亲和性由部署核表控制。
   export PYTHONNOUSERSITE="${PYTHONNOUSERSITE:-1}" # 不加载用户site-packages，避免混入不匹配安装包。
 
