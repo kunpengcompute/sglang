@@ -87,7 +87,7 @@ DEFAULT_AIS_ACC_REPETITION_PENALTY=1.05  # (accuracy) 1.0 = off; >1 curbs loops
 DEFAULT_SHAREGPT_PORT=30000         # (sharegpt) gateway port (not $DEFAULT_PORT:
                                     #  .user_env_base.sh overrides that to 30002
                                     #  for aisbench's decode-tokenizer target)
-DEFAULT_SHAREGPT_BACKEND=sglang     # (sharegpt) bench_serving backend
+DEFAULT_SHAREGPT_BACKEND=sglang-oai # (sharegpt) bench_serving backend
 DEFAULT_SHAREGPT_MODEL=glm-5.3      # (sharegpt) served model name
 DEFAULT_SHAREGPT_NUM_PROMPTS=1000   # (sharegpt) number of requests
 # (sharegpt) local ShareGPT JSON. Set SHAREGPT_DATASET_PATH in
@@ -325,7 +325,7 @@ Available test suites (6):
            cycles the decode dp_size, each rank repeats once per prefill
            instance, and the prefill hint wraps into the prefill dp_size
            (sizes auto-derived from the side envs).
-           defaults: backend sglang, model glm-5.3, dataset-name sharegpt,
+           defaults: backend sglang-oai, model glm-5.3, dataset-name sharegpt,
            1000 prompts (SHAREGPT_DATASET_NAME=random switches to fixed-length
            random prompts built from ShareGPT tokens)
   aisbench Throughput/perf run via ais_bench (in a dedicated conda env).
