@@ -81,7 +81,7 @@ Qwen3.8-27B / TP16 下每个 slot 的主状态（conv + SSM）约 9.18 MiB：
    48 个 linear 层 × (conv 640×3×2 B + SSM 3×128×128×4 B) = 9,621,504 B / slot
 
 因此 `--max-mamba-cache-size 128` 的主状态池（含 padding slot，共 129 个）约 1.16 GiB。默认这块连续内存
-从 `KunpengHBWPool` 的 4000 MiB/rank HBW 池里切；同一块池还被常驻权重（W8A8 约 1.8 GiB/rank）、
+从 `KunpengHBWPool` 的 4000 MiB/rank HBW 池里切；同一块池还被常驻权重（W8A8 约 1.6 GiB/rank，实际值见启动日志 `[HBW weights] moved non_expert=`）、
 KV 换入镜像、MTP checkpoint 和图 arena 占用，剩余的最大连续块只放得下实测的 128 个 slot（1.16 GiB）；
 256 个 slot 需要约 2.30 GiB，会在分配时报 `HBW pool exhausted`。总预算 4000 MiB 和每 HBM NUMA 的大页数
 由 `SGLANG_KUNPENG_WEIGHTS_HBW_POOL_SIZE_MB` 与部署工具固定，不能只调 `--mamba-full-memory-ratio` 放大。
@@ -98,10 +98,20 @@ export SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=0
 --max-mamba-cache-size 384 --max-running-requests 8
 ```
 
-`--max-mamba-cache-size S` 实际分配 `S + 1` 个 slot。`handle_max_mamba_cache` 会把这块内存从 DDR 的 KV
-预算里扣掉（`total_rest_memory - mamba_state_memory`），KV 池会自动相应缩小，不会超卖。
-`--max-mamba-cache-size` 仍需显式给出，不要依赖 `--mamba-full-memory-ratio` 自动算（那会按整块 DDR
-余量算出一个很大的 slot 数）。
+`--max-mamba-cache-size S` 实际分配 `S + 1` 个 slot。`handle_max_mamba_cache` 会把这块内存从每 rank 的 KV
+预算里扣掉（`total_rest_memory - mamba_state_memory`）。KV 池取扣除后的 profiled 容量与
+`--max-total-tokens` 中较小的那个：profiled 容量较小时，KV 池随之缩小；设置了 `--max-total-tokens`
+（单节点配置为 358400）且仍低于 profiled 值时，KV 池保持不变，多出的 Mamba 状态会额外占用 DDR，需要确认
+DDR 有余量。以上针对每 rank 独立 KV 池的部署（当前 Qwen 部署工具的默认配置）。开启
+`SGLANG_KUNPENG_KV_SHARE_GROUP` 后，KV 预算取 profiling 时 NUMA 节点的空闲内存，不包含 Mamba 状态，
+DDR 模式下可能超卖。
+
+`--max-mamba-cache-size` 必须显式给出。未指定时，框架按 `--mamba-full-memory-ratio`（默认 0.9）把每 rank
+剩余预算的约 47% 分给 Mamba 状态：HBW 模式下这个数通常放不进 HBW 池，启动时报 `HBW pool exhausted`；
+DDR 模式下能够放下，但会静默占用近一半的 KV 预算。
+
+Mamba 状态的读写随之改走 DDR，对 decode 耗时的影响尚未实测。建议先保持 slot 数不变，只切换
+`SGLANG_KUNPENG_MAMBA_STATE_DDR` 对比 TPOT，再决定是否调大 `--max-mamba-cache-size`。
 
 启动日志会打印实际占用：
 
@@ -110,6 +120,6 @@ Mamba cache state: max_mamba_cache_size=384 backing=cpu-ddr per-slot=9.18 MiB ma
 ```
 
 如果仍要把 Mamba 状态留在 HBW，只能先腾出同一 4000 MiB 池里的其他住户（按收益从大到小）：
-`SGLANG_KUNPENG_HBW_RESIDENT_NON_EXPERT_WEIGHTS=0`（权重约 1.8 GiB/rank）、`QWEN_KV_SWAP=0`
-（KV 换入镜像）、`SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=0`（MTP checkpoint，8 并发/4 draft token 约 0.33 GiB）、
+`SGLANG_KUNPENG_HBW_RESIDENT_NON_EXPERT_WEIGHTS=0`（权重约 1.6 GiB/rank）、`QWEN_KV_SWAP=0`
+（KV 换入镜像）、`SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=0`（MTP checkpoint，8 并发/4 draft token 约 0.32 GiB，即 330 MiB）、
 `SGLANG_KUNPENG_HBW_RESIDENT_GRAPH=0`（图 arena，约 0.17 GiB）；这些都会以吞吐/时延为代价。
