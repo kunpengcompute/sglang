@@ -1,6 +1,11 @@
 """Kunpeng Qwen operator selection; graph execution stays in the common runner."""
 import logging
 import os
+from contextvars import ContextVar
+
+# Active only while constructing or running the Qwen4 GDN branch.
+q4_gdn_active = ContextVar("q4_gdn_active", default=False)
+q4_gdn_verify = ContextVar("q4_gdn_verify", default=False)
 
 logger = logging.getLogger(__name__)
 
@@ -76,10 +81,9 @@ def precompile_ops(model_runner):
     """
     if not enabled():
         return
-    if (
-        os.environ.get("SGLANG_KUNPENG_GDN_VERIFY_TILELANG") == "1"
-        or os.environ.get("SGLANG_KUNPENG_GDN_PREFILL_TILELANG") == "1"
-    ):
+    verify = os.environ.get("SGLANG_KUNPENG_GDN_VERIFY_TILELANG") == "1"
+    prefill = os.environ.get("SGLANG_KUNPENG_GDN_PREFILL_TILELANG") == "1"
+    if verify or prefill:
         # One line per rank.  ``affinity_cpus`` is the scheduler's own mask
         # (often one core); ``machine_cpus``/``jobs`` is what the precompilers
         # parallelize over, since workers may widen the mask per thread.
@@ -98,8 +102,11 @@ def precompile_ops(model_runner):
             ),
             flush=True,
         )
-    from .tilelang_gdn_prefill import precompile_gdn_prefill
-    from .tilelang_gdn_verify import precompile_gdn_verify
+    if verify:
+        from .tilelang_gdn_verify import precompile_gdn_verify
 
-    precompile_gdn_verify(model_runner)
-    precompile_gdn_prefill(model_runner)
+        precompile_gdn_verify(model_runner)
+    if prefill:
+        from .tilelang_gdn_prefill import precompile_gdn_prefill
+
+        precompile_gdn_prefill(model_runner)

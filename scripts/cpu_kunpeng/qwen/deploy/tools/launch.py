@@ -94,6 +94,8 @@ def main():
         )
         + "\n"
     )
+    base_env = json.loads(args.environment.read_text())
+    qwen4 = base_env.get("SGLANG_KUNPENG_QWEN4") == "1"
     cli = [
         "--model-path",
         str(args.model.resolve()),
@@ -123,7 +125,7 @@ def main():
         "--node-rank",
         str(args.node_rank),
         "--ep-size",
-        "1",
+        base_env["EP_SIZE"] if qwen4 else "1",
         "--dist-init-addr",
         args.dist_init_addr or f"{args.host if args.disaggregation_mode != 'null' else '127.0.0.1'}:{args.dist_port}",
         "--nccl-port",
@@ -156,18 +158,49 @@ def main():
         "--disable-custom-all-reduce",
         "--disable-radix-cache",
         "--disable-overlap-schedule",
-        "--chat-template",
-        str(args.chat_template.resolve()),
-        "--tool-call-parser",
-        os.environ.get("TOOL_CALL_PARSER", "qwen3_coder"),
-        "--reasoning-parser",
-        "qwen3",
         "--log-level",
         os.environ.get("LOG_LEVEL", "warning"),
         "--log-level-http",
         os.environ.get("LOG_LEVEL", "warning"),
     ]
-    base_env = json.loads(args.environment.read_text())
+    prefix_cache = base_env.get("QWEN_PREFIX_CACHE") == "1"
+    if prefix_cache:
+        if not (qwen4 and args.disaggregation_mode == "null" and args.pp_size == 1
+                and args.tp_size == 16 and base_env.get("SGLANG_KUNPENG_INDEXER_SHARE_GROUP") == "4"):
+            parser.error("Qwen4 prefix caching requires single-node TP16 and 4-rank index groups")
+        cli.remove("--disable-radix-cache")
+        context = int(cli[cli.index("--context-length") + 1])
+        cli += ["--max-mamba-cache-size", "544" if context > 270336 else "160",
+                "--mamba-checkpoint-stride-pages", "32"]
+    # Each worker inherits this same validated profile. Do not mix fence
+    # layouts across ranks or carry over the Qwen4 CPU mask on a restart.
+    if not qwen4:
+        base_env.pop("SGLANG_KUNPENG_ASYNC_CALLER_CPU", None)
+        base_env.pop("KUTACC_EXECUTION_PROFILE", None)
+    if qwen4:
+        if base_env.get("KUTACC_EXECUTION_PROFILE") != "qwen4_tp16":
+            parser.error("Qwen4 TP16 requires the matching deployment defaults")
+        if base_env.get("KUTACC_ASYNC_LAUNCH") == "1":
+            if base_env.get("KUPL_EXECUTOR_COUNT") != "33":
+                parser.error("Async launch needs 33 executors including the submitter")
+            if base_env.get("SGLANG_KUNPENG_ASYNC_CALLER_CPU") != "16":
+                parser.error("Inconsistent Qwen4 asynchronous CPU layout")
+        # ModelSlim reads the per-layer sidecar instead of the HF export marker.
+        cli.extend([
+            "--json-model-override-args", '{"quantization_config":null}',
+            "--moe-a2a-backend", "none", "--speculative-moe-a2a-backend", "none",
+            "--ep-num-redundant-experts", "0", "--mamba-scheduler-strategy", "extra_buffer" if prefix_cache else "no_buffer",
+        ])
+        template = args.model / "chat_template.jinja"
+        if template.is_file():
+            cli.extend(["--chat-template", str(template.resolve())])
+        base_env.update(LOCAL_WORLD_SIZE=str(args.tp_size), MASTER_PORT=str(args.dist_port))
+    else:
+        cli.extend([
+            "--chat-template", str(args.chat_template.resolve()),
+            "--tool-call-parser", os.environ.get("TOOL_CALL_PARSER", "qwen3_coder"),
+            "--reasoning-parser", "qwen3",
+        ])
     base_env.update(SGLANG_KUNPENG_PP_LAYOUT="node_block", PP_SIZE=str(args.pp_size))
     if args.pp_size > 1:
         base_env["WORLD_SIZE"] = str(args.tp_size * args.pp_size)
@@ -188,6 +221,15 @@ def main():
         if base_env.get("SPECULATIVE_DRAFT_MODEL_PATH"):
             cli += ["--speculative-draft-model-path", base_env["SPECULATIVE_DRAFT_MODEL_PATH"]]
     base_env["GEMM_TILING_PLAN_FILE"] = str(args.tiling.resolve())
+    if qwen4 and base_env.get("SGLANG_KUNPENG_QWEN4_POLL") == "1":
+        if args.nnodes != 1 or args.pp_size != 1 or not 1 < args.tp_size <= 32:
+            parser.error("Qwen4 local polling requires one host, PP1 and 2..32 TP ranks")
+        # One local, zero-filled page per launch. All ranks share this directory
+        # until the launcher has reaped its children, including on restart.
+        mailbox = Path(ipc_directory.name) / "qwen4.poll"
+        with mailbox.open("xb") as stream:
+            stream.truncate(4096)
+        base_env["SGLANG_KUNPENG_QWEN4_POLL_FILE"] = str(mailbox)
     (run / "launch_config.json").write_text(json.dumps({"environment": base_env, "cli": cli,
         "topology": {"tp_size": args.tp_size, "pp_size": args.pp_size,
                      "nnodes": args.nnodes, "node_rank": args.node_rank},
@@ -217,6 +259,9 @@ def main():
             # placement; SLS must be able to reserve hugepages on HBW nodes.
             base = rank * 38
             cpus = f"{base}-{base + 15},{base + 21}-{base + 36}"
+            if env.get("KUTACC_ASYNC_LAUNCH") == "1":
+                worker = 17 if env.get("SGLANG_KUNPENG_ASYNC_CALLER_CPU") == "16" else 16
+                cpus = f"{base}-{base + 15},{base + worker},{base + 21}-{base + 36}"
             cmd = [
                 "taskset",
                 "-c",

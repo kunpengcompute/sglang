@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""One selected native SGLang /generate SSE case; exact input IDs and token timings."""
+"""SGLang /generate SSE client and two-round benchmark for a ready instance."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -8,11 +8,16 @@ import hashlib
 import json
 from pathlib import Path
 import statistics
+import subprocess
+import sys
 import threading
 import time
 import uuid
 
-from http_sse import error_text, events, opener, post_request
+if __package__:
+    from .http_sse import error_text, events, opener, post_request
+else:
+    from http_sse import error_text, events, opener, post_request
 
 CASES = {
     "1k1k": (1024, 1024, 1),
@@ -245,11 +250,96 @@ def save(path, data):
     tmp.replace(path)
 
 
+def mtp_acceptance(requests, steps):
+    verifies = sum(r["meta_info"]["spec_verify_ct"] for r in requests)
+    accepted = sum(r["meta_info"]["spec_accepted_drafts"] for r in requests)
+    if verifies <= 0 or steps <= 0:
+        raise ValueError("MTP request did not report verification or draft steps")
+    return {
+        "verify_count": verifies,
+        "accepted_draft_tokens": accepted,
+        "proposed_draft_tokens": verifies * steps,
+        "draft_acceptance_rate": accepted / (verifies * steps),
+        "output_tokens_per_verify": sum(len(r["output_ids"]) for r in requests) / verifies,
+        "definition": "accepted/(verify_count*steps); output_tokens_per_verify includes target tokens",
+    }
+
+
+def run_benchmark(run, state, *, input_tokens, output_tokens, concurrency, warmup_tokens):
+    if state["phase"] != "READY":
+        raise RuntimeError("先启动服务并等待 READY")
+    if min(input_tokens, output_tokens, concurrency, warmup_tokens) <= 0:
+        raise ValueError("BENCH_* lengths and concurrency must be positive")
+    port = state["url"].rsplit(":", 1)[1]
+    out = run / "benchmarks" / (time.strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:8])
+    logs = Path(state["logs"])
+    log_dir = logs / "benchmarks" / out.name
+    summary = out / "SUMMARY.json"
+    record = {
+        "mtp_steps": state.get("mtp_steps", 0),
+        "mtp": state["mtp"],
+        "phase": "starting",
+        "rounds": [],
+        "note": "Warmup follows startup smoke request; not a process-cold benchmark.",
+    }
+
+    def captures():
+        lines = (logs / "rank0.log").read_text(errors="replace").splitlines()
+        return [line for line in lines if "[graph] captured " in line]
+
+    save(summary, record)
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        for label, length in (("shape_warmup", warmup_tokens), ("measured_once", output_tokens)):
+            before = len(captures())
+            report = out / f"{label}.json"
+            record["phase"] = label
+            save(summary, record)
+            # Each round keeps its own process timeout and log, including on failure.
+            with (log_dir / f"{label}.log").open("w") as log:
+                subprocess.run(
+                    [sys.executable, "-u", "-B", "-S", __file__,
+                     "--input-tokens", str(input_tokens), "--output-tokens", str(length),
+                     "--concurrency", str(concurrency), "--port", port, "--output", str(report)],
+                    stdout=log, stderr=subprocess.STDOUT, check=True, timeout=2100,
+                )
+            data = json.loads(report.read_text())
+            requests = data["requests"]
+            if data["status"] != "complete" or len(requests) != concurrency:
+                raise RuntimeError(f"Incomplete round: {report}")
+            for req in requests:
+                if (not req["sse_done"] or req["error"] or len(req["output_ids"]) != length
+                        or req["prompt_tokens_reported"] != input_tokens
+                        or req["cached_tokens_reported"] != 0):
+                    raise RuntimeError(f"Unexpected response or cached tokens: {report}")
+            new = captures()[before:]
+            record["rounds"].append({
+                "label": label, "input_tokens": input_tokens, "output_tokens": length,
+                "concurrency": concurrency, "ttft_ms": data["ttft_ms"], "tpot_ms": data["tpot_ms"],
+                "throughput_output_tokens_per_s": data["throughput_output_tokens_per_s"],
+                "new_captures_rank0": new,
+                "execution_class": "capture_and_replay" if new else "no_new_capture_observed",
+                "frequency_condition_at_end": json.loads((run / "STATE.json").read_text()).get("frequency"),
+                "mtp_acceptance": mtp_acceptance(requests, state["mtp_steps"]) if state["mtp"] else None,
+                "report": report.name, "requests_verified": len(requests),
+            })
+            save(summary, record)
+        record["phase"] = "complete"
+    except BaseException as exc:
+        record.update(phase="failed", error=repr(exc))
+        raise
+    finally:
+        save(summary, record)
+    print(json.dumps({"output": str(out), "summary": record}, ensure_ascii=False, indent=2))
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument(
-        "--case", choices=CASES, required=True, help="每次仅运行所选一个 case"
-    )
+    shape = p.add_mutually_exclusive_group(required=True)
+    shape.add_argument("--case", choices=CASES, help="每次仅运行所选一个 case")
+    shape.add_argument("--input-tokens", type=int)
+    p.add_argument("--output-tokens", type=int)
+    p.add_argument("--concurrency", type=int)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=30000)
     p.add_argument("--model", help="可选：传给 /v1/tokenize 的模型名")
@@ -261,21 +351,34 @@ def main(argv=None):
         "--prompt-file", help="UTF-8 文本或 JSON input_ids 列表；缺省使用固定短文本"
     )
     p.add_argument("--api-key", default="")
-    p.add_argument("--seed", type=int, default=20260929)
+    p.add_argument("--seed", type=int)
     p.add_argument(
         "--stream-output",
         choices=("cumulative", "incremental"),
         default="cumulative",
         help="须与服务 incremental_streaming_output 设置一致；不自动猜测",
     )
-    p.add_argument("--timeout", type=float, default=3600)
+    p.add_argument("--timeout", type=float)
     p.add_argument(
         "--output",
         type=Path,
         help="缺省写入当前目录 qwen_results/YYYYMMDD_client_checks_01/",
     )
     args = p.parse_args(argv)
-    input_len, output_len, concurrency = CASES[args.case]
+    # Preserve the original preset and exact-length clients' distinct defaults.
+    if args.seed is None:
+        args.seed = 20260929 if args.case else 77101
+    if args.timeout is None:
+        args.timeout = 3600 if args.case else 1800
+    if args.case:
+        if args.output_tokens is not None or args.concurrency is not None:
+            p.error("--case already defines output length and concurrency")
+        input_len, output_len, concurrency = CASES[args.case]
+    else:
+        input_len, output_len, concurrency = args.input_tokens, args.output_tokens, args.concurrency
+        if not all(n and n > 0 for n in (input_len, output_len, concurrency)):
+            p.error("provide positive --input-tokens, --output-tokens and --concurrency")
+        args.case = "requested"
     if args.output is None:
         now = datetime.now()
         directory = Path.cwd() / "qwen_results" / f"{now:%Y%m%d}_client_checks_01"

@@ -41,25 +41,25 @@
 // prf_vecs: software prefetch distance in SVE vectors ahead of the sequential
 // bf16 row scan. Distance in bytes = prf_vecs * vector width (e.g. 8 vectors *
 // 64B = 512B). Runtime-tunable so Python can sweep it for validation.
-void softmax_topk_kunpeng(at::Tensor logits, at::Tensor topk_p, at::Tensor topk_index,
-                          int64_t prf_vecs)
+static void softmax_topk_impl(at::Tensor logits, at::Tensor topk_p, at::Tensor topk_index,
+                          int64_t prf_vecs, bool ids_only)
 {
     CHECK_LAST_DIM_CONTIGUOUS_INPUT(logits);
     CHECK_DIM(2, logits);
     TORCH_CHECK(logits.scalar_type() == at::kBFloat16, "logits must be bfloat16, got ",
                 logits.scalar_type());
-    TORCH_CHECK(topk_p.scalar_type() == at::kFloat, "topk_p must be float32, got ",
+    if (!ids_only) TORCH_CHECK(topk_p.scalar_type() == at::kFloat, "topk_p must be float32, got ",
                 topk_p.scalar_type());
     TORCH_CHECK(topk_index.scalar_type() == at::kLong, "topk_index must be int64, got ",
                 topk_index.scalar_type());
 
     int64_t n_rows = logits.size(0);
     int64_t vocab = logits.size(1);
-    TORCH_CHECK(topk_p.size(0) == n_rows && topk_p.size(1) == 1, "topk_p shape mismatch");
+    if (!ids_only) TORCH_CHECK(topk_p.size(0) == n_rows && topk_p.size(1) == 1, "topk_p shape mismatch");
     TORCH_CHECK(topk_index.size(0) == n_rows && topk_index.size(1) == 1, "topk_index shape mismatch");
 
     const auto *logits_ptr = logits.data_ptr<at::BFloat16>();
-    float *topk_p_ptr = topk_p.data_ptr<float>();
+    float *topk_p_ptr = ids_only ? nullptr : topk_p.data_ptr<float>();
     int64_t *topk_index_ptr = topk_index.data_ptr<int64_t>();
 
     kutacc::parallel_for(0, n_rows, 1, [&](int64_t start, int64_t end) {
@@ -112,6 +112,10 @@ void softmax_topk_kunpeng(at::Tensor logits, at::Tensor topk_p, at::Tensor topk_
                 }
             }
 
+            if (ids_only) {
+                topk_index_ptr[r] = argmax_idx;
+                continue;
+            }
             // Pass 2: stable sum(exp(x - row_max)).
             // SVE vectorized with kmath::fast_exp (svexpa + polynomial), the
             // same primitive kunpeng_moe.cpp uses for softmax.  bf16 -> fp32
@@ -145,4 +149,15 @@ void softmax_topk_kunpeng(at::Tensor logits, at::Tensor topk_p, at::Tensor topk_
             topk_index_ptr[r] = argmax_idx;
         }
     });
+}
+
+void softmax_topk_kunpeng(at::Tensor logits, at::Tensor topk_p, at::Tensor topk_index,
+                          int64_t prf_vecs)
+{
+    softmax_topk_impl(logits, topk_p, topk_index, prf_vecs, false);
+}
+
+void draft_ids_kunpeng(at::Tensor logits, at::Tensor topk_index)
+{
+    softmax_topk_impl(logits, at::Tensor(), topk_index, 0, true);
 }

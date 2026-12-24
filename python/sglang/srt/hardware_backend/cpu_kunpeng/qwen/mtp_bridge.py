@@ -48,7 +48,7 @@ def attached_target_for_draft(target_worker, server_args):
 def configure_borrowed_draft(model_config, target):
     """Copy metadata only; the component and its parameters remain target-owned."""
     result = deepcopy(model_config)
-    if result.hf_config.architectures != ["Qwen3_5ForCausalLMMTP"]:
+    if result.hf_config.architectures not in (["Qwen3_5ForCausalLMMTP"], ["Qwen4ExpForCausalLMMTP"]):
         raise ValueError(
             "Borrowed component requires the existing Qwen MTP model configuration"
         )
@@ -95,7 +95,7 @@ def validate_borrowed_config(runner):
         or runner.tp_size != 16
         or runner.pp_size != 1
         or runner.server_args.nnodes != 1
-        or config.hf_config.architectures != ["Qwen3_5ForCausalLMMTP"]
+        or config.hf_config.architectures not in (["Qwen3_5ForCausalLMMTP"], ["Qwen4ExpForCausalLMMTP"])
         or config.num_hidden_layers != 1
         or config.num_attention_layers != 1
         or config.num_nextn_predict_layers != 1
@@ -203,9 +203,46 @@ class AttachedQwenMultiStepDraftBackend:
         ]
         self.num_steps = num_steps
         self._forward_batch_id = None
+        self._q4_prepare_pair = False
+        self._q4_step = self._q4_axes = None
+        if getattr(model_runner.model, "_qwen4_layout_on_bind", False):
+            import torch
+
+            self._q4_step = getattr(torch.ops.sgl_kernel, "qwen4_step_layout", None)
+            import os
+            if os.environ.get("SGLANG_KUNPENG_QWEN4_CPU_FUSED") == "1":
+                self._q4_axes = torch.ops.sgl_kernel.qwen4_step_axes
+                self._q4_prepare_pair = (
+                    os.getenv("SGLANG_KUNPENG_QWEN4_PREPARE_PAIR") == "1"
+                    and self.num_steps == 3 and self._q4_step is not None
+                    and type(model_runner.model).__name__ == "Qwen4ExpForCausalLMMTP"
+                )
 
     def init_forward_metadata(self, forward_batch):
         self._forward_batch_id = id(forward_batch)
+        if self._q4_prepare_pair:
+            import torch
+
+            # Only lengths and mRoPE axes are known before the first prediction.
+            # Keep both fresh outputs on this forward, never on the model.
+            forward_batch._q4_draft_axes_pair = None
+            seq, cpu = forward_batch.seq_lens, forward_batch.seq_lens_cpu
+            axes = forward_batch.mrope_positions
+            if (forward_batch.forward_mode.is_decode()
+                    and cpu is not None and axes is not None
+                    and seq.device.type == cpu.device.type == axes.device.type == "cpu"
+                    and seq.ndim == 1 and seq.shape == cpu.shape and seq.numel()
+                    and seq.dtype in (torch.int32, torch.int64)
+                    and cpu.dtype in (torch.int32, torch.int64)
+                    and axes.dtype == torch.int64 and axes.shape == (3, seq.numel())
+                    and seq.layout == cpu.layout == axes.layout == torch.strided
+                    and not (seq.is_neg() or cpu.is_neg() or axes.is_neg())
+                    and axes.stride() == (seq.numel(), 1)):
+                forward_batch._q4_draft_axes_pair = (
+                    self._q4_axes(seq, cpu, 0, axes),
+                    self._q4_axes(seq, cpu, 1, axes),
+                )
+                return
         self._base_lengths = forward_batch.seq_lens.clone()
         cpu = forward_batch.seq_lens_cpu
         self._base_lengths_cpu = (
@@ -226,6 +263,47 @@ class AttachedQwenMultiStepDraftBackend:
             or not 0 <= index < self.num_steps - 1
         ):
             raise ValueError("CPU draft step has no matching metadata snapshot")
+        if self._q4_prepare_pair and forward_batch._q4_draft_axes_pair is not None:
+            (
+                forward_batch.positions,
+                forward_batch.seq_lens,
+                forward_batch.seq_lens_cpu,
+                forward_batch.seq_lens_sum,
+                forward_batch.mrope_positions,
+            ) = forward_batch._q4_draft_axes_pair[index]
+            return
+        if self._q4_step is not None:
+            import torch
+
+            seq, cpu = self._base_lengths, self._base_lengths_cpu
+            if (
+                seq.device.type == cpu.device.type == "cpu"
+                and seq.ndim == 1
+                and seq.shape == cpu.shape
+                and seq.dtype in (torch.int32, torch.int64)
+                and cpu.dtype in (torch.int32, torch.int64)
+            ):
+                axes = self._base_mrope_positions
+                if (self._q4_axes and axes is not None and axes.device.type == "cpu"
+                        and axes.dtype == torch.int64 and axes.shape == (3, seq.numel())
+                        and axes.stride() == (seq.numel(), 1) and not axes.is_neg()):
+                    (
+                        forward_batch.positions,
+                        forward_batch.seq_lens,
+                        forward_batch.seq_lens_cpu,
+                        forward_batch.seq_lens_sum,
+                        forward_batch.mrope_positions,
+                    ) = self._q4_axes(seq, cpu, index, axes)
+                    return
+                (
+                    forward_batch.positions,
+                    forward_batch.seq_lens,
+                    forward_batch.seq_lens_cpu,
+                    forward_batch.seq_lens_sum,
+                ) = self._q4_step(seq, cpu, index)
+                if self._base_mrope_positions is not None:
+                    forward_batch.mrope_positions = self._base_mrope_positions + (index + 1)
+                return
         forward_batch.positions = (self._base_lengths + index).long()
         if self._base_mrope_positions is not None:
             # EAGLE enters at S-1; the first chained token is at S.

@@ -25,6 +25,31 @@ logger = logging.getLogger(__name__)
 _kv_pool_debug = get_bool_env_var("SGLANG_DEBUG_KV_POOL")
 
 
+_local_page_count = get_bool_env_var("SGLANG_KUNPENG_QWEN4") and get_bool_env_var("SGLANG_KUNPENG_QWEN4_CPU_META")
+
+
+def _count_extend_pages(prefix_lens, seq_lens, page_size):
+    # For short metadata arrays avoid temporary tensors and dispatcher calls.
+    # Exclude broadcasting, noninteger metadata and arithmetic near dtype overflow.
+    if (
+        _local_page_count and 0 < page_size < (1 << 30)
+        and seq_lens.device.type == prefix_lens.device.type == "cpu"
+        and seq_lens.ndim == 1 and seq_lens.numel() <= 128
+        and seq_lens.shape == prefix_lens.shape
+        and seq_lens.dtype == prefix_lens.dtype
+        and seq_lens.dtype in (torch.int32, torch.int64)
+        and seq_lens.layout == prefix_lens.layout == torch.strided
+    ):
+        starts, ends = prefix_lens.tolist(), seq_lens.tolist()
+        if all(0 <= a <= b < (1 << 30) for a, b in zip(starts, ends)):
+            return sum((b + page_size - 1) // page_size - (a + page_size - 1) // page_size
+                       for a, b in zip(starts, ends))
+    return (
+        (seq_lens + page_size - 1) // page_size
+        - (prefix_lens + page_size - 1) // page_size
+    ).sum().item()
+
+
 def alloc_extend_kernel_kunpeng(
     prefix_lens,
     seq_lens,
@@ -128,14 +153,7 @@ class KunpengPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
                     f"Page alignment failed: last_loc={last_loc}, "
                     f"prefix_lens={prefix_lens}, page_size={self.page_size}"
                 )
-        num_new_pages = (
-            (
-                (seq_lens + self.page_size - 1) // self.page_size
-                - (prefix_lens + self.page_size - 1) // self.page_size
-            )
-            .sum()
-            .item()
-        )
+        num_new_pages = _count_extend_pages(prefix_lens, seq_lens, self.page_size)
         if self.need_sort and num_new_pages > len(self.free_pages):
             self.merge_and_sort_free()
 

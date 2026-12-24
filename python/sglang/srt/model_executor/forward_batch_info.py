@@ -634,21 +634,25 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         else:
             assert isinstance(extend_seq_lens, list)
             assert isinstance(extend_prefix_lens, list)
-            ret.extend_seq_lens = torch.tensor(extend_seq_lens, dtype=torch.int32).to(
-                device, non_blocking=True
-            )
-            ret.extend_prefix_lens = torch.tensor(
-                extend_prefix_lens, dtype=torch.int32
-            ).to(device, non_blocking=True)
-            ret.extend_num_tokens = batch.extend_num_tokens
-            positions, ret.extend_start_loc = compute_position(
-                model_runner.server_args.attention_backend,
-                ret.extend_prefix_lens,
-                ret.extend_seq_lens,
-                ret.extend_num_tokens,
-            )
-            if ret.positions is None:
-                ret.positions = positions
+            policy = getattr(ret.spec_info, "extend_policy", None)
+            if policy is None or not policy.bind_extend(
+                ret, batch, extend_seq_lens, extend_prefix_lens, device
+            ):
+                ret.extend_seq_lens = torch.tensor(extend_seq_lens, dtype=torch.int32).to(
+                    device, non_blocking=True
+                )
+                ret.extend_prefix_lens = torch.tensor(
+                    extend_prefix_lens, dtype=torch.int32
+                ).to(device, non_blocking=True)
+                ret.extend_num_tokens = batch.extend_num_tokens
+                positions, ret.extend_start_loc = compute_position(
+                    model_runner.server_args.attention_backend,
+                    ret.extend_prefix_lens,
+                    ret.extend_seq_lens,
+                    ret.extend_num_tokens,
+                )
+                if ret.positions is None:
+                    ret.positions = positions
             ret.extend_prefix_lens_cpu = extend_prefix_lens
             ret.extend_seq_lens_cpu = extend_seq_lens
             ret.extend_logprob_start_lens_cpu = extend_logprob_start_lens
@@ -775,6 +779,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         batch_size = self.seq_lens.shape[0]
         device = model_runner.device
         mm_inputs = batch.multimodal_inputs
+
+        prepare = getattr(model_runner.model, "prepare_spec_positions", None)
+        if prepare is not None and prepare(self, model_runner, batch):
+            return
 
         if batch.forward_mode.is_draft_extend():  # draft_extend_after_decode
             mrope_deltas = []
@@ -917,6 +925,30 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         global_num_tokens = self.global_num_tokens_cpu
         sync_group_size = len(global_num_tokens)
         attn_tp_size = get_attention_tp_size()
+
+        # This capability means each TP/EP rank consumes the complete token
+        # rows and merges full-H partials. MLA/socket row scattering does not
+        # apply. Keep both M and request count intact, especially accepted
+        # variable-length Draft extends. Existing models keep their defaults.
+        if (
+            _is_cpu_920f
+            and getattr(model_runner.model, "_kunpeng_replicated_token_rows", False)
+            and sync_group_size == 1
+            and get_attention_cp_size() == 1
+        ):
+            num_tokens = int(self.input_ids.numel())
+            global_num_tokens = [num_tokens]
+            self.dp_padding_mode = DpPaddingMode.get_dp_padding_mode(
+                self.is_extend_in_batch, global_num_tokens
+            )
+            self.global_dp_buffer_len = num_tokens
+            set_dp_buffer_len(num_tokens, num_tokens,
+                              self.dp_padding_mode.is_max_len(), global_num_tokens)
+            set_is_extend_in_batch(self.is_extend_in_batch)
+            self.global_num_tokens_cpu = global_num_tokens
+            self.global_num_tokens_gpu.copy_(torch.tensor(global_num_tokens, dtype=self.global_num_tokens_gpu.dtype))
+            TboForwardBatchPreparer.prepare(batch=self, is_draft_worker=model_runner.is_draft_worker)
+            return
 
         if _is_kunpeng_extend_pad and self.forward_mode == ForwardMode.EXTEND:
             # Step mode (SGLANG_KUNPENG_EXTEND_PAD_STEP) rounds to a fixed

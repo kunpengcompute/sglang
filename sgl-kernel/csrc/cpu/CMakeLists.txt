@@ -118,7 +118,23 @@ endif()
 
 set(KUTACC_LIB "$ENV{KUTACC_LIB}/libkutacc.so")
 set(KUTACC_INCLUDE "$ENV{KUTACC_INCLUDE}")
-Python_add_library(common_ops MODULE USE_SABI ${SKBUILD_SABI_VERSION} WITH_SOABI ${SOURCES})
+# Compile GraphOp adapters into the rank's existing common_ops module.
+set(QWEN_KERNEL_DIR "${CMAKE_CURRENT_SOURCE_DIR}/cpu_kunpeng/qwen4")
+file(GLOB QWEN_FUSED_SOURCES CONFIGURE_DEPENDS "${QWEN_KERNEL_DIR}/*/*.cpp")
+# Older SDKs can still build the existing DeepSeek and Qwen3.8 paths.
+foreach(header IN ITEMS kutacc_hc_tiles.h kutacc_moe_merge.h kutacc_conv_verify.h kutacc_shared_expert.h)
+    if(NOT EXISTS "${KUTACC_INCLUDE}/${header}")
+        list(REMOVE_ITEM SOURCES ${QWEN_FUSED_SOURCES})
+        set(QWEN_FUSED_SOURCES "")
+        break()
+    endif()
+endforeach()
+
+if(SKBUILD_SABI_VERSION)
+    Python_add_library(common_ops MODULE USE_SABI ${SKBUILD_SABI_VERSION} WITH_SOABI ${SOURCES})
+else()
+    Python_add_library(common_ops MODULE WITH_SOABI ${SOURCES})
+endif()
 # "kupl" links libkupl for Graph::submit/wait (graph_async.cpp): the async
 # graph run is dispatched to a kupl worker executor without the GIL.
 target_link_libraries(common_ops PRIVATE ${TORCH_LIBRARIES} ${TORCH_PYTHON_LIB} ${NUMA_LIB} ${KUTACC_LIB} kupl)
@@ -170,7 +186,8 @@ install(TARGETS kupl_async
 
 # Native Qwen primitives expose C entry points to the common GraphOpRegistry.
 # Keep the validated vector-length-agnostic Qwen kernels; no separate graph executor.
-file(GLOB QWEN_NATIVE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/cpu_kunpeng/qwen/*.cpp")
+file(GLOB QWEN_NATIVE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/cpu_kunpeng/qwen/*.cpp"
+     "${CMAKE_CURRENT_SOURCE_DIR}/cpu_kunpeng/qwen4/*.cpp")
 set_source_files_properties(${QWEN_NATIVE_SOURCES}
     PROPERTIES COMPILE_OPTIONS "-fvisibility=default")
 set_source_files_properties(
@@ -196,3 +213,17 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch6
 endif()
 
 include(cmake/kunpeng_kutacc_compat.cmake)
+
+if(QWEN_FUSED_SOURCES)
+    set_source_files_properties(${QWEN_FUSED_SOURCES} PROPERTIES COMPILE_OPTIONS
+        "-std=c++20;-march=armv8.2-a+sve+sve2+fp16+bf16+i8mm+sme;-mcpu=native;-msve-vector-bits=512;-Wno-undefined-arm-za;-Wno-undefined-arm-streaming;-fno-fast-math;-ffp-contract=off;-fvisibility=hidden")
+    set(QWEN_TABLE_DIR "${CMAKE_CURRENT_BINARY_DIR}/qwen_tables")
+    add_custom_command(OUTPUT "${QWEN_TABLE_DIR}/bf.inc" "${QWEN_TABLE_DIR}/fp.inc" "${QWEN_TABLE_DIR}/tree.inc"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${QWEN_TABLE_DIR}"
+        COMMAND "${Python_EXECUTABLE}" "${QWEN_KERNEL_DIR}/generate_sigmoid.py" "${QWEN_TABLE_DIR}"
+        COMMAND "${Python_EXECUTABLE}" "${QWEN_KERNEL_DIR}/resolve_sum_tree.py" "${QWEN_TABLE_DIR}"
+        DEPENDS "${QWEN_KERNEL_DIR}/generate_sigmoid.py" "${QWEN_KERNEL_DIR}/resolve_sum_tree.py"
+        VERBATIM)
+    target_sources(common_ops PRIVATE "${QWEN_TABLE_DIR}/bf.inc" "${QWEN_TABLE_DIR}/fp.inc" "${QWEN_TABLE_DIR}/tree.inc")
+    target_include_directories(common_ops PRIVATE "${QWEN_TABLE_DIR}")
+endif()

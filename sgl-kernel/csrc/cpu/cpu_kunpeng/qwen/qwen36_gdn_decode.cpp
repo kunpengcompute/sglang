@@ -10,6 +10,10 @@
 #include <vector>
 
 #include <kutacc.h>
+#if __has_include(<kutacc_gdn_sme.h>)
+#include <kutacc_gdn_sme.h>
+#define SGLANG_KUTACC_GDN_TILES
+#endif
 
 namespace {
 
@@ -485,6 +489,15 @@ extern "C" __attribute__((visibility("default"))) int qwen36_gdn_verify_with_wor
                              1.0f / std::sqrt(static_cast<float>(key_dim))};
 
     int mode = gdn_verify_parallel_mode();
+    // Qwen4 TP16 has two local value heads. Keep the entire four-step
+    // checkpoint chain on a single worker per request.
+    static const bool qwen4 = [] {
+        const char *value = std::getenv("SGLANG_KUNPENG_QWEN4");
+        return value && value[0] == '1' && value[1] == 0;
+    }();
+    if (qwen4 && steps == 4 && q_heads == 1 && v_heads == 2 && batch_size <= 8) {
+        mode = batch_size > 1 ? 1 : 0;
+    }
     // Two requests sharing a checkpoint slot would have two workers writing the
     // same block. The graph dispatch rejects that, the eager path does not, so
     // keep the legacy serial order there instead of racing.
@@ -669,7 +682,7 @@ int qwen36_gdn_prefill_parallel_track_impl(
     const int64_t groups = v_heads / q_heads;
     const float scale = 1.0f / std::sqrt(static_cast<float>(key_dim));
     const bool use_sme16 = total_tokens > 32 && total_tokens <= 4096 && q_heads == 1 &&
-                           v_heads == 3 && key_dim == 128 && value_dim == 128 &&
+                           (v_heads == 2 || v_heads == 3) && key_dim == 128 && value_dim == 128 &&
                            column_grain == 32 && gdn_sme_vl512();
     if (use_sme16)
         column_grain = 16; // same total ABI scratch; independent value columns
@@ -769,7 +782,7 @@ int qwen36_gdn_prefill_parallel_track_impl(
                                          v_heads, value_dim, qh, vh, first, track, common, decays, c2);
                 continue;
             }
-            if (total_tokens > 32 && total_tokens <= 4096 && q_heads == 1 && v_heads == 3 &&
+            if (total_tokens > 32 && total_tokens <= 4096 && q_heads == 1 && (v_heads == 2 || v_heads == 3) &&
                 key_dim == 128 && value_dim == 128 && column_grain == 32 && width == 32 &&
                 svcntw() == 16) {
                 gdn_prefill_columns32_register(q, k, v, g, beta, head_state, output, qs, ks,

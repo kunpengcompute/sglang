@@ -15,6 +15,7 @@
  */
 
 #include <ATen/Tensor.h>
+#include "cpu_kunpeng/qwen4/moe_capacity.h"
 
 #include "register_graph_kernels.h"
 
@@ -32,6 +33,19 @@ void igemm_fusedmoe_gateup_graph(at::Tensor act, at::Tensor scale,
 {
     int64_t num_local_experts = experts_offset.size(0) - 1;
     int64_t recv_tokens = experts_offset.data_ptr<int32_t>()[num_local_experts];
+
+    if (token_ids.dim() == 1 && qwen4::use_live_prefix(experts_offset, recv_tokens, token_ids.size(0)) &&
+        experts_w13.dim() == 3 && experts_w13.size(0) == num_local_experts &&
+        act.dim() == 2 && act.size(0) > 0 && act.size(1) == experts_w13.size(2) &&
+        scale.dim() >= 1 && scale.size(0) == act.size(0) &&
+        token_ids.size(0) == act.size(0) * 8 &&
+        moe_gateup.dim() == 2 && moe_gateup.size(0) == token_ids.size(0) &&
+        moe_gateup.size(1) == experts_w13.size(1)) {
+        // Input row ids index the original act/scale, even when live < M.
+        igemm_fusedmoe_gateup_kunpeng(act, scale, experts_w13, experts_w13_scale, token_ids,
+                                    experts_offset, moe_gateup, tmpx, tmpy, tmp_scales);
+        return;
+    }
 
     igemm_fusedmoe_gateup_kunpeng(
         act.slice(0, 0, recv_tokens),

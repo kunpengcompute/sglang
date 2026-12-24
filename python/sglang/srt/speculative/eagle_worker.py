@@ -125,7 +125,6 @@ def gather_index_cpu(logits_output, accepted_indices):
     if accepted_indices is None:
         return True
     indices = accepted_indices
-    indices = accepted_indices
     if indices.numel() == 0:
         # Empty gather: keep the empty shapes identical to aten::index.
         logits_output.next_token_logits = logits_output.next_token_logits[indices]
@@ -191,6 +190,27 @@ def _organize_draft_results_topk1_chain(parents_list, token_list):
         draft_tokens.shape[0], draft_tokens.shape[1], draft_tokens.device
     )
     return parent_list, top_scores_index, draft_tokens
+
+
+@contextmanager
+def speculative_draft_state_context(model, req_pool_indices, enabled=True):
+    """Keep temporary draft-chain state separate from accepted-token replay.
+
+    Models with recurrent/index-compression state can opt in. Their chain
+    writes are discarded even on success: draft-extend subsequently rebuilds
+    the accepted rows using the Target hidden states. Other models retain
+    their existing behavior.
+    """
+    begin = getattr(model, "begin_speculative_draft_chain", None)
+    if not enabled or begin is None:
+        yield
+        return
+    end = model.end_speculative_draft_chain
+    begin(req_pool_indices)
+    try:
+        yield
+    finally:
+        end(req_pool_indices)
 
 
 class EAGLEWorker(TpModelWorker):
@@ -782,6 +802,10 @@ class EAGLEWorker(TpModelWorker):
                 spec_info.verified_id.to(torch.int64)
             )
 
+        append = getattr(self, "_append_draft_tail", None)
+        if append is not None and append(batch, spec_info):
+            return
+
         # Allocate cache locations
         # Layout of the out_cache_loc
         # [       topk 0         ] [       topk 1         ]
@@ -985,23 +1009,28 @@ class EAGLEWorker(TpModelWorker):
         can_cuda_graph = self.cuda_graph_runner and self.cuda_graph_runner.can_run(
             forward_batch
         )
-        if can_cuda_graph:
-            parent_list, top_scores_index, draft_tokens = self.cuda_graph_runner.replay(
-                forward_batch
-            )
-        else:
-            forward_batch.can_run_dp_cuda_graph = False
-            if (
-                not forward_batch.forward_mode.is_idle()
-                and self.speculative_num_steps > 1
-            ):
-                # Skip attention backend init for idle mode or 1-step draft
-                self.draft_attn_backend.init_forward_metadata(forward_batch)
-            # Run forward steps
-            with _sched_span("draft_fwd"):
-                parent_list, top_scores_index, draft_tokens = self.draft_forward(
+        build_tree = self._tree_builder(batch, can_cuda_graph)
+        with speculative_draft_state_context(
+            self.draft_model_runner.model, forward_batch.req_pool_indices,
+            enabled=not batch.forward_mode.is_idle() and self.speculative_num_steps > 1,
+        ):
+            if can_cuda_graph:
+                parent_list, top_scores_index, draft_tokens = self.cuda_graph_runner.replay(
                     forward_batch
                 )
+            else:
+                forward_batch.can_run_dp_cuda_graph = False
+                if (
+                    not forward_batch.forward_mode.is_idle()
+                    and self.speculative_num_steps > 1
+                ):
+                    # Skip attention backend init for idle mode or 1-step draft
+                    self.draft_attn_backend.init_forward_metadata(forward_batch)
+                # Run forward steps
+                with _sched_span("draft_fwd"):
+                    parent_list, top_scores_index, draft_tokens = self._draft_steps(
+                        forward_batch, batch, build_tree
+                    )
 
         if batch.forward_mode.is_idle():
             return EagleVerifyInput.create_idle_input(
@@ -1019,7 +1048,7 @@ class EAGLEWorker(TpModelWorker):
                 retrieve_next_token,
                 retrieve_next_sibling,
                 draft_tokens,
-            ) = build_tree_kernel_efficient(
+            ) = build_tree(
             spec_info.verified_id,
             parent_list,
             top_scores_index,
@@ -1047,7 +1076,16 @@ class EAGLEWorker(TpModelWorker):
             seq_lens_cpu=forward_batch.seq_lens_cpu,
         )
 
+    def _tree_builder(self, batch, can_cuda_graph):
+        return build_tree_kernel_efficient
+
+    def _draft_steps(self, forward_batch, batch, build_tree):
+        return self.draft_forward(forward_batch)
+
     def draft_forward(self, forward_batch: ForwardBatch):
+        return self._run_draft_steps(forward_batch, None)
+
+    def _run_draft_steps(self, forward_batch: ForwardBatch, chain):
         # Parse args
         spec_info = forward_batch.spec_info
         assert isinstance(spec_info, EagleDraftInput)
@@ -1089,9 +1127,15 @@ class EAGLEWorker(TpModelWorker):
         # Forward multiple steps
         scores = None
         topk1 = _is_cpu_920f and self.topk == 1
+        prepare_step = getattr(
+            self.draft_model_runner.model, "prepare_speculative_draft_step", None
+        )
         for i in range(self.speculative_num_steps):
             with _sched_span("draft_select"):
-                if topk1:
+                if chain is not None:
+                    input_ids = topk_index.view(-1)
+                    token_list.append(topk_index)
+                elif topk1:
                     # Inline topk==1 simplification: repeat_interleave(1),
                     # fast_topk, torch.gather and the hidden-states index are all
                     # identity under a single candidate, so they are elided.
@@ -1120,9 +1164,10 @@ class EAGLEWorker(TpModelWorker):
                     input_ids, hidden_states, scores, tree_info = select_top_k_tokens(
                         i, topk_p, topk_index, hidden_states, scores, self.topk
                     )
-                score_list.append(tree_info[0])
-                token_list.append(tree_info[1])
-                parents_list.append(tree_info[2])
+                if chain is None:
+                    score_list.append(tree_info[0])
+                    token_list.append(tree_info[1])
+                    parents_list.append(tree_info[2])
 
                 # We don't need to run the last forward. we get 1 token from draft prefill and (#spec steps - 1) tokens here
                 if i == self.speculative_num_steps - 1:
@@ -1157,6 +1202,11 @@ class EAGLEWorker(TpModelWorker):
                 self.draft_attn_backend.prepare_step_metadata(i, forward_batch)
 
             # Run forward
+            if prepare_step is not None:
+                prepare_step(forward_batch, i)
+            if chain is not None:
+                topk_index, hidden_states = chain.step(forward_batch, i)
+                continue
             with _sched_span("draft_step_fwd"):
                 logits_output = self.draft_model_runner.forward(
                     forward_batch, skip_attn_backend_init=True
@@ -1185,6 +1235,8 @@ class EAGLEWorker(TpModelWorker):
                 forward_batch.spec_info.dsa_topk_indices = None
             forward_batch.reuse_dsa_topk_indices = False
 
+        if chain is not None:
+            return chain.finish(token_list)
         if topk1 and self.speculative_num_steps == 1:
             # 1-step + topk==1: score_list/token_list/parents_list are
             # single-element. torch.topk of a length-1 row, sort of a single
@@ -1243,6 +1295,9 @@ class EAGLEWorker(TpModelWorker):
                     capabilities.require("mtp")
                     spec_info._kunpeng_attached_qwen_greedy = True
             seq_lens_pre_verify = batch.seq_lens.clone()
+        prepare = getattr(self, "_prepare_verify", None)
+        if prepare is not None:
+            prepare(batch, spec_info, target_runner)
         with _sched_span("verify_prep"):
             spec_info.prepare_for_verify(batch, self.page_size)
         with _sched_span("verify_mid"):
@@ -1394,6 +1449,12 @@ class EAGLEWorker(TpModelWorker):
                 res.accepted_indices[cumulative_accepted_lengths - 1]
                 - accepted_indices_offset
             )
+        elif (getattr(res.draft_input, "owns_accepted_counts", False)
+              and spec_info.topk == 1 and res.accepted_indices is None
+              and res.draft_input.num_accepted_drafts.numel() == len(res.num_accepted_drafts_per_req_cpu)):
+            accepted_steps = res.draft_input.num_accepted_drafts
+            if batch.mamba_track_indices is not None:
+                accepted_steps = accepted_steps.to(torch.int64)
         else:
             accepted_steps = torch.tensor(
                 res.num_accepted_drafts_per_req_cpu,
@@ -1462,12 +1523,23 @@ class EAGLEWorker(TpModelWorker):
         else:
             mamba_steps_to_track = None
 
+        commit_state = getattr(self, "_commit_verified", None)
+        if commit_state and commit_state(batch, spec_info, accepted_steps, mamba_steps_to_track):
+            return
+        if getattr(res.draft_input, "owns_accepted_counts", False):
+            accepted_steps = accepted_steps.to(torch.int64)
         self.target_worker.model_runner.attn_backend.update_mamba_state_after_mtp_verify(
             accepted_steps=accepted_steps,
             mamba_track_indices=batch.mamba_track_indices,
             mamba_steps_to_track=mamba_steps_to_track,
             model=self.target_worker.model_runner.model,
         )
+
+        commit = getattr(
+            self.target_worker.model_runner.model, "commit_speculative_states", None
+        )
+        if commit is not None:
+            commit(batch.req_pool_indices, accepted_steps)
 
     def forward_draft_extend(
         self,
@@ -1491,6 +1563,9 @@ class EAGLEWorker(TpModelWorker):
             num_tokens_per_req=1,
             num_tokens_for_logprob_per_req=1,
         )
+        prepare = getattr(self, "_prepare_draft_input", None)
+        if prepare is not None:
+            prepare(batch, hidden_states)
         batch.return_hidden_states = False
         apply_eagle_prefill_input_rotation(batch, next_token_ids)
         capture_mode = (
@@ -1545,14 +1620,30 @@ class EAGLEWorker(TpModelWorker):
             self.capture_for_decode(logits_output, forward_batch.spec_info)
 
     def forward_draft_extend_after_decode(self, batch: ScheduleBatch):
+        loc = getattr(batch.spec_info, "unfinished_cache_loc", None)
+        if loc is None:
+            return self._forward_draft_extend_after_decode(batch)
+        if loc.numel() != batch.spec_info.verified_id.numel():
+            raise ValueError("Draft token and cache slot counts must agree")
+        original = batch.out_cache_loc
+        batch.out_cache_loc = loc
+        try:
+            return self._forward_draft_extend_after_decode(batch)
+        finally:
+            batch.out_cache_loc = original
+
+    def _forward_draft_extend_after_decode(self, batch: ScheduleBatch):
         assert isinstance(batch.spec_info, EagleDraftInput)
         with _sched_span("draft_extend_backup"):
             # Backup fields that will be modified in-place
             seq_lens_backup = batch.seq_lens.clone()
             seq_lens_cpu_backup = batch.seq_lens_cpu.clone()
             req_pool_indices_backup = batch.req_pool_indices
-            num_accepted_drafts_backup = batch.spec_info.num_accepted_drafts.clone()
-            num_accepted_tokens_backup = batch.spec_info.num_accepted_tokens.clone()
+            num_accepted_drafts_backup = batch.spec_info.num_accepted_drafts
+            num_accepted_tokens_backup = batch.spec_info.num_accepted_tokens
+            if not getattr(batch.spec_info, "owns_accepted_counts", False):
+                num_accepted_drafts_backup = num_accepted_drafts_backup.clone()
+                num_accepted_tokens_backup = num_accepted_tokens_backup.clone()
             return_logprob_backup = batch.return_logprob
 
         input_is_idle = batch.forward_mode.is_idle()
@@ -1631,10 +1722,9 @@ class EAGLEWorker(TpModelWorker):
                 forward_batch.spec_info.hidden_states = logits_output.hidden_states
             else:
                 forward_batch.can_run_dp_cuda_graph = False
+                capture_args = ()
                 if _is_cpu_920f:
-                    logits_output = self.draft_model_runner.forward(
-                        forward_batch, skip_attn_backend_init=False
-                    ).logits_output
+                    logits_output, capture_args = self._extend_cpu(forward_batch)
                 else:
                     if not forward_batch.forward_mode.is_idle():
                         attn_backend = (
@@ -1647,7 +1737,7 @@ class EAGLEWorker(TpModelWorker):
                         forward_batch, skip_attn_backend_init=True
                     ).logits_output
                 with _sched_span("draft_extend_capture"):
-                    self.capture_for_decode(logits_output, forward_batch.spec_info)
+                    self.capture_for_decode(logits_output, forward_batch.spec_info, *capture_args)
 
         if _seed_capture:
             # Extract the seed: the LAST live row of each (bs, nv) block
@@ -1699,6 +1789,10 @@ class EAGLEWorker(TpModelWorker):
             return topk_p, topk_index
         probs = torch.softmax(logits, dim=-1)
         return fast_topk(probs, self.topk, dim=-1)
+
+    def _extend_cpu(self, forward_batch):
+        output = self.draft_model_runner.forward(forward_batch, skip_attn_backend_init=False)
+        return output.logits_output, ()
 
     def capture_for_decode(
         self, logits_output: LogitsProcessorOutput, draft_input: EagleDraftInput

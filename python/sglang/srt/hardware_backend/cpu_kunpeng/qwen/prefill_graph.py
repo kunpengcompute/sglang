@@ -4,12 +4,14 @@ Capacity is separate from live lengths. Request/state indices and prefix
 contents are graph inputs; only the actual token shape selects a cached graph.
 """
 
+from sglang.srt.hardware_backend.cpu_kunpeng.q4_native import native_path
 import ctypes
 from functools import lru_cache
 import os
 
 import torch
 from sgl_kernel import common_ops
+from sglang.srt.hardware_backend.cpu_kunpeng.q4_native import load_library, register_dispatch
 from sglang.srt.graph import is_capturing, ops, register_op
 from . import image_prefill_graph_enabled
 from .capabilities import get_capabilities
@@ -132,8 +134,9 @@ def register():
         assert gdn_supported(q, k, v) and grain == 32
         sequences = qsl.numel() - 1
         assert qsl.ndim == 1 and sequences > 0 and qsl.dtype == torch.int32
-        assert tuple(state.shape) == (sequences, 3, 128, 128)
-        assert g.numel() == beta.numel() == q.shape[1] * 3
+        value_heads = v.shape[2]
+        assert tuple(state.shape) == (sequences, value_heads, 128, 128)
+        assert g.numel() == beta.numel() == q.shape[1] * value_heads
         assert workspace.ndim == 1 and workspace.dtype == torch.float32
         assert workspace.numel() >= gdn_workspace_numel(q.shape[1], sequences)
         return [(tuple(v.shape), v.dtype)]
@@ -151,8 +154,9 @@ def register():
         assert gdn_supported(q, k, v) and grain == 32
         sequences = qsl.numel() - 1
         assert qsl.ndim == 1 and sequences > 0 and qsl.dtype == torch.int32
-        assert tuple(state.shape) == (sequences, 3, 128, 128)
-        assert g.numel() == beta.numel() == q.shape[1] * 3
+        value_heads = v.shape[2]
+        assert tuple(state.shape) == (sequences, value_heads, 128, 128)
+        assert g.numel() == beta.numel() == q.shape[1] * value_heads
         assert workspace.ndim == 1 and workspace.dtype == torch.float32
         # Tracking always runs the parallel recurrence, whatever the token count.
         assert workspace.numel() >= 2 * q.shape[1] + sequences * 1152
@@ -169,7 +173,7 @@ def register():
             and conv_start.numel() == track_tokens.numel() == rows
             and track_states.shape[0] == rows
             and track_offsets.numel() == sequences + 1
-            and tuple(track_states.shape[1:]) == (3, 128, 128)
+            and tuple(track_states.shape[1:]) == (value_heads, 128, 128)
             and track_states.dtype == torch.float32
             and all(
                 t.dtype == torch.int32 and t.ndim == 1
@@ -269,7 +273,7 @@ def gdn_supported(q, k, v):
         and tokens_supported(q.shape[1])
         and v.shape[1] == q.shape[1]
         and tuple(q.shape[2:]) == (1, 128)
-        and tuple(v.shape[2:]) == (3, 128)
+        and tuple(v.shape[2:]) in ((2, 128), (3, 128))
         and all(t.device.type == "cpu" and t.dtype == torch.bfloat16 for t in (q, k, v))
     )
 
@@ -442,6 +446,35 @@ def _conv_window_view_supported(windows):
     )
 
 
+@lru_cache(None)
+def _q4_window_library(path):
+    lib = load_library(path)
+    register_dispatch("q4_window", lib.q4_window_dispatch)
+    register_op("q4_window", lambda x, history, w: [((x.shape[1], x.shape[0]), x.dtype)])
+    return lib
+
+
+def _q4_window(x, weight, prefix, fixed):
+    path = native_path()
+    channels, count = x.shape
+    if not (path and is_capturing() and 128 < count <= 4096
+            and channels > 0 and x.stride(0) == 1 and x.stride(1) >= channels
+            and prefix.shape == (1, channels, 3)
+            and x.device.type == prefix.device.type == weight.device.type == "cpu"
+            and x.dtype == prefix.dtype == torch.bfloat16
+            and weight.shape == (channels, 4) and weight.is_contiguous()
+            and weight.dtype in (torch.bfloat16, torch.float32)):
+        return None
+
+    from .backend import contiguous, cast
+
+    w = fixed if fixed is not None and fixed.shape == weight.shape else cast(weight, torch.float32)
+    if w.device.type != "cpu" or w.dtype != torch.float32 or not w.is_contiguous():
+        return None
+    _q4_window_library(path)
+    return ops.q4_window(x, contiguous(prefix), w)
+
+
 def conv_c1(x, weight, bias, activation, state, has_initial_state, indices):
     """Same F32 windows/sum -> BF16 -> SiLU contract as conv_prefill."""
     assert bias is None and activation in ("silu", "swish")
@@ -453,7 +486,18 @@ def conv_c1(x, weight, bias, activation, state, has_initial_state, indices):
     prefix = ops.tensor_where(
         has_initial_state.view(1, 1, 1), selected, zeros_like(selected)
     )
-    joined = ops.cat_kunpeng(prefix, x.unsqueeze(0), -1)
+    from . import q4_gdn_active
+    fused = q4_gdn_active.get() and x.dtype==prefix.dtype==torch.bfloat16
+    if fused and width == 4:
+        value = _q4_window(x, weight, prefix, getattr(q4_gdn_active.get(), "q4_conv_f32", None))
+        if value is not None:
+            # conv_c1 is already restricted to a complete unpadded sequence.
+            # Only the last three original, unactivated rows enter conv state.
+            tail = contiguous(x[:, -3:].unsqueeze(0))
+            scatter(state, indices, tail)
+            return ops.qwen4_silu(value, 1.0).transpose(0, 1)
+    joined = (ops.qwen4_join(contiguous(prefix), x) if fused
+              else ops.cat_kunpeng(prefix, x.unsqueeze(0), -1))
     # Equivalent to unfold(-1,width,1); as_strided is an existing registered
     # metadata view, so no generic capture alias whitelist change is required.
     windows = joined.as_strided(
@@ -467,7 +511,9 @@ def conv_c1(x, weight, bias, activation, state, has_initial_state, indices):
         and weight.is_contiguous()
     ):
         register()
-        native_weight = cast(weight, torch.float32).view(1, channels, 1, width)
+        fixed=getattr(q4_gdn_active.get(),"q4_conv_f32",None)
+        native_weight = (fixed if fixed is not None and fixed.shape==weight.shape
+                         else cast(weight, torch.float32)).view(1, channels, 1, width)
         if width != 4:
             raise ValueError("Explicit conv window reduction requires width=4")
         value = ops.qwen_conv_window_reduce(
@@ -479,6 +525,9 @@ def conv_c1(x, weight, bias, activation, state, has_initial_state, indices):
         )
     else:
         raise ValueError("Conv prefill geometry has no explicit graph operation")
+    if fused:
+        scatter(state, indices, joined[:, :, -(width - 1) :])
+        return ops.qwen4_silu(cast(value,x.dtype),1.0).view(channels,count)
     value = ops.tensor_unary(cast(value, x.dtype), 5)
     scatter(state, indices, joined[:, :, -(width - 1) :])
     # Preserve empty_like(x)'s strides, as in the existing portable path.
@@ -575,12 +624,23 @@ class GraphResources:
 
         self.runner = model_runner
         self.single = single_decode_priority()
-        self.small_hbw = os.environ.get("SGLANG_KUNPENG_QWEN_PREFILL_SMALL_WORKSPACE_HBM") == "1"
+        self.model_hbw = getattr(model_runner.model, "_kunpeng_graph_use_hbw", False)
+        make_buckets = getattr(model_runner.model, "create_draft_buckets", None)
+        self.draft_buckets = (
+            make_buckets(model_runner) if model_runner.is_draft_worker and make_buckets else None
+        )
+        self.small_hbw = os.environ.get(
+            "SGLANG_KUNPENG_QWEN_PREFILL_SMALL_WORKSPACE_HBW",
+            os.environ.get("SGLANG_KUNPENG_QWEN_PREFILL_SMALL_WORKSPACE_HBM", "0"),
+        ) == "1"
         self.cap_bytes = int(os.environ.get("SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB", "0")) * 2**20
         if self.cap_bytes < 0:
             raise ValueError("GRAPH_HBW_CAP_MIB must be nonnegative")
 
     def extend_hbw(self, fb, default):
+        if self.model_hbw:
+            # An explicit model may already own its prefill and hidden staging.
+            return True
         if self.single and self.runner.is_draft_worker and fb.forward_mode.name == "EXTEND":
             hidden = fb.spec_info.hidden_states
             staging = self._hidden_staging()[:hidden.shape[0]]
@@ -597,7 +657,7 @@ class GraphResources:
         )
 
     def prepare_capture(self):
-        if self.small_hbw:
+        if self.small_hbw and not self.model_hbw:
             # A hybrid backend already owns its workspace. For a dense model,
             # derive the local geometry instead of reserving a TP16-only shape.
             if getattr(self.runner.attn_backend, "workspace", None) is None:

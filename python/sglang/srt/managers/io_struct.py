@@ -19,6 +19,7 @@ processes (TokenizerManager, DetokenizerManager, Scheduler).
 from __future__ import annotations
 
 import copy
+import os
 import uuid
 from abc import ABC
 from array import array
@@ -132,12 +133,26 @@ MultimodalDataInputFormat = Union[
 ]
 
 
+# The /generate JSON endpoint can receive either one ID list or a batch.
+# Pydantic smart union attempts both lists, building an error per flat ID.
+# Keep the existing type unless explicitly enabled in a Qwen4 deployment.
+_InputIDs = Union[List[List[int]], List[int]]
+if (
+    os.getenv("SGLANG_KUNPENG_QWEN4") == "1"
+    and os.getenv("SGLANG_KUNPENG_QWEN4_FLAT_IDS") == "1"
+):
+    from typing import Annotated
+    from pydantic import Field
+
+    _InputIDs = Annotated[Union[List[int], List[List[int]]], Field(union_mode="left_to_right")]
+
+
 @dataclass
 class GenerateReqInput(BaseReq):
     # The input prompt. It can be a single prompt or a batch of prompts.
     text: Optional[Union[List[str], str]] = None
     # The token ids for text; one can specify either text or input_ids
-    input_ids: Optional[Union[List[List[int]], List[int]]] = None
+    input_ids: Optional[_InputIDs] = None
     # The embeddings for input_ids; one can specify either text or input_ids or input_embeds.
     input_embeds: Optional[Union[List[List[List[float]]], List[List[float]]]] = None
     # Embedding overrides to place at specific token positions.

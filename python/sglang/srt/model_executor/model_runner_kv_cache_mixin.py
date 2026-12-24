@@ -371,7 +371,11 @@ class ModelRunnerKVCacheMixin:
                         pre_alloc_size=pre_alloc_size,
                     )
             elif config := self.mambaish_config:
+                from sglang.srt.mem_cache.memory_pool import MambaPool
+                factory = getattr(self.model, "get_mamba_pool_type", None)
                 self.req_to_token_pool = HybridReqToTokenPool(
+                    mamba_pool_type=(factory(self.device, self.server_args.enable_mamba_extra_buffer())
+                                     if factory else MambaPool),
                     size=max_num_reqs,
                     mamba_size=self.server_args.max_mamba_cache_size,
                     mamba_spec_state_size=max_num_reqs,
@@ -409,6 +413,14 @@ class ModelRunnerKVCacheMixin:
 
         # Check out-of-tree platform (plugin system) first
         from sglang.srt.platforms import current_platform
+
+        # Hybrid target and MHA draft use the same storage contract. Leave
+        # external platforms and non-MHA pool selection to their own branches.
+        mha_factory, bind_index = None, None
+        if self.device == "cpu" and not self.use_mla_backend and not current_platform.is_out_of_tree():
+            factory = getattr(self.model, "get_mha_pool_factory", None)
+            if factory is not None:
+                mha_factory, bind_index = factory(self)
 
         if current_platform.is_out_of_tree() and not self.mambaish_config:
             if self.use_mla_backend and is_nsa_model:
@@ -721,6 +733,8 @@ class ModelRunnerKVCacheMixin:
                         "kv_lora_rank": self.model_config.kv_lora_rank,
                         "qk_rope_head_dim": self.model_config.qk_rope_head_dim,
                     }
+                if mha_factory is not None:
+                    extra_args["mha_pool_factory"] = mha_factory
                 self.token_to_kv_pool = HybridLinearKVPool(
                     page_size=self.page_size,
                     size=self.max_total_num_tokens,
@@ -775,7 +789,7 @@ class ModelRunnerKVCacheMixin:
                         ),
                     )
                 else:
-                    self.token_to_kv_pool = MHATokenToKVPool(
+                    self.token_to_kv_pool = (mha_factory or MHATokenToKVPool)(
                         self.max_total_num_tokens,
                         page_size=self.page_size,
                         dtype=self.kv_cache_dtype,
@@ -799,6 +813,9 @@ class ModelRunnerKVCacheMixin:
                             )
                         ),
                     )
+
+        if bind_index is not None:
+            bind_index()
 
         # Initialize token_to_kv_pool_allocator
         need_sort = self.server_args.disaggregation_mode in ("decode", "prefill")

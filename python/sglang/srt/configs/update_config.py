@@ -230,7 +230,17 @@ def adjust_config_with_unaligned_cpu_tp(
             and total_kv_heads == 4
             and head_dim == 256
         )
-        if use_qwen36_compact_heads:
+        use_qwen4_heads = (
+            os.environ.get("SGLANG_KUNPENG_QWEN", "0") == "1"
+            and getattr(model_config.hf_text_config, "model_type", "") == "qwen4_exp_text"
+            and model_config.num_attention_heads % tp_size == 0
+            and tp_size % total_kv_heads == 0
+        )
+        if use_qwen4_heads:
+            # Physical KV replicas do not multiply the logical query heads.
+            num_key_value_heads = tp_size
+            num_attention_heads = model_config.num_attention_heads
+        elif use_qwen36_compact_heads:
             # Four replicas of each real KV head. Its six real Q heads are
             # distributed 2/2/1/1, with two zero O-projection dummy slots.
             num_key_value_heads = 16

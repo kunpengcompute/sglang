@@ -239,7 +239,7 @@ void gdn(std::vector<at::Tensor> &t, int64_t grain) {
     const auto required =
         (m <= 32 ? 2 * hk + 3 * dv
                  : 2 * m * hk + sequences * hv * ((dv + grain - 1) / grain) * 3 * grain);
-    TORCH_CHECK(hk == 1 && hv == 3 && dk == 128 && dv == 128 &&
+    TORCH_CHECK(hk == 1 && (hv == 2 || hv == 3) && dk == 128 && dv == 128 &&
                     t[3].numel() == t[0].size(1) * hv && t[4].numel() == t[3].numel() &&
                     t[5].sizes() == at::IntArrayRef({sequences, hv, dk, dv}) && t[7].dim() == 1 &&
                     t[7].numel() >= required,
@@ -298,7 +298,7 @@ void gdn_multi_checkpoint(std::vector<at::Tensor> &t, int64_t grain) {
     // applies to short prefills as well.
     const auto required =
         2 * m * hk + sequences * hv * ((dv + grain - 1) / grain) * 3 * grain;
-    TORCH_CHECK(hk == 1 && hv == 3 && dk == 128 && dv == 128 &&
+    TORCH_CHECK(hk == 1 && (hv == 2 || hv == 3) && dk == 128 && dv == 128 &&
                     t[3].numel() == padded_tokens * hv &&
                     t[4].numel() == padded_tokens * hv &&
                     t[5].sizes() == at::IntArrayRef({sequences, hv, dk, dv}) && t[7].dim() == 1 &&

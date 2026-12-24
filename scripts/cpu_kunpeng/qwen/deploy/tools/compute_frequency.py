@@ -2,8 +2,8 @@
 """Plan, apply, and verify Qwen/KuPL compute-core remapping on Kunpeng 920F.
 
 The Qwen service uses 16 rank-local CPU NUMA domains.  Each domain has 38
-logical CPUs.  The steady-state compute set is one scheduler/caller CPU at
-local offset 17 plus 31 KuPL worker CPUs at offsets 1-15 and 21-36.
+logical CPUs.  The default team includes caller 17. Async Qwen4
+reserves CPU 16 for submission and adds worker 17 to the compute team.
 
 This tool does not change a CPU governor or force a clock.  It selects CPUs
 that stayed inside a requested frequency window and can move an already
@@ -24,13 +24,13 @@ from typing import Iterable
 
 RANK_COUNT = 16
 RANK_STRIDE = 38
-CALLER_OFFSET = 17
+ASYNC_LAUNCH = os.environ.get("KUTACC_ASYNC_LAUNCH") == "1"
+CALLER_OFFSET = 16 if ASYNC_LAUNCH and os.environ.get("SGLANG_KUNPENG_ASYNC_CALLER_CPU") == "16" else 17
+EXTRA_WORKER = 17 if CALLER_OFFSET == 16 else 16
 HELPER_OFFSET = 18
 CONTROL_OFFSET = 0
-PREFERRED_WORKER_OFFSETS = tuple(range(1, 16)) + tuple(range(21, 37))
-# Offsets 0, 18 and 20 host control, HTTP/helper and Mooncake/background
-# threads. Prefer 16 first, then spare cores 37 and 19 in the same NUMA.
-REPLACEMENT_OFFSETS = (16, 37, 19)
+PREFERRED_WORKER_OFFSETS = tuple(range(1, 16)) + ((EXTRA_WORKER,) if ASYNC_LAUNCH else ()) + tuple(range(21, 37))
+REPLACEMENT_OFFSETS = (37, 19) if ASYNC_LAUNCH else (16, 37, 19)
 DEFAULT_LOW_KHZ = 1_980_000
 DEFAULT_HIGH_KHZ = 2_020_000
 
@@ -171,7 +171,7 @@ def make_plan(rows: dict[int, dict], source: dict, low_khz: int, high_khz: int) 
             for source_cpu, target_cpu in zip(bad_workers, available_spares)
         ]
         selected_workers = sorted(good_workers + available_spares[: len(bad_workers)])
-        compute = sorted([caller] + selected_workers)
+        compute = sorted(selected_workers if ASYNC_LAUNCH else [caller] + selected_workers)
         ranks[str(rank)] = {
             "rank": rank,
             "numa_node": rank,

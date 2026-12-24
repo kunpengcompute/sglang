@@ -851,6 +851,9 @@ class Scheduler(
         # create_worker() sees the original pp_size and correctly returns
         # PPNextNWorker under PP (rather than falling through to EAGLEWorker).
         DraftWorkerClass = self.spec_algorithm.create_worker(self.server_args)
+        specialize = getattr(self.tp_worker.model_runner.model, "specialize_spec_worker", None)
+        if specialize is not None:
+            DraftWorkerClass = specialize(DraftWorkerClass)
 
         if self.ps.pp_size > 1:
             # The draft worker is a local, single-layer model that is not part of
@@ -1247,7 +1250,14 @@ class Scheduler(
             elif self.is_hybrid_ssm:
                 from sglang.srt.mem_cache.mamba_radix_cache import MambaRadixCache
 
-                self.tree_cache = MambaRadixCache(params)
+                runner = self.tp_worker.model_runner
+                factory = getattr(runner.model, "create_mamba_radix_cache", None)
+                if factory is None:
+                    self.tree_cache = MambaRadixCache(params)
+                else:
+                    self.tree_cache = factory(
+                        params, server_args, self.tp_cpu_group, runner.tp_rank, self.draft_worker
+                    )
             elif server_args.enable_lmcache:
                 from sglang.srt.mem_cache.storage.lmcache.lmc_radix_cache import (
                     LMCRadixCache,
@@ -1443,6 +1453,16 @@ class Scheduler(
             and self.server_args.pp_size == 1
             and self.server_args.disaggregation_mode == "null"
         )
+        self.interleave_chunks = 0
+        self._consecutive_prefills = 0
+        self._decode_credit = 0
+        if (_is_cpu_920f and os.getenv("SGLANG_KUNPENG_QWEN_INTERLEAVE_CHUNKS")
+                and self.server_args.pp_size == 1
+                and self.server_args.disaggregation_mode == "null"):
+            interval = int(os.getenv("SGLANG_KUNPENG_QWEN_INTERLEAVE_CHUNKS", "0"))
+            if interval < 0 or (interval and (self.interleave_first_decode or self.enable_overlap)):
+                raise ValueError("Chunk interleave needs a nonnegative interval, no overlap and FIRST_DECODE=0")
+            self.interleave_chunks = interval
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None
             and self.server_args.enable_mixed_chunk
@@ -1904,6 +1924,13 @@ class Scheduler(
     @DynamicGradMode()
     def event_loop_normal(self):
         """A normal scheduler loop."""
+        _idle_gc = None
+        if _is_cpu_920f:
+            model = self.tp_worker.model_runner.model
+            init_receiver = getattr(model, "init_local_receiver", None)
+            if init_receiver is not None:
+                self.request_receiver, _idle_gc = init_receiver(self)
+
         while True:
             # Receive requests
             recv_reqs = self.request_receiver.recv_requests()
@@ -1917,6 +1944,8 @@ class Scheduler(
 
             # Launch the current batch
             if batch:
+                if _idle_gc is not None:
+                    _idle_gc.busy()
                 if _is_cpu_920f and _enable_kunpeng_profile:
                     KunpengProfiler.enabled = True
                 result = self.run_batch(batch)
@@ -1926,6 +1955,8 @@ class Scheduler(
                     KunpengProfiler.enabled = False
                 # When the server is idle, do self-check and re-init some states.
                 self.on_idle()
+                if _idle_gc is not None:
+                    _idle_gc.idle(self)
 
             # Update last_batch
             self.last_batch = batch
@@ -2810,6 +2841,14 @@ class Scheduler(
         if self.dllm_config is not None:
             new_batch = self.get_new_batch_dllm()
         elif (
+            self.interleave_chunks
+            and (self._consecutive_prefills >= self.interleave_chunks or self._decode_credit)
+            and not self.running_batch.is_empty()
+            and not self.running_batch.is_prefill_only
+        ):
+            # Decide before the prefill adder reserves any request or KV slots.
+            new_batch = None
+        elif (
             self.interleave_first_decode
             and self.last_batch is not None
             and self.last_batch.forward_mode.is_extend()
@@ -2858,6 +2897,20 @@ class Scheduler(
 
         # Handle ngram embedding
         ret = self._maybe_prepare_ngram_embedding(ret)
+        if self.interleave_chunks:
+            if ret is not None and ret.forward_mode.is_extend():
+                interval = self.interleave_chunks
+                self._consecutive_prefills = min(self._consecutive_prefills + 1, interval)
+                self._decode_credit = 0
+                credit = getattr(self.tree_cache, "decode_credit", None)
+                if credit and self.chunked_req is None:
+                    self._decode_credit = credit(ret, self.chunked_prefill_size, interval)
+                    if self._decode_credit:
+                        self._consecutive_prefills = interval
+            else:
+                self._consecutive_prefills = 0
+                self._decode_credit = (max(0, self._decode_credit - 1)
+                                          if ret is not None else 0)
 
         if ret:
             set_schedule_time_batch(ret)
@@ -2985,6 +3038,9 @@ class Scheduler(
             # The enqueue-time prefetch is one-shot and can be lost under a burst.
             self._retry_prefetch_waiting_head()
         for req in self.waiting_queue:
+            # An aligned snapshot captures one request per extend, even for short cached tails.
+            if adder.can_run_list and getattr(self.tree_cache, "requires_aligned_chunk_snapshots", False):
+                break
             if self.enable_lora and req.lora_id not in running_loras:
                 if self.enable_lora_overlap_loading:
                     # For overlapping loading of LoRA weights with computation, we will load each adapter one at a time,
@@ -3875,7 +3931,6 @@ class Scheduler(
         }
         ret["effective_max_running_requests_per_dp"] = self.max_running_requests
 
-        # Existing control endpoint is called between batches, outside timing.
         runner = self.tp_worker.model_runner.graph_runner
         if hasattr(runner, "graph_coverage_snapshot"):
             ret["kunpeng_graph_coverage"] = runner.graph_coverage_snapshot()
@@ -4485,9 +4540,10 @@ def configure_scheduler_process(
             # TODO (kunpeng): hard code here, should use a more elegant way.
             if envs.KUTACC_ASYNC_LAUNCH.get():
                 p.cpu_affinity(
-                    list(range(tp_rank_in_node * 38, tp_rank_in_node * 38 + 17))
+                    list(range(tp_rank_in_node * 38, tp_rank_in_node * 38 + 16))
+                    + [tp_rank_in_node * 38 + (17 if os.getenv("SGLANG_KUNPENG_ASYNC_CALLER_CPU") == "16" else 16)]
                     + list(range(tp_rank_in_node * 38 + 21, tp_rank_in_node * 38 + 37))
-                )  # 0~16, 21~36
+                )  # CPU 17 is the default submitter.
             else:
                 p.cpu_affinity(
                     list(range(tp_rank_in_node * 38, tp_rank_in_node * 38 + 16))
@@ -4611,7 +4667,8 @@ def run_scheduler_process(
                 # Only affects threads that still hold the inherited process mask
                 # (i.e. were not explicitly pinned by kupl/disagg/zmq).
                 if envs.KUTACC_ASYNC_LAUNCH.get():
-                    inherited_mask = set(range(base_cpu, base_cpu + 17)) | set(
+                    extra = 17 if os.getenv("SGLANG_KUNPENG_ASYNC_CALLER_CPU") == "16" else 16
+                    inherited_mask = set(range(base_cpu, base_cpu + 16)) | {base_cpu + extra} | set(
                         range(base_cpu + 21, base_cpu + 37)
                     )
                 else:
@@ -4685,7 +4742,8 @@ def run_scheduler_process(
                 )
 
                 # TODO (kunpeng): hard code here, should use a more elegant way.
-                p.cpu_affinity({base_cpu + 17})
+                submit_on_16 = envs.KUTACC_ASYNC_LAUNCH.get() and os.getenv("SGLANG_KUNPENG_ASYNC_CALLER_CPU") == "16"
+                p.cpu_affinity({base_cpu + (16 if submit_on_16 else 17)})
 
         # Run the event loop (blocks until shutdown)
         scheduler.run_event_loop()

@@ -109,7 +109,7 @@ def import_model_classes(package_name: str, strict: bool = False):
                 )
                 and not name.endswith(".qwen3")
                 and not (
-                    name.endswith((".qwen3_5", ".qwen3_5_mtp"))
+                    name.endswith((".qwen3_5", ".qwen3_5_mtp", ".qwen4_exp", ".qwen4_exp_mtp"))
                     and os.environ.get("SGLANG_KUNPENG_QWEN") == "1"
                 )
             ):

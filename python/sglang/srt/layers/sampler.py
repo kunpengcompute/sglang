@@ -1,4 +1,7 @@
 import logging
+import os
+import threading
+
 from typing import Callable, Dict, List, Optional, Tuple
 
 import torch
@@ -15,6 +18,7 @@ from sglang.srt.layers.utils.hash import murmur_hash32
 from sglang.srt.layers.utils.logprob import get_token_ids_logprobs, get_top_logprobs
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.sampling_params import TOP_K_ALL
+
 from sglang.srt.server_args import get_global_server_args
 from sglang.srt.utils.common import (
     crash_on_warnings,
@@ -39,6 +43,7 @@ if is_npu():
     import torch_npu
 _is_cpu_920f = is_cpu_920f()
 logger = logging.getLogger(__name__)
+_qwen4_scratch = threading.local() if os.getenv("SGLANG_KUNPENG_QWEN4") == "1" else None
 
 SYNC_TOKEN_IDS_ACROSS_TP = get_bool_env_var("SYNC_TOKEN_IDS_ACROSS_TP")
 SGLANG_RETURN_ORIGINAL_LOGPROB = get_bool_env_var("SGLANG_RETURN_ORIGINAL_LOGPROB")
@@ -123,9 +128,14 @@ class Sampler(nn.Module):
                 batch_next_token_ids = torch.empty(
                     height, dtype=torch.int64, device=logits.device
                 )
-                token_probs = torch.empty(
-                    height, dtype=torch.float32, device=logits.device
-                )
+                # Scores are scratch only. Never reuse the returned token IDs.
+                if (_qwen4_scratch is not None and not return_logprob
+                        and logits.device.type == "cpu" and height <= 128):
+                    if not hasattr(_qwen4_scratch, "scores"):
+                        _qwen4_scratch.scores = torch.empty(128, dtype=torch.float32, device="cpu")
+                    token_probs = _qwen4_scratch.scores[:height]
+                else:
+                    token_probs = torch.empty(height, dtype=torch.float32, device=logits.device)
                 torch.ops.sgl_kernel.argmax_kunpeng(
                     logits, batch_next_token_ids, token_probs, height, width
                 )
