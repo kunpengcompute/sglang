@@ -5,7 +5,9 @@ weight prepared once uses the same N/K packing for prefill, verify and Draft;
 there is no separate Qwen4 GEMM executor or shape-dependent weight cache.
 """
 
+from sglang.srt.hardware_backend.cpu_kunpeng.q4_native import native_path
 import torch
+from sglang.srt.hardware_backend.cpu_kunpeng.q4_native import load_library, register_dispatch
 from sglang.srt.graph import ops, register_op
 
 
@@ -56,6 +58,37 @@ def prepare_dense(module):
     module._qwen4_dense_pack_plan = plan
 
 
+from functools import lru_cache
+
+
+@lru_cache(None)
+def _q4_gout_library(path):
+    lib = load_library(path)
+    register_dispatch("q4_gout", lib.q4_gout_dispatch)
+    register_op("q4_gout", lambda x, *args: [((x.shape[0], 2048), x.dtype, 64)])
+    return lib
+
+
+def _gdn_output(x, module, plan):
+    import os
+    from ..qwen import q4_gdn_verify
+    from sglang.srt.graph import is_capturing
+
+    path = native_path()
+    mode = os.environ.get("KUTACC_Q4_GOUT_MODE", "1")
+    if not (path and mode in ("1", "2", "3") and q4_gdn_verify.get() and is_capturing()
+            and tuple(plan.get(k) for k in ("n", "k", "tile_n", "tile_k")) == (2048, 256, 64, 256)
+            and x.device.type == module.weight.device.type == "cpu"
+            and x.dtype == module.weight.dtype == torch.bfloat16
+            and tuple(module.weight.shape) == (2048, 256)
+            and x.is_contiguous() and module.weight.is_contiguous()):
+        return None
+    _q4_gout_library(path)
+    m = x.shape[0]
+    tmp = ops.alloc_buffer(1 if mode == "1" else 32 * m * 256, dtype=x.dtype)
+    return ops.q4_gout(x, module.weight, tmp, int(mode), profile_name=f"q4_gout@M{m}xN2048xK256")
+
+
 def shared_activation(x, *projections):
     """CPU920F symmetric per-token quantization is independent of weight tiling."""
     if (
@@ -85,6 +118,11 @@ def apply_dense(module, x, bias=None, *, packed=None):
     if k != plan["k"]:
         raise ValueError("Qwen4 projection input does not match its loaded weight")
     output_dtype = getattr(module, "_qwen4_dense_output_dtype", torch.bfloat16)
+    if (k == 256 and plan["n"] == 2048 and packed is None and 0 < m <= 32
+            and output_dtype == torch.bfloat16):
+        out = _gdn_output(flat, module, plan)
+        if out is not None:
+            return out.view(*x.shape[:-1], plan["n"])
     if plan["small_output"]:
         op = (
             ops.qwen4_small_output_gemm_f32

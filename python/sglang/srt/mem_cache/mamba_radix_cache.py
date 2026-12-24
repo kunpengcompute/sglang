@@ -1101,17 +1101,7 @@ class MambaRadixCache(BasePrefixCache):
 
         return key
 
-    def _match_post_processor(
-        self,
-        params: MatchPrefixParams,
-        value: List[torch.Tensor],
-        last_node: TreeNode,
-        best_value_len: int,
-    ) -> MatchResult:
-        """Post-process the matched result."""
-        cow_mamba = params.cow_mamba
-        req = params.req
-
+    def _touch_match_path(self, last_node):
         # update time for matched nodes, and make nodes closer to root to be least recently used
         # this allows mamba to evict nodes closer to root first
         node_update = last_node
@@ -1126,6 +1116,19 @@ class MambaRadixCache(BasePrefixCache):
                 0.00001  # assuming less than 100000 nodes in a branch of the tree
             )
             node_update = node_update.parent
+
+    def _match_post_processor(
+        self,
+        params: MatchPrefixParams,
+        value: List[torch.Tensor],
+        last_node: TreeNode,
+        best_value_len: int,
+    ) -> MatchResult:
+        """Post-process the matched result."""
+        cow_mamba = params.cow_mamba
+        req = params.req
+
+        self._touch_match_path(last_node)
 
         # Calculate the branching point. It is defined as the last aligned position that
         # does not have a mamba value.
@@ -1146,12 +1149,12 @@ class MambaRadixCache(BasePrefixCache):
         if cow_mamba and last_node.mamba_value is not None:
             # for reqs without mamba cache
             if req.mamba_pool_idx is None:
-                dst_index = self.req_to_token_pool.mamba_pool.alloc(1)
+                dst_index = self.req_to_token_pool.mamba_pool.alloc_active(restore=True)
                 # try to alloc again, protect last_node from eviction
                 if dst_index is None:
                     self.inc_lock_ref(last_node)
                     self.evict(EvictParams(num_tokens=0, mamba_num=1))
-                    dst_index = self.req_to_token_pool.mamba_pool.alloc(1)
+                    dst_index = self.req_to_token_pool.mamba_pool.alloc_active(restore=True)
                     self.dec_lock_ref(last_node)
                     assert dst_index is not None, "Can not alloc mamba cache"
                 src_index = last_node.mamba_value

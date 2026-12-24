@@ -4,12 +4,14 @@ Capacity is separate from live lengths. Request/state indices and prefix
 contents are graph inputs; only the actual token shape selects a cached graph.
 """
 
+from sglang.srt.hardware_backend.cpu_kunpeng.q4_native import native_path
 import ctypes
 from functools import lru_cache
 import os
 
 import torch
 from sgl_kernel import common_ops
+from sglang.srt.hardware_backend.cpu_kunpeng.q4_native import load_library, register_dispatch
 from sglang.srt.graph import is_capturing, ops, register_op
 from . import image_prefill_graph_enabled
 from .capabilities import get_capabilities
@@ -444,6 +446,35 @@ def _conv_window_view_supported(windows):
     )
 
 
+@lru_cache(None)
+def _q4_window_library(path):
+    lib = load_library(path)
+    register_dispatch("q4_window", lib.q4_window_dispatch)
+    register_op("q4_window", lambda x, history, w: [((x.shape[1], x.shape[0]), x.dtype)])
+    return lib
+
+
+def _q4_window(x, weight, prefix, fixed):
+    path = native_path()
+    channels, count = x.shape
+    if not (path and is_capturing() and 128 < count <= 4096
+            and channels > 0 and x.stride(0) == 1 and x.stride(1) >= channels
+            and prefix.shape == (1, channels, 3)
+            and x.device.type == prefix.device.type == weight.device.type == "cpu"
+            and x.dtype == prefix.dtype == torch.bfloat16
+            and weight.shape == (channels, 4) and weight.is_contiguous()
+            and weight.dtype in (torch.bfloat16, torch.float32)):
+        return None
+
+    from .backend import contiguous, cast
+
+    w = fixed if fixed is not None and fixed.shape == weight.shape else cast(weight, torch.float32)
+    if w.device.type != "cpu" or w.dtype != torch.float32 or not w.is_contiguous():
+        return None
+    _q4_window_library(path)
+    return ops.q4_window(x, contiguous(prefix), w)
+
+
 def conv_c1(x, weight, bias, activation, state, has_initial_state, indices):
     """Same F32 windows/sum -> BF16 -> SiLU contract as conv_prefill."""
     assert bias is None and activation in ("silu", "swish")
@@ -457,6 +488,14 @@ def conv_c1(x, weight, bias, activation, state, has_initial_state, indices):
     )
     from . import q4_gdn_active
     fused = q4_gdn_active.get() and x.dtype==prefix.dtype==torch.bfloat16
+    if fused and width == 4:
+        value = _q4_window(x, weight, prefix, getattr(q4_gdn_active.get(), "q4_conv_f32", None))
+        if value is not None:
+            # conv_c1 is already restricted to a complete unpadded sequence.
+            # Only the last three original, unactivated rows enter conv state.
+            tail = contiguous(x[:, -3:].unsqueeze(0))
+            scatter(state, indices, tail)
+            return ops.qwen4_silu(value, 1.0).transpose(0, 1)
     joined = (ops.qwen4_join(contiguous(prefix), x) if fused
               else ops.cat_kunpeng(prefix, x.unsqueeze(0), -1))
     # Equivalent to unfold(-1,width,1); as_strided is an existing registered

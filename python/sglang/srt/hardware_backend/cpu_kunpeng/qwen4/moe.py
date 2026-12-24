@@ -1,23 +1,211 @@
 """Qwen4 single-node EP experts using existing SME GEMMs and SHM reduction.
 
-The 16 base experts are authoritative; two reserved slots are not routed until
-an explicit, synchronized replica map is implemented. Draft weights stay BF16.
+All slots are owned experts. Draft weights stay BF16.
 """
 
+from sglang.srt.hardware_backend.cpu_kunpeng.q4_native import native_path
 import ctypes
 import re
 from functools import lru_cache
 
 import torch
+from sglang.srt.hardware_backend.cpu_kunpeng.q4_native import load_library, register_dispatch
 from sglang.srt.graph import is_capturing, ops, register_op
 from torch import nn
 
 _libraries = []
 
 
+def _gate_sigmoid(gate, verify, m):
+    import os
+
+    table = native_path()
+    if (table and verify and 0 < m <= 128 and gate.dtype == torch.bfloat16
+            and gate.shape == (m, 1) and gate.device.type == "cpu" and gate.is_contiguous()):
+        _register_q4_moe_sigmoid(table)
+        return ops.q4_moe_sigmoid(gate)
+    return ops.tensor_unary(gate, 4)
+
+
+@lru_cache(None)
+def _q4_shared_expert_library(path):
+    lib = load_library(path)
+    lib.q4_shared_expert_supported.restype = ctypes.c_int
+    if not lib.q4_shared_expert_supported():
+        return None
+    register_dispatch("q4_shared_expert", lib.q4_shared_expert_dispatch)
+    register_op("q4_shared_expert", lambda q, gu, down, *args: [
+        ((q.shape[0], down.shape[0]), torch.bfloat16)
+    ])
+    return lib
+
+
+def _q4_shared_expert(mlp, pair, forward_batch):
+    import os
+
+    path = native_path()
+    if not (path and is_capturing() and forward_batch is not None
+            and forward_batch.forward_mode.is_target_verify()
+            and os.environ.get("KUTACC_Q4_SMALL") == "5"):
+        return None
+    gu, down = mlp.gate_up_proj, mlp.down_proj
+    if any(not getattr(layer, "_cpu920f_w8a8_packed", False)
+           or getattr(layer, "bias", None) is not None for layer in (gu, down)):
+        return None
+    q, sx = pair
+    m, k = q.shape
+    n, hidden = gu.weight.shape
+    on, width = down.weight.shape
+    tn, tk = gu._cpu920f_w8a8_pack_plan
+    otn, otk = down._cpu920f_w8a8_pack_plan
+    if not (0 < m <= 32 and hidden == k and on == k and width * 2 == n
+            and n > 0 and n % 64 == 0 and tn >= 32 and tn % 4 == 0
+            and n % tn == 0 and 0 < tk <= 1024 and tk % 4 == 0 and k % tk == 0
+            and k // tk > 4 and (n // tn) * (k // tk) == 32
+            and otk == width <= 1024 and otn >= 32 and otn % 4 == 0 and on == otn * 32
+            and gu.weight.dtype == down.weight.dtype == torch.int8
+            and gu.weight.is_contiguous() and down.weight.is_contiguous()):
+        return None
+    if _q4_shared_expert_library(path) is None:
+        return None
+    from sglang.srt.layers.quantization.modelslim.schemes.cpu920f_w8a8_dynamic import (
+        validate_prequantized_activation, validate_readable_weight_scale,
+    )
+    q, sx = validate_prequantized_activation(pair, k)
+    gs = validate_readable_weight_scale(gu, n)
+    ds = validate_readable_weight_scale(down, on)
+    # Keep all scratch storage owned by the graph. The split-K scratch retains
+    # its SDK tail; single-K Down keeps its sentinel, which is never written.
+    sizes = (m*k, m*width, m*width, 2*m*n, 2*(m*n*(k//tk)+1024), 2, 4*m)
+    words = sum((size + 63) // 64 * 16 for size in sizes)
+    work = _buffer((words,), torch.float32)
+    return ops.q4_shared_expert(q, gu.weight, down.weight, sx, gs, ds, work,
+                           int(tn), int(tk), int(otn))
+
+
+@lru_cache(None)
+def _q4_rq_library(path):
+    lib = load_library(path)
+    register_dispatch("q4_rq", lib.q4_rq_dispatch)
+    register_op("q4_rq", lambda logits, x, *args: [(tuple(x.shape), torch.int8), ((x.shape[0],), torch.float32)])
+    return lib
+
+
+@lru_cache(None)
+def _q4_mmsg_library(path):
+    lib = load_library(path)
+    for name in ("q4_mmsg_send", "q4_mmsg_recv"):
+        register_dispatch(name, getattr(lib, name + "_dispatch"))
+    register_op("q4_mmsg_send", lambda p, s, g: [((p.shape[0], 36), torch.bfloat16, 64)])
+    register_op("q4_mmsg_recv", lambda x: [
+        ((x.shape[0], 8), torch.int32, 64),
+        ((x.shape[0], 8), torch.float32, 64),
+        ((x.shape[0],), torch.float32, 64),
+        ((x.shape[0], 1), torch.bfloat16, 64),
+    ])
+    return lib
+
+
+def _route_message(payload, scale, gate, size):
+    import os
+
+    path = native_path()
+    lm = payload.shape[0]
+    if not (
+        path and is_capturing() and size == 16 and 64 <= lm <= 4096
+        and tuple(payload.shape) == (lm, 16) and payload.dtype == torch.int32
+        and scale.numel() == lm and scale.dtype == torch.float32
+        and gate.numel() == lm and gate.dtype == torch.bfloat16
+        and all(t.device.type == "cpu" and t.is_contiguous() for t in (payload, scale, gate))
+    ):
+        return None
+    _q4_mmsg_library(path)
+    message = ops.q4_mmsg_send(payload, scale, gate)
+    full = ops.shm_batched_allgather_kunpeng(message.view(1, -1), size).view(lm * size, 36)
+    return ops.q4_mmsg_recv(full)
+
+
+@lru_cache(None)
+def _q4_rqg_library(path):
+    lib = load_library(path)
+    register_dispatch("q4_rqg", lib.q4_rqg_dispatch)
+    register_op("q4_rqg", lambda logits, x, *args: [(tuple(x.shape), torch.int8), ((x.shape[0],), torch.float32), ((x.shape[0], 1), torch.bfloat16)])
+    return lib
+
+
+def _route_quant(layer, fb, x, logits, ids, weights, token_ids, offsets, positions):
+    import os
+
+    path = native_path()
+    if not (
+        path and os.environ.get("KUTACC_Q4_RQ_MODE") == "4"
+        and is_capturing() and not layer.is_nextn
+        and fb is not None and fb.forward_mode.is_target_verify()
+        and layer.topk == 8 and 0 < layer.owned <= 18
+        and 0 <= layer.first_expert <= 256 - layer.owned
+        and x.ndim == 2 and 1 <= x.shape[0] <= 32 and x.shape[1] == 2048
+        and tuple(logits.shape) == (x.shape[0], 256)
+        and x.device.type == logits.device.type == "cpu"
+        and x.dtype == logits.dtype == torch.bfloat16
+        and x.is_contiguous() and logits.is_contiguous()
+    ):
+        return None
+    # Only a Verify graph with spare RQ workers can issue the gate concurrently.
+    if 2 * x.shape[0] <= 32 and layer.shared_expert is not None:
+        gate = layer.shared_expert_gate
+        plan = getattr(gate, "_qwen4_dense_pack_plan", None) or {}
+        weight = getattr(gate, "weight", None)
+        if (plan.get("small_output") and plan.get("n") == 1 and plan.get("k") == x.shape[1]
+                and getattr(gate, "_qwen4_dense_output_dtype", torch.bfloat16) == torch.bfloat16
+                and getattr(gate, "bias", None) is None
+                and weight is not None and tuple(weight.shape) == (1, x.shape[1])
+                and weight.device.type == "cpu" and weight.dtype == torch.bfloat16
+                and weight.is_contiguous()):
+            _q4_rqg_library(path)
+            return ops.q4_rqg(
+                logits, x, ids, weights, token_ids, offsets, positions, weight,
+                layer.first_expert, layer.owned, layer.renormalize,
+            )
+    _q4_rq_library(path)
+    return ops.q4_rq(
+        logits, x, ids, weights, token_ids, offsets, positions,
+        layer.first_expert, layer.owned, layer.renormalize,
+    )
+
+
+@lru_cache(None)
+def _q4_router_library(path):
+    lib = load_library(path)
+    register_dispatch("q4_router", lib.q4_router_dispatch)
+    register_op("q4_router", lambda x, *args: [((x.shape[0], 256), x.dtype, 64)])
+    return lib
+
+
+def _project_router(gate, x):
+    import os
+
+    path = native_path()
+    mode = os.environ.get("KUTACC_Q4_ROUTER_MODE", "1")
+    plan = getattr(gate, "_qwen4_dense_pack_plan", {})
+    if not (path and mode in ("1", "2", "3") and is_capturing()
+            and x.ndim == 2 and 0 < x.shape[0] <= 32 and x.shape[1] == 2048
+            and x.device.type == gate.weight.device.type == "cpu"
+            and x.dtype == gate.weight.dtype == torch.bfloat16
+            and x.is_contiguous() and gate.weight.is_contiguous()
+            and getattr(gate, "_qwen4_dense_output_dtype", torch.bfloat16) == torch.bfloat16
+            and gate.bias is None and tuple(gate.weight.shape) == (256, 2048)
+            and isinstance(plan, dict)
+            and tuple(plan.get(k) for k in ("n", "k", "tile_n", "tile_k")) == (256, 2048, 32, 512)):
+        return None
+    _q4_router_library(path)
+    m = x.shape[0]
+    tmp = ops.alloc_buffer(32 * m * (32 if mode == "1" else 544), dtype=torch.bfloat16)
+    return ops.q4_router(x, gate.weight, tmp, int(mode), profile_name=f"q4_router@M{m}xN256xK2048")
+
+
 @lru_cache(None)
 def register():
-    from sgl_kernel import common_ops, graph_cpp
+    from sgl_kernel import common_ops
 
     lib = ctypes.CDLL(common_ops.__file__)
     for name, symbol in (
@@ -28,18 +216,62 @@ def register():
         ("qwen4_moe_reduce", "qwen4_moe_reduce_dispatch"),
         ("qwen4_moe_bf16", "qwen4_moe_bf16_dispatch"),
     ):
-        info = graph_cpp.OpInfo()
-        info.dispatch_fn = ctypes.cast(getattr(lib, symbol), ctypes.c_void_p).value
-        graph_cpp.GraphOpRegistry.instance().register_op(name, info)
+        register_dispatch(name, getattr(lib, symbol))
         eager = getattr(torch.ops.sgl_kernel, name)
         register_op(name, lambda *args: [], eager)
     _libraries.append(lib)
+
+
+@lru_cache(None)
+def _register_moe_merge(path):
+
+
+    lib = load_library(path)
+    register_dispatch("q4_moe_merge", lib.q4_moe_merge_dispatch)
+    register_op("q4_moe_merge", lambda *args: [])
+    _libraries.append(lib)
+
+
+@lru_cache(None)
+def _register_q4_moe_sigmoid(path):
+    from sglang.srt.graph import register_op
+
+
+    lib = load_library(path)
+    register_dispatch("q4_moe_sigmoid", lib.q4_moe_sigmoid_dispatch)
+    register_op("q4_moe_sigmoid", lambda gate: [(tuple(gate.shape), gate.dtype)])
+    return lib
 
 
 def _buffer(shape, dtype):
     import math
 
     return ops.alloc_buffer(math.prod(shape), dtype=dtype).view(shape)
+
+
+@lru_cache(None)
+def _q4_dmoe_library(path):
+    lib = load_library(path)
+    register_dispatch("q4_dmoe", lib.q4_dmoe_dispatch)
+    register_op("q4_dmoe", lambda *args: [])
+    return lib
+
+
+def _draft_experts(x, experts, token_ids, offsets, rows, topk):
+    import os
+    path = native_path()
+    mode = os.environ.get("KUTACC_Q4_DMOE_MODE", "1")
+    if not (path and mode in ("1", "2") and is_capturing()
+            and x.ndim == 2 and 0 < x.shape[0] <= 32 and x.shape[1] == 2048
+            and x.is_contiguous() and x.dtype == torch.bfloat16 and x.device.type == "cpu"
+            and 0 < topk <= 8 and offsets.numel() in (17, 19)
+            and tuple(experts.w13_weight.shape) == (offsets.numel() - 1, 1024, 2048)
+            and tuple(experts.w2_weight.shape) == (offsets.numel() - 1, 2048, 512)):
+        return False
+    _q4_dmoe_library(path)
+    active = _buffer((x.shape[0] * topk, 512), torch.bfloat16)
+    ops.q4_dmoe(x, experts.w13_weight, experts.w2_weight, token_ids, offsets, rows, active, int(mode))
+    return True
 
 
 class Qwen4MoE(nn.Module):
@@ -60,7 +292,8 @@ class Qwen4MoE(nn.Module):
             raise ValueError("Initial Qwen4 EP baseline requires TP16/EP16 and 256 experts")
         self.hidden, self.intermediate = int(config.hidden_size), int(config.moe_intermediate_size)
         self.topk = int(config.num_experts_per_tok)
-        self.owned, self.slots = 16, 18
+        self.owned = int(config.num_experts) // self.world
+        self.slots = self.owned
         self.first_expert = self.rank * self.owned
         self.renormalize = bool(getattr(config, "norm_topk_prob", True))
         self.is_nextn = bool(is_nextn)
@@ -216,14 +449,60 @@ class Qwen4MoE(nn.Module):
             weight.data = packed
         self._prepared = True
 
-    def _int8(self, x, token_ids, offsets):
+    def can_gather_quantized(self, residual, batch):
+        import os
+
+        return (
+            os.environ.get("SGLANG_KUNPENG_QWEN4_MOE_TRANSPORT") == "1"
+            and is_capturing()
+            and not self.is_nextn
+            and self.world == 16
+            and self.hidden % 2 == 0
+            and residual.dtype == torch.bfloat16
+            and residual.shape[0] * self.world > 128
+            and batch.forward_mode.name == "EXTEND"
+            and self.shared_expert is not None
+            and getattr(self.shared_expert.gate_up_proj, "_cpu920f_w8a8_packed", False)
+            and getattr(self.shared_expert_gate, "_qwen4_dense_output_dtype", torch.bfloat16) == torch.bfloat16
+        )
+
+    def _transport(self, local, payload):
         from sglang.srt.layers.quantization.modelslim.schemes.cpu920f_w8a8_dynamic import (
             quantize_zero_safe,
         )
 
-        m, h = x.shape
+        lm, h = local.shape
+        m = lm * self.world
+        q, scale = quantize_zero_safe(local)
+        gate, _ = self.shared_expert_gate(local)
+        # Each AllGather concatenates rank within local row. Transport only
+        # raw BF16 views, with no FP32 downcast or second quantization.
+        q = ops.shm_batched_allgather_kunpeng(q.view(torch.bfloat16), self.world)
+        q = q.view(torch.int8).view(m, h)
+        transferred = _route_message(payload, scale, gate, self.world)
+        if transferred is not None:
+            ids, weights, scales, gates = transferred
+            return ids, (q, scales), gates, weights
+        # Two BF16 halves of scale and two copies of the gate preserve the
+        # I32 row alignment of [expert ids, FP32 probability bits].
+        extra = ops.cat_kunpeng(
+            scale.view(lm, 1).view(torch.bfloat16), ops.cat_kunpeng(gate, gate, 1), 1
+        )
+        message = ops.cat_kunpeng(payload.view(torch.bfloat16), extra, 1)
+        full = ops.shm_batched_allgather_kunpeng(message, self.world).view(m, 4 * self.topk + 4)
+        meta = full[:, :-4].view(torch.int32)
+        scales = ops.contiguous_kunpeng(full[:, -4:-2].view(torch.float32)).view(m)
+        gates = ops.contiguous_kunpeng(full[:, -2:-1])
+        return meta, (q, scales), gates, None
+
+    def _int8(self, x, token_ids, offsets, prequantized=None):
+        from sglang.srt.layers.quantization.modelslim.schemes.cpu920f_w8a8_dynamic import (
+            quantize_zero_safe,
+        )
+
+        q, scale = quantize_zero_safe(x) if prequantized is None else prequantized
+        m, h = q.shape
         cap = m * self.topk
-        q, scale = quantize_zero_safe(x)
         gu = _buffer((cap, 2 * self.intermediate), torch.bfloat16)
         import os
 
@@ -271,14 +550,21 @@ class Qwen4MoE(nn.Module):
         )
         return out, (q, scale)
 
-    def forward(self, hidden_states, forward_batch=None, *args, router_rows=None, **kwargs):
+    def forward(self, hidden_states, forward_batch=None, *args, router_rows=None, gather_quantized=False, **kwargs):
         if not self._prepared:
             raise RuntimeError("Qwen4 expert weights must be prepared before forward")
         register()
         m, h = hidden_states.shape
         shard_route = is_capturing() and self.world == 16 and m > 128 and m % self.world == 0
         router_input = hidden_states
-        if shard_route:
+        prequantized = None
+        early_gate = None
+        if gather_quantized:
+            if not self.can_gather_quantized(hidden_states, forward_batch):
+                raise RuntimeError("Invalid Qwen4 MoE transport dispatch")
+            m = m * self.world
+            shard_route = True
+        elif shard_route:
             from sglang.srt.layers.dp_attention import get_attention_tp_rank
 
             # HC already owns the interleaved rows used to produce this gather.
@@ -294,7 +580,9 @@ class Qwen4MoE(nn.Module):
                 router_input = router_rows
             else:
                 router_input = ops.contiguous_kunpeng(hidden_states[self.rank :: self.world])
-        logits, _ = self.gate(router_input)
+        logits = None if self.is_nextn or shard_route else _project_router(self.gate, router_input)
+        if logits is None:
+            logits, _ = self.gate(router_input)
         token_ids = _buffer((m * self.topk,), torch.int32)
         offsets = _buffer((self.slots + 1,), torch.int32)
         positions = _buffer((m, self.topk), torch.int32)
@@ -305,49 +593,82 @@ class Qwen4MoE(nn.Module):
             # assignment arrays are produced and discarded before gathering.
             payload = _buffer((local_m, 2 * self.topk), torch.int32)
             ops.qwen4_moe_route_payload(logits, payload, self.renormalize)
-            full = ops.shm_batched_allgather_kunpeng(payload.view(torch.bfloat16), self.world)
-            full = full.view(torch.int32).view(m, 2 * self.topk)
+            weights = None
+            if gather_quantized:
+                full, prequantized, gate, weights = self._transport(hidden_states, payload)
+            else:
+                full = ops.shm_batched_allgather_kunpeng(payload.view(torch.bfloat16), self.world)
+                full = full.view(torch.int32).view(m, 2 * self.topk)
             # Consumers accept the read-only row stride of this single
             # gathered storage. Dtype views perform no numeric conversion.
-            ids = full[:, : self.topk]
-            weights = ops.contiguous_kunpeng(full[:, self.topk :].view(torch.float32))
+            if weights is None:
+                ids = full[:, : self.topk]
+                weights = ops.contiguous_kunpeng(full[:, self.topk :].view(torch.float32))
+            else:
+                ids = full
             ops.qwen4_moe_assign(ids, token_ids, offsets, positions, self.first_expert, self.owned)
         else:
             ids = _buffer((m, self.topk), torch.int32)
             weights = _buffer((m, self.topk), torch.float32)
-            ops.qwen4_moe_route(
-                logits,
-                ids,
-                weights,
-                token_ids,
-                offsets,
-                positions,
-                self.first_expert,
-                self.owned,
-                self.renormalize,
+            prequantized = _route_quant(
+                self, forward_batch, hidden_states, logits, ids, weights, token_ids, offsets, positions
             )
+            if prequantized is not None and len(prequantized) == 3:
+                q, scale, early_gate = prequantized
+                prequantized = (q, scale)
+            if prequantized is None:
+                ops.qwen4_moe_route(
+                    logits,
+                    ids,
+                    weights,
+                    token_ids,
+                    offsets,
+                    positions,
+                    self.first_expert,
+                    self.owned,
+                    self.renormalize,
+                )
         if self.is_nextn:
             rows = _buffer((m * self.topk, h), torch.bfloat16)
-            gathered = _buffer((m, h), torch.bfloat16)
-            packed = _buffer((m * max(h, self.intermediate),), torch.bfloat16)
-            gu = _buffer((m, 2 * self.intermediate), torch.bfloat16)
-            act = _buffer((m, self.intermediate), torch.bfloat16)
-            ops.qwen4_moe_bf16(
-                hidden_states,
-                self.experts.w13_weight,
-                self.experts.w2_weight,
-                token_ids,
-                offsets,
-                rows,
-                gathered,
-                packed,
-                gu,
-                act,
-            )
+            if not _draft_experts(hidden_states, self.experts, token_ids, offsets, rows, self.topk):
+                gathered = _buffer((m, h), torch.bfloat16)
+                packed = _buffer((m * max(h, self.intermediate),), torch.bfloat16)
+                gu = _buffer((m, 2 * self.intermediate), torch.bfloat16)
+                act = _buffer((m, self.intermediate), torch.bfloat16)
+                ops.qwen4_moe_bf16(
+                    hidden_states,
+                    self.experts.w13_weight,
+                    self.experts.w2_weight,
+                    token_ids,
+                    offsets,
+                    rows,
+                    gathered,
+                    packed,
+                    gu,
+                    act,
+                )
         else:
-            rows, pair = self._int8(hidden_states, token_ids, offsets)
-        local = _buffer((m, h), torch.bfloat16)
-        ops.qwen4_moe_reduce(rows, positions, weights, local)
+            rows, pair = self._int8(hidden_states, token_ids, offsets, prequantized)
+        import os
+
+        # The input rows stay live until the shared contribution is ready.
+        # Use contiguous route weights with the original plugin ABI.
+        # Compute on every rank, including those with zero local assignments.
+        merge = (
+            is_capturing()
+            and self.shared_expert is not None
+            and (m > 128 or (
+                os.environ.get("KUTACC_Q4_MERGE_VERIFY") == "1"
+                and not self.is_nextn and m > 0 and forward_batch is not None
+                and forward_batch.forward_mode.is_target_verify()
+            ))
+            and weights.is_contiguous()
+            and 0 < self.topk <= 8
+            and native_path()
+        )
+        if not merge:
+            local = _buffer((m, h), torch.bfloat16)
+            ops.qwen4_moe_reduce(rows, positions, weights, local)
         if self.shared_expert is not None:
             if self.is_nextn:
                 # The ordinary BF16 MLP uses F.silu, which is not an explicit
@@ -367,19 +688,30 @@ class Qwen4MoE(nn.Module):
                 shared, _ = self.shared_expert.down_proj(activated)
             else:
                 packed = getattr(self.shared_expert.gate_up_proj, "_cpu920f_w8a8_packed", False)
-                shared = self.shared_expert(pair if packed else hidden_states)
-            gate, _ = self.shared_expert_gate(hidden_states)
+                shared = _q4_shared_expert(self.shared_expert, pair, forward_batch) if packed else None
+                if shared is None:
+                    shared = self.shared_expert(pair if packed else hidden_states)
+            if early_gate is not None:
+                gate = early_gate
+            elif not gather_quantized:
+                gate, _ = self.shared_expert_gate(hidden_states)
             # Verification owns one row per candidate, including partial batches.
             verify = (
                 not self.is_nextn
                 and forward_batch is not None
                 and forward_batch.forward_mode.is_target_verify()
             )
-            if is_capturing() and (m > 128 or verify or self.is_nextn):
+            if merge:
+                _register_moe_merge(merge)
+                # Keep the reference sigmoid and its exact BF16 rounding.
+                sigmoid_gate = _gate_sigmoid(gate, verify, m)
+                local = _buffer((m, h), torch.bfloat16)
+                ops.q4_moe_merge(rows, positions, weights, shared, sigmoid_gate, local)
+            elif is_capturing() and (m > 128 or verify or self.is_nextn):
                 # Preserve the old BF16 sigmoid exactly; its result is only
                 # [M,1]. Fuse the two full-width stores with their original
                 # intermediate BF16 rounding boundary in the native consumer.
-                sigmoid_gate = ops.tensor_unary(gate, 4)
+                sigmoid_gate = _gate_sigmoid(gate, verify, m)
                 combined = _buffer((m, h), torch.bfloat16)
                 ops.qwen4_moe_shared_add(local, shared, sigmoid_gate, combined)
                 local = combined
@@ -387,5 +719,5 @@ class Qwen4MoE(nn.Module):
                 # Other small batches and eager calls retain their existing path.
                 shared = ops.tensor_binary(shared, ops.tensor_unary(gate, 4), 1)
                 local = ops.tensor_binary(local, shared, 0)
-        ops.shm_allreduce_kunpeng(local)
-        return local
+        from sglang.srt.hardware_backend.cpu_kunpeng.qwen4 import reduce_chunk
+        return reduce_chunk(local, forward_batch)

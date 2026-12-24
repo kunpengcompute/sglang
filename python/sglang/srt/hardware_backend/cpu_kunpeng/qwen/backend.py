@@ -1,9 +1,11 @@
 """Explicit Kunpeng Qwen primitives. No automatic capture, provider, or arena."""
+from sglang.srt.hardware_backend.cpu_kunpeng.q4_native import native_path
 import ctypes
 import os
 from functools import lru_cache
 import torch
 from sgl_kernel import common_ops
+from sglang.srt.hardware_backend.cpu_kunpeng.q4_native import load_library, register_dispatch
 from sglang.srt.graph import is_capturing, ops
 from sglang.srt.graph.torch_capture import install_boxed_bridge
 from sglang.srt.layers.attention.fla.chunk_delta_h import CHUNK_SIZE as FLA_CHUNK_SIZE
@@ -22,6 +24,20 @@ def cast(x, dtype):
     out = ops.alloc_buffer(x.numel(), dtype=dtype).view(x.shape)
     ops.copy_kunpeng(out, x)
     return out
+
+@lru_cache(None)
+def _q4_post_library(path):
+    import ctypes
+    from sglang.srt.graph import register_op
+
+    lib = load_library(path)
+    lib.q4_post_version.restype = ctypes.c_char_p
+    if lib.q4_post_version().decode() != str(torch.__version__):
+        raise RuntimeError("POST plugin does not match the tested CPU build")
+    register_dispatch("q4_gdn_post", lib.q4_post_dispatch)
+    register_op("q4_gdn_post", lambda x, z, w, eps: [(tuple(x.shape), x.dtype)])
+    return lib
+
 
 def select(x, indices):
     return ops.tensor_select(x, indices)
@@ -981,6 +997,18 @@ class QwenGatedRMSNorm(RMSNorm):
             and x.shape[0] > 128 * (layer.num_v_heads // layer.attn_tp_size)
             and x.is_contiguous() and self.weight.is_contiguous()
         )
+        post = native_path()
+        mode = os.environ.get("KUTACC_Q4_POST_MODE", "1")
+        if (post and is_capturing() and gate_type == "sigmoid"
+                and x.ndim == 2 and x.shape[1] == 128 and z.shape == x.shape
+                and 0 < x.shape[0] <= 12288 and self.weight.numel() == 128
+                and x.dtype == z.dtype == self.weight.dtype == torch.bfloat16
+                and x.device.type == z.device.type == self.weight.device.type == "cpu"
+                and x.is_contiguous() and z.is_contiguous() and self.weight.is_contiguous()
+                and ((long_prefill and mode in ("1", "3"))
+                     or (q4_gdn_verify.get() and x.shape[0] <= 128 and mode in ("2", "3")))):
+            _q4_post_library(post)
+            return ops.q4_gdn_post(x, z, self.weight, float(self.eps))
         if ((q4_gdn_verify.get() or long_prefill) and gate_type=="sigmoid" and x.ndim==2
                 and x.shape[1]==128 and z.shape==x.shape
                 and x.dtype==z.dtype==self.weight.dtype==torch.bfloat16):

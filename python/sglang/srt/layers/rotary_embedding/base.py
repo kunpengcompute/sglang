@@ -138,16 +138,32 @@ class RotaryEmbedding(MultiPlatformOp):
             inv_freq = inv_freq.cuda()
         return inv_freq
 
+    @staticmethod
+    def _cos_sin_rows(freqs: torch.Tensor) -> torch.Tensor:
+        # Explicit opt-in for Qwen4 services using the KuPL build of Torch.
+        # Bound the trig partition, including when a CPU cache grows.
+        import os
+        if (
+            freqs.device.type == "cpu" and freqs.dtype == torch.float32
+            and os.environ.get("SGLANG_KUNPENG_QWEN4") == "1"
+            and os.environ.get("SGLANG_KUNPENG_QWEN4_ROPE_STABLE") == "1"
+            and os.environ.get("TORCH_USE_KUPL") == "1"
+            and freqs.numel() > 32768
+        ):
+            rows = max(1, 32768 // freqs.shape[-1])
+            return torch.cat([
+                torch.cat((part.cos(), part.sin()), dim=-1)
+                for part in freqs.split(rows, dim=0)
+            ], dim=0)
+        return torch.cat((freqs.cos(), freqs.sin()), dim=-1)
+
     def _compute_cos_sin_cache(self) -> torch.Tensor:
         """Compute the cos and sin cache."""
         inv_freq = self._compute_inv_freq(self.base)
         t = torch.arange(self.max_position_embeddings, dtype=torch.float)
 
         freqs = torch.einsum("i,j -> ij", t, inv_freq)
-        cos = freqs.cos()
-        sin = freqs.sin()
-        cache = torch.cat((cos, sin), dim=-1)
-        return cache
+        return self._cos_sin_rows(freqs)
 
     def _ensure_cos_sin_cache_length(self, needed_max_pos: int):
         """Ensure cos_sin_cache length > needed_max_pos."""
@@ -173,9 +189,7 @@ class RotaryEmbedding(MultiPlatformOp):
             return
 
         freqs_new = torch.einsum("i,j->ij", t_new, inv_freq)
-        cos_new = freqs_new.cos()
-        sin_new = freqs_new.sin()
-        new_rows = torch.cat((cos_new, sin_new), dim=-1).to(dtype=dtype)
+        new_rows = self._cos_sin_rows(freqs_new).to(dtype=dtype)
 
         # Update cache with new rows
         self.cos_sin_cache = torch.cat((self.cos_sin_cache, new_rows), dim=0).to(

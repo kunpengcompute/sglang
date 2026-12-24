@@ -371,7 +371,11 @@ class ModelRunnerKVCacheMixin:
                         pre_alloc_size=pre_alloc_size,
                     )
             elif config := self.mambaish_config:
+                from sglang.srt.mem_cache.memory_pool import MambaPool
+                factory = getattr(self.model, "get_mamba_pool_type", None)
                 self.req_to_token_pool = HybridReqToTokenPool(
+                    mamba_pool_type=(factory(self.device, self.server_args.enable_mamba_extra_buffer())
+                                     if factory else MambaPool),
                     size=max_num_reqs,
                     mamba_size=self.server_args.max_mamba_cache_size,
                     mamba_spec_state_size=max_num_reqs,

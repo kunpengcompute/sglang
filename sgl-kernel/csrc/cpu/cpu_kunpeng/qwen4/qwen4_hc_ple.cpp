@@ -1,4 +1,5 @@
 // Qwen4 HC/PLE elementwise stages. GEMMs remain in the public SME operators.
+#include "cpu_kunpeng/qwen4/vocab_lanes.h"
 #include <ATen/ATen.h>
 #include <torch/library.h>
 #include <kutacc.h>
@@ -35,20 +36,8 @@ inline svuint32_t qwen4_bf16_rne_bits(svbool_t pg, svfloat32_t value) {
 }
 #endif
 
-const BF* sigmoid_bf16_table() {
-    alignas(64) static std::array<BF, 65536> table;
-    static std::once_flag initialized;
-    std::call_once(initialized, [] {
-        for (uint32_t bits = 0; bits < table.size(); ++bits) {
-            const auto raw = static_cast<uint16_t>(bits);
-            BF input;
-            std::memcpy(&input, &raw, sizeof(raw));
-            table[bits] = BF(sig(float(input)));
-        }
-    });
-    return table.data();
-}
-const BF* silu_bf16_table() {
+template <bool Silu>
+const BF* activation_table() {
     alignas(64) static std::array<BF, 65536> table;
     static std::once_flag initialized;
     std::call_once(initialized, [] {
@@ -57,11 +46,14 @@ const BF* silu_bf16_table() {
             BF input;
             std::memcpy(&input, &raw, sizeof(raw));
             const float cv = float(input);
-            table[bits] = BF(cv * sig(cv));
+            table[bits] = BF(Silu ? cv * sig(cv) : sig(cv));
         }
     });
     return table.data();
 }
+inline const BF* sigmoid_bf16_table() { return activation_table<false>(); }
+inline const BF* silu_bf16_table() { return activation_table<true>(); }
+
 void bf(const at::Tensor& t) {
     TORCH_CHECK(t.device().is_cpu() && t.scalar_type() == at::kBFloat16 && t.is_contiguous(),
                 "Qwen4 requires contiguous CPU BF16");
@@ -852,5 +844,165 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
         auto out = at::empty({x.size(0), 1}, x.options());
         q4_ssq(x, out);
         return out;
+    });
+}
+
+// Each rank contributes the first winner of every hardware lane. Reducing
+// a single winner per rank would be incorrect for equal BF16 maxima.
+namespace {
+void q4_vocab_lanes(const at::Tensor& x, at::Tensor& out) {
+    const int64_t n = x.size(1);
+    TORCH_CHECK(x.dim() == 2 && x.scalar_type()==at::kBFloat16 && x.is_cpu()
+                && x.stride(1)==1 && n>0 && n%32==0 && n<=32640 && svcnth()==32);
+    TORCH_CHECK(out.is_contiguous() && out.scalar_type()==x.scalar_type()
+                && out.is_cpu() && out.size(0)==x.size(0) && out.size(1)==64);
+    kutacc::parallel_for(0,x.size(0),1,[&](int64_t lo,int64_t hi){
+        uint64_t fpcr;
+        asm volatile("mrs %0, fpcr":"=r"(fpcr));
+        const uint16_t zero_limit=(fpcr & ((1ULL<<24)|1ULL)) ? 128 : 1;
+        const auto pg=svptrue_b16();
+        for (int64_t r=lo;r<hi;++r) {
+            auto src=reinterpret_cast<const uint16_t*>(x.data_ptr<BF>()+r*x.stride(0));
+            auto dst=reinterpret_cast<uint16_t*>(out.data_ptr<BF>()+r*64);
+            svuint16_t best=svdup_u16(0), index=svdup_u16(0), invalid=svdup_u16(0);
+            for (int64_t i=0;i<n;i+=32) {
+                auto bits=svld1_u16(pg,src+i);
+                auto magnitude=svand_n_u16_x(pg,bits,0x7fff);
+                invalid=svmax_u16_x(pg,invalid,magnitude);
+                bits=svsel_u16(svcmplt_n_u16(pg,magnitude,zero_limit),svdup_u16(0),bits);
+                auto key=sveor_u16_x(pg,bits,svsel_u16(svcmpge_n_u16(pg,bits,0x8000),
+                                                       svdup_u16(0xffff),svdup_u16(0x8000)));
+                auto take=svcmpgt_u16(pg,key,best);
+                best=svsel_u16(take,key,best);
+                index=svsel_u16(take,svindex_u16(i,1),index);
+            }
+            auto raw=sveor_u16_x(pg,best,svsel_u16(svcmpge_n_u16(pg,best,0x8000),
+                                                   svdup_u16(0x8000),svdup_u16(0xffff)));
+            // Local column indices use at most 15 bits. Carry as BF16 bits without
+            // arithmetic. Invalid logits are explicitly rejected after the collective.
+            svst1_u16(pg,dst,svsel_u16(svcmpge_n_u16(pg,invalid,0x7f80),svdup_u16(0x7fc0),raw));
+            svst1_u16(pg,dst+32,index);
+        }
+    });
+}
+}
+extern "C" __attribute__((visibility("default"))) void qwen4_vocab_lanes_dispatch(
+        std::vector<at::Tensor>& t, const std::vector<ScalarArg>&) {
+    q4_vocab_lanes(t[0],t[1]);
+}
+TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
+    m.def("qwen4_vocab_lanes(Tensor x)->Tensor", [](at::Tensor x) {
+        auto out=at::empty({x.size(0),64},x.options());
+        q4_vocab_lanes(x,out);
+        return out;
+    });
+}
+
+#include "../utils/math.h"
+namespace {
+// One message word per original SVE vector, preserving its FP32 rounding.
+// Map the two integer fragments away from BF16 infinity/NaN bit patterns.
+// Allgather and graph outputs are raw BF16 storage, with no arithmetic.
+inline void put_word(BF* dst, uint32_t word) {
+    uint16_t bits[] = {uint16_t(word & 0x7fff),uint16_t(word >> 15)};
+    for (auto& b : bits) if (b >= 0x7f80) b += 0x80;
+    std::memcpy(dst,bits,4);
+}
+inline uint32_t get_word(const BF* src) {
+    uint16_t bits[2];
+    std::memcpy(bits,src,4);
+    for (auto& b : bits) if (b >= 0x8000) b -= 0x80;
+    return (uint32_t(bits[1])<<15) | uint32_t(bits[0]);
+}
+inline int64_t prob_pitch(int64_t shard) {
+    return ((shard/32+1)*2+31)/32*32;
+}
+inline void prob_terms_row(const BF* x, const BF* winners, int64_t words, int64_t n, BF* dst) {
+    int64_t token=qwen4::merge_lanes(winners,words,n);
+    if (token<0) {
+        put_word(dst,0x7fffffffu);
+        return;
+    }
+    put_word(dst,uint32_t(token));
+    const auto v=svdup_f32(float(winners[(token/n)*64+(token%32)]));
+    const auto zero=svdup_bf16(0);
+    const auto* row=reinterpret_cast<const bfloat16_t*>(x);
+    const auto pg=svptrue_b32();
+    for (int64_t i=0;i<n;i+=32) {
+        auto z=svld1(svptrue_b16(),row+i);
+        auto t0=svreinterpret_f32(svzip1(zero,z)),t1=svreinterpret_f32(svzip2(zero,z));
+        t0=kmath::fast_exp(pg,svsub_x(pg,t0,v));
+        t1=kmath::fast_exp(pg,svsub_x(pg,t1,v));
+        const float sum=svaddv(pg,t0)+svaddv(pg,t1);
+        uint32_t bits;
+        std::memcpy(&bits,&sum,4);
+        put_word(dst+2*(i/32+1),bits);
+    }
+}
+inline int64_t prob_finish_row(const BF* src,int64_t shard,int64_t ranks,float& probability) {
+    const uint32_t id=get_word(src);
+    if (id>=shard*ranks) return -1;
+    double sum=0;
+    for(int64_t k=0;k<ranks;++k) {
+        const auto* row=src+k*prob_pitch(shard);
+        if (get_word(row)!=id) return -1;
+        for(int64_t j=1;j<=shard/32;++j) {
+            auto bits=get_word(row+2*j);
+            float term;
+            std::memcpy(&term,&bits,4);
+            sum+=term;
+        }
+    }
+    if (!(sum>0 && std::isfinite(sum))) return -1;
+    probability=float(1.0/sum);
+    return id;
+}
+void q4_draft_terms(const at::Tensor& x,const at::Tensor& lanes,at::Tensor& out) {
+    TORCH_CHECK(x.dim()==2 && x.scalar_type()==at::kBFloat16 && x.is_cpu() &&
+                x.stride(1)==1 && x.size(1)>0 && x.size(1)%32==0 && x.size(1)<=32640 &&
+                lanes.dim()==2 && lanes.size(0)==x.size(0) && lanes.size(1)%64==0 &&
+                lanes.size(1)>0 && lanes.is_cpu() && lanes.is_contiguous() &&
+                lanes.scalar_type()==x.scalar_type() && svcnth()==32);
+    const auto n=x.size(1),pitch=prob_pitch(n),words=lanes.size(1);
+    TORCH_CHECK(out.is_cpu() && out.is_contiguous() && out.dim()==2 &&
+                out.size(0)==x.size(0) && out.size(1)==pitch && out.scalar_type()==x.scalar_type());
+    auto* dst=out.data_ptr<BF>();
+    const auto* src=x.data_ptr<BF>();
+    const auto* best=lanes.data_ptr<BF>();
+    int64_t stride=x.stride(0);
+    kutacc::parallel_for(0,x.size(0),1,[&](int64_t lo,int64_t hi){
+        for(int64_t r=lo;r<hi;++r) {
+            std::memset(dst+r*pitch,0,pitch*sizeof(BF));
+            prob_terms_row(src+r*stride,best+r*words,words,n,dst+r*pitch);
+        }
+    });
+}
+}  // namespace
+extern "C" __attribute__((visibility("default"))) void qwen4_draft_terms_dispatch(
+        std::vector<at::Tensor>& t,const std::vector<ScalarArg>&) {
+    q4_draft_terms(t[0],t[1],t[2]);
+}
+TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
+    m.def("qwen4_draft_terms(Tensor x, Tensor lanes) -> Tensor",[](at::Tensor x,at::Tensor lanes) {
+        auto out=at::empty({x.size(0),prob_pitch(x.size(1))},x.options());
+        q4_draft_terms(x,lanes,out);
+        return out;
+    });
+    m.def("qwen4_draft_finish(Tensor msg, int shard, int ranks) -> (Tensor, Tensor)",
+          [](at::Tensor msg,int64_t shard,int64_t ranks) {
+        TORCH_CHECK(msg.is_cpu() && msg.is_contiguous() && msg.dim()==2 && msg.scalar_type()==at::kBFloat16 &&
+                    shard>0 && shard<=32640 && shard%32==0 && ranks>0 && ranks<=INT32_MAX/shard &&
+                    msg.size(1)==ranks*prob_pitch(shard));
+        auto p=at::empty({msg.size(0),1},msg.options().dtype(at::kFloat));
+        auto i=at::empty({msg.size(0),1},msg.options().dtype(at::kLong));
+        const auto* src=msg.data_ptr<BF>();
+        auto* prob=p.data_ptr<float>();
+        auto* ids=i.data_ptr<int64_t>();
+        auto width=msg.size(1);
+        kutacc::parallel_for(0,msg.size(0),1,[&](int64_t a,int64_t b){
+            for(int64_t r=a;r<b;++r)ids[r]=prob_finish_row(src+r*width,shard,ranks,prob[r]);
+        });
+        for(int64_t r=0;r<msg.size(0);++r)TORCH_CHECK(ids[r]>=0,"Invalid Draft probability payload");
+        return std::make_tuple(p,i);
     });
 }

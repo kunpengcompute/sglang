@@ -43,6 +43,7 @@ public:
           std::vector<int> output_view_ids, int num_inputs, const std::unordered_map<int, torch::Tensor> &fixed,
           torch::Tensor external_pool = {}, torch::Tensor external_shm_pool = {}, int memory_alignment = 4096);
     ~Graph();
+    void bind_stable_args(const std::vector<std::string>& names);
 
     bool has_hidden_states = false;
     // Backward-compatible: hold fixed tensor references to keep memory alive.
@@ -120,6 +121,7 @@ private:
 
     std::vector<at::Tensor> saved_;
     std::vector<at::Tensor> op_tensors_;
+    std::vector<std::vector<at::Tensor>> bound_args_;
 
     bool profile_enabled_ = false;
     std::vector<uint64_t> profile_row_;

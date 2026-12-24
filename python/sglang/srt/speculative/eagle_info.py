@@ -65,6 +65,37 @@ if is_cuda() or is_musa():
 logger = logging.getLogger(__name__)
 
 
+def _kunpeng_finish_inputs(batch, device):
+    """Pack termination constraints for an uncached verify batch."""
+    max_new_tokens = torch.tensor(
+        [r.sampling_params.max_new_tokens for r in batch.reqs],
+        dtype=torch.int32,
+        device=device,
+    )
+    vocab_size = torch.tensor(
+        [r.vocab_size for r in batch.reqs], dtype=torch.int32, device=device
+    )
+    stop_sets = []
+    eos_sets = []
+    for r in batch.reqs:
+        stop_sets.append(list(r.sampling_params.stop_token_ids or []))
+        eos_set = list(r.eos_token_ids or [])
+        if r.tokenizer is not None:
+            if r.tokenizer.eos_token_id is not None:
+                eos_set.append(r.tokenizer.eos_token_id)
+            eos_set.extend(r.tokenizer.additional_stop_token_ids or [])
+        eos_sets.append(eos_set)
+    stop_flat, stop_off = _pack_id_sets(stop_sets, device)
+    eos_flat, eos_off = _pack_id_sets(eos_sets, device)
+    ignore_eos = torch.tensor(
+        [bool(r.sampling_params.ignore_eos) for r in batch.reqs],
+        dtype=torch.bool,
+        device=device,
+    )
+
+    return max_new_tokens, vocab_size, stop_flat, stop_off, eos_flat, eos_off, ignore_eos
+
+
 def _pack_id_sets(seqs, device):
     """Pack a list of per-request id sets into (flat, offsets) int32 tensors."""
     offsets = [0]
@@ -170,7 +201,13 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
 
         batch.input_ids = self.draft_token
 
-        if page_size == 1:
+        policy = getattr(self, "verify_policy", None)
+        tail = policy.page_tail(self, batch, page_size) if policy else None
+        if tail is not None:
+            from sglang.srt.speculative.kunpeng_sched_spans import span
+            with span("hit_verify_tail"):
+                batch.out_cache_loc, self.last_loc = tail
+        elif page_size == 1:
             batch.out_cache_loc = alloc_token_slots(
                 batch.tree_cache,
                 len(batch.input_ids),
@@ -228,21 +265,27 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
             )
             self.last_loc = last_loc
 
-        bs = batch.batch_size()
-        assign_req_to_token_pool_func(
-            batch.req_pool_indices,
-            batch.req_to_token_pool.req_to_token,
-            batch.seq_lens,
-            end_offset,
-            batch.out_cache_loc,
-            bs,
-        )
+        if tail is None:
+            bs = batch.batch_size()
+            assign_req_to_token_pool_func(
+                batch.req_pool_indices,
+                batch.req_to_token_pool.req_to_token,
+                batch.seq_lens,
+                end_offset,
+                batch.out_cache_loc,
+                bs,
+            )
 
         # Layer-independent row metadata for the Kunpeng native verify
         # attention: one (request, kv length) pair per verify row. Building it
         # once here keeps an arange + repeat_interleave out of every layer's
         # captured attention call.
-        if self._kunpeng_attached_qwen_greedy:
+        if getattr(self, "_kunpeng_skip_gqa_rows", False):
+            # Keep the native verify path and GDN checkpoints. The hybrid
+            # graph binder ignores None, including on reused verify inputs.
+            self._kunpeng_verify_requests = None
+            self._kunpeng_verify_lengths = None
+        elif self._kunpeng_attached_qwen_greedy:
             self._kunpeng_verify_requests = batch.req_pool_indices.repeat_interleave(
                 self.draft_token_num
             )
@@ -253,7 +296,13 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
                 )
             ).reshape(-1)
 
-        if get_global_server_args().enable_mamba_extra_buffer():
+        if getattr(batch.tree_cache, "requires_aligned_chunk_snapshots", False):
+            # This tree publishes only prefill checkpoints. Keep normal accepted-step commit,
+            # but never submit legacy ping-pong history IDs as active rows.
+            batch.mamba_track_indices = None
+            batch.mamba_track_mask = None
+            batch.mamba_track_seqlens = None
+        elif get_global_server_args().enable_mamba_extra_buffer():
             batch.mamba_track_indices = torch.tensor(
                 [
                     req.mamba_ping_pong_track_buffer[req.mamba_next_track_idx]
@@ -376,31 +425,10 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
             dtype=torch.int64,
             device=device,
         )
-        max_new_tokens = torch.tensor(
-            [r.sampling_params.max_new_tokens for r in batch.reqs],
-            dtype=torch.int32,
-            device=device,
-        )
-        vocab_size = torch.tensor(
-            [r.vocab_size for r in batch.reqs], dtype=torch.int32, device=device
-        )
-        stop_sets = []
-        eos_sets = []
-        for r in batch.reqs:
-            stop_sets.append(list(r.sampling_params.stop_token_ids or []))
-            eos_set = list(r.eos_token_ids or [])
-            if r.tokenizer is not None:
-                if r.tokenizer.eos_token_id is not None:
-                    eos_set.append(r.tokenizer.eos_token_id)
-                eos_set.extend(r.tokenizer.additional_stop_token_ids or [])
-            eos_sets.append(eos_set)
-        stop_flat, stop_off = _pack_id_sets(stop_sets, device)
-        eos_flat, eos_off = _pack_id_sets(eos_sets, device)
-        ignore_eos = torch.tensor(
-            [bool(r.sampling_params.ignore_eos) for r in batch.reqs],
-            dtype=torch.bool,
-            device=device,
-        )
+        policy = getattr(self, "verify_policy", None)
+        finish_args = (policy.finish_inputs(batch, device, _kunpeng_finish_inputs)
+                       if policy else _kunpeng_finish_inputs(batch, device))
+        max_new_tokens, vocab_size, stop_flat, stop_off, eos_flat, eos_off, ignore_eos = finish_args
 
         # ── Standard-sampling parameters (empty for greedy batches) ──────
         # Per-req values come straight from sampling_params (same packing
@@ -445,7 +473,12 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
         compact = getattr(
             getattr(batch.model_config, "hf_text_config", None), "model_type", None
         ) == "qwen4_exp_text"
-        verify = (
+        kernel, extra, tokens_only, packed = None, (), False, False
+        if policy:
+            kernel, extra, tokens_only, packed = policy.select(
+                self, batch, logits_output, compact, is_all_greedy, nv
+            )
+        verify = kernel or (
             torch.ops.sgl_kernel.verify_mtp_compact_kunpeng
             if compact else torch.ops.sgl_kernel.verify_mtp_kunpeng
         )
@@ -497,16 +530,23 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
             threshold_acc,
             coins,
             coins_final,
+            *extra,
         )
+        bucket_owner = None
+        if packed and accepted_hidden.size(0) > accepted_cache_loc.numel():
+            bucket_owner = accepted_hidden
+            accepted_hidden = bucket_owner[:accepted_cache_loc.numel()]
 
         # ── Thin Python shell (per-req Req state only) ───────────────────
         num_accepted_cpu = num_accepted.tolist()
         accepted_tokens_cpu = accepted_tokens.tolist()
         accepted_offsets_cpu = accepted_offsets.tolist()
         finished_cpu = finished.tolist()
-        finish_reason_cpu = finish_reason.tolist()
-        finish_matched_cpu = finish_matched.tolist()
-        finish_len_cpu = finish_len.tolist()
+        # On unfinished chains no request consumes finish details.
+        if any(finished_cpu):
+            finish_reason_cpu = finish_reason.tolist()
+            finish_matched_cpu = finish_matched.tolist()
+            finish_len_cpu = finish_len.tolist()
 
         has_finished = False
         unfinished_index = []
@@ -564,24 +604,30 @@ class EagleVerifyInput(SpecInput, EagleVerifyInputV2Mixin):
         # recognises accepted_indices=None and skips the aten::index path).
         verified_id = accepted_verified_id
         batch.out_cache_loc = accepted_cache_loc
-        logits_output.next_token_logits = accepted_logits
+        logits_output.next_token_logits = None if tokens_only else accepted_logits
         if logits_output.hidden_states is not None:
             logits_output.hidden_states = accepted_hidden
         # seq_lens / seq_lens_cpu were already incremented by the kernel.
         num_accepted_drafts = num_accepted - 1
 
         if not has_finished:
+            reuse_counts = packed and policy.reuse_counts
             draft_input = EagleDraftInput(
                 hidden_states=accepted_hidden,
                 verified_id=verified_id,
                 num_accepted_drafts=num_accepted_drafts,
-                num_accepted_tokens=num_accepted_drafts + 1,
+                num_accepted_tokens=num_accepted if reuse_counts else num_accepted_drafts + 1,
                 num_accepted_drafts_cpu=num_accepted_drafts_list,
                 num_accepted_tokens_cpu=num_accepted_tokens_list,
                 seq_lens_for_draft_extend=batch.seq_lens,
                 seq_lens_for_draft_extend_cpu=batch.seq_lens_cpu,
                 req_pool_indices_for_draft_extend=batch.req_pool_indices,
             )
+            if reuse_counts:
+                draft_input.owns_accepted_counts = True
+                draft_input.extend_policy = policy
+            if bucket_owner is not None:
+                draft_input.hidden_storage = bucket_owner
 
             return EagleVerifyOutput(
                 draft_input=draft_input,
@@ -1246,7 +1292,6 @@ class EagleDraftInput(SpecInput, EagleDraftInputV2Mixin):
         if batch.forward_mode.is_idle():
             return
 
-        batch.input_ids = self.verified_id.long()
         batch.extend_lens = batch.spec_info.num_accepted_tokens_cpu
         batch.extend_num_tokens = sum(batch.extend_lens)
         batch.seq_lens = batch.spec_info.seq_lens_for_draft_extend
@@ -1256,6 +1301,10 @@ class EagleDraftInput(SpecInput, EagleDraftInputV2Mixin):
         batch.return_hidden_states = False
 
         self.capture_hidden_mode = CaptureHiddenMode.LAST
+        policy = getattr(self, "extend_policy", None)
+        if policy and policy.prepare_extend(self, batch):
+            return
+        batch.input_ids = self.verified_id.long()
         self.positions = torch.empty_like(batch.input_ids, dtype=torch.long)
         self.verified_id = torch.empty_like(self.num_accepted_tokens, dtype=torch.int32)
 
@@ -1309,7 +1358,16 @@ class EagleDraftInput(SpecInput, EagleDraftInputV2Mixin):
         )
         return kv_indices, cum_kv_seq_len, qo_indptr, None
 
+    def _invalidate_extend(self):
+        # Verification buffers describe a specific row order and live set.
+        if getattr(self, "extend_policy", None):
+            self.extend_policy.discard_extend(self)
+        self.extend_policy = self.hidden_storage = None
+        self.owns_accepted_counts = False
+
     def filter_batch(self, new_indices: torch.Tensor, has_been_filtered: bool = True):
+        if getattr(self, "extend_policy", None) or getattr(self, "hidden_storage", None) is not None:
+            self._invalidate_extend()
         if self.future_indices is not None:
             self.future_indices.indices = self.future_indices.indices[new_indices]
             return
@@ -1337,6 +1395,8 @@ class EagleDraftInput(SpecInput, EagleDraftInputV2Mixin):
             self.verified_id = self.verified_id[new_indices]
 
     def merge_batch(self, spec_info: "EagleDraftInput"):
+        if getattr(self, "extend_policy", None) or getattr(self, "hidden_storage", None) is not None:
+            self._invalidate_extend()
         if self.future_indices is not None:
             assert spec_info.future_indices is not None
             self.future_indices = FutureIndices(

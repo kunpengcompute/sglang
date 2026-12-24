@@ -2,6 +2,7 @@
 // Qwen4 QSA state preparation and physical-slot sparse attention.  The index
 // scorer itself remains the public KuTACC BF16 SME paged-MQA implementation.
 #include <ATen/ATen.h>
+#include "qwen4_bucket.h"
 #include <torch/library.h>
 #include <kutacc.h>
 #include <algorithm>
@@ -9,11 +10,18 @@
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include <cstdlib>
+#include <new>
 #include <type_traits>
 #if defined(__ARM_FEATURE_SVE)
 #include <arm_sve.h>
+#if defined(__AARCH64EL__) && __has_include(<kutacc_sparse_pv.h>)
+#include <kutacc_sparse_pv.h>
+#define SGLANG_KUTACC_PV_ZIP
+#endif
 #endif
 #include "cpu_kunpeng/adapters/register_graph_kernels.h"
+#include "qwen4_layout.h"
 
 // For the one-request 4096-row graph only. Row permutation preserves 128-row panels.
 static inline int real_qrow(int i) {
@@ -406,6 +414,67 @@ namespace {
 #include "qsa_strip.h"
 // The top half of a first chunk has a common dense prefix; test every physical panel.
 #if defined(KUTACC_FEATURE_SPARSE_QK_16X256)
+// One 64-byte load supplies both halves. Interleaving zero in the low
+// halfword preserves every BF16 payload, without a conversion or rounding.
+#ifdef SGLANG_KUTACC_PV_ZIP
+static const bool use_pv_zip = [] {
+    const char* v = std::getenv("SGLANG_KUNPENG_QWEN4_QSA_ZIP");
+    return v && std::strcmp(v, "1") == 0;
+}();
+#endif
+static inline void pv_prefill(float* acc, const qsa_strip::Values& tile, int length) {
+#ifdef SGLANG_KUTACC_PV_ZIP
+    if (use_pv_zip) return kutacc::tiles::sparse_pv256(acc, tile.v, tile.a, tile.b, length);
+#endif
+    qsa_strip::pv(acc, tile, length);
+}
+// A small non-mirrored query set. The original split-rows route takes
+// precedence. Coordinates are still physical and may repeat or be unsorted.
+static const bool qsa_direct_mode = [] {
+    const char* env = std::getenv("SGLANG_KUNPENG_QWEN4_QSA_DIRECT");
+    return env && !std::strcmp(env, "2");
+}();
+__attribute__((noinline)) static void direct_qsa(
+    const BF* query, const BF* keys, const BF* values,
+    int64_t k_stride, int64_t v_stride, int64_t key_rows,
+    const int32_t* ids, int n, float scale, qsa_strip::State& s) {
+    using namespace qsa_strip;
+    s.maximum = -INFINITY;
+    s.denom = 0.f;
+    std::fill_n(s.acc, width, 0.f);
+    Values tile;
+    constexpr int ahead = 16;
+    for (int first = 0; first < n; ) {
+        const int length = std::min(n-first, block);
+        for (int j = 0; j < length; j += 8) {
+            const int size = std::min(8, length - j);
+            const BF* ptrs[8];
+            float scores[8];
+            for (int i = 0; i < size; ++i) {
+                const int u = first + j + i;
+                const int id = ids[u];
+                TORCH_CHECK(id >= 0 && id < key_rows, "QSA invalid physical KV slot");
+                ptrs[i] = keys + id*k_stride;
+                tile.v[j+i] = values + id*v_stride;
+                if (u < n - ahead) {
+                    const int future = ids[u + ahead];
+                    if (future >= 0 && future < key_rows) {
+                        for (int d = 0; d < width; d += 32) {
+                            __builtin_prefetch(keys + future*k_stride + d, 0, 3);
+                            __builtin_prefetch(values + future*v_stride + d, 0, 3);
+                        }
+                    }
+                }
+            }
+            if (size == 8) dot8_bf16_d256(query, ptrs, scores);
+            else for (int i = 0; i < size; ++i) scores[i] = dot_bf16(query, ptrs[i], width);
+            for (int i = 0; i < size; ++i)
+                weights(scores[i]*scale, s, tile.a[j+i], tile.b[j+i]);
+        }
+        pv_prefill(s.acc, tile, length);
+        first += length;
+    }
+}
 // Reuse one packed query across equal 32-key panels in the causal front.
 static void score_causal_front(const qsa_strip::Inputs& x, int begin, int end) {
     using namespace qsa_strip;
@@ -441,7 +510,7 @@ static void score_causal_front(const qsa_strip::Inputs& x, int begin, int end) {
             kutacc::sparse_qk_bf16_16x256(packed, k, 32, scores);
             for (int i = 0; i < 16; i++) {
                 for (int l = 0; l < 32; l++) weights(scores[i * 32 + l] * x.scale, st[i], tile.a[l], tile.b[l]);
-                pv(st[i].acc, tile, 32);
+                pv_prefill(st[i].acc, tile, 32);
             }
         }
         for (int i = 0; i < 16; i++) {
@@ -452,14 +521,56 @@ static void score_causal_front(const qsa_strip::Inputs& x, int begin, int end) {
     }
 }
 
+// Collect adjacent low-occupancy panels into a contiguous interval in each
+// query's already-sorted list. Retain the original order within every row.
+static const int sparse_ratio = [] {
+    auto* v = std::getenv("SGLANG_KUNPENG_QWEN4_QSA_SPARSE_RATIO");
+    if (!v) return 0;
+    char* end = nullptr;
+    long t = std::strtol(v, &end, 10);
+    return end != v && !*end && t >= 1 && t <= 64 ? int(t) : 0;
+}();
+__attribute__((noinline)) static void direct_span(const qsa_strip::Inputs& x, int r,
+        int begin, int end, qsa_strip::State& s) {
+    using namespace qsa_strip;
+    const auto* ids = x.ids + r*x.slot_stride;
+    const auto* q = x.q + r*x.q_stride;
+    for (int j = begin; j < end; j += block) {
+        const int n = std::min(block, end-j);
+        Values tile;
+        for (int a = 0; a < n; a += 8) {
+            const int m = std::min(n-a, 8);
+            const BF* keys[8];
+            float z[8];
+            for (int i = 0; i < m; ++i) {
+                const auto slot = x.slot(ids,j+a+i);
+                keys[i] = x.ptr(x.k,x.local_k,slot);
+                tile.v[a+i] = x.ptr(x.v,x.local_v,slot);
+            }
+            if (m == 8) dot8_bf16_d256(q,keys,z);
+            else for (int i = 0; i < m; ++i) z[i] = dot_bf16(q, keys[i], width);
+            for (int i = 0; i < m; ++i)
+                weights(z[i] * x.scale,s,tile.a[a+i],tile.b[a+i]);
+        }
+        pv_prefill(s.acc,tile,n);
+    }
+}
 // Preserve each query's selected order. Equal logical group IDs can share
 // scores only after all four physical slots have been compared.
+template <bool Stream = false>
 __attribute__((noinline)) static void score_sparse_range(const qsa_strip::Inputs& x, int r,
-                                                         const int32_t* logical, bool paired) {
+                                                         const int32_t* logical, bool paired,
+                                                         qsa_strip::State* keep = nullptr,
+                                                         int* positions = nullptr, bool last = true,
+                                                         int64_t group_end = INT64_MAX,
+                                                         int direct_ratio = sparse_ratio) {
     using namespace qsa_strip;
-    State state[16] = {};
+    State storage[Stream ? 1 : 16] = {};
+    auto* state = Stream ? keep + r : storage;
     int cursor[16] = {};
     int stop[16];
+    int pending[16];
+    const int ratio = svcnth() == 32 ? direct_ratio : 0;
     alignas(64) uint8_t packed[kutacc::kSparseQkPackBytes];
     alignas(64) float score[16 * 256];
     const void* keys[256];
@@ -469,13 +580,17 @@ __attribute__((noinline)) static void score_sparse_range(const qsa_strip::Inputs
         groups[i] = logical + (paired ? virtual_qrow(r + i) : r + i) * 512;
         state[i].count = x.counts[r + i];
         TORCH_CHECK(state[i].count >= 0 && state[i].count <= x.capacity && state[i].count < 2052);
-        state[i].maximum = -INFINITY;
+        if constexpr (Stream)
+            cursor[i] = positions[r + i];
+        else
+            state[i].maximum = -INFINITY;
+        pending[i] = cursor[i];
     }
     for (;;) {
         int low = 0x7fffffff;
         for (int i = 0; i < 16; i++)
             if (cursor[i] + 4 <= state[i].count) low = std::min(low, groups[i][cursor[i] / 4]);
-        if (low == 0x7fffffff) break;
+        if (low == 0x7fffffff || low >= group_end) break;
         TORCH_CHECK(low >= 0 && low < 0x7fffff00);
         const int base = low & ~63;
         for (int i = 0; i < 16; i++) {
@@ -509,6 +624,18 @@ __attribute__((noinline)) static void score_sparse_range(const qsa_strip::Inputs
         }
         int k = (n + 15) & ~15;
         ok = ok && n > 0;
+        if (ratio) {
+            int useful = 0;
+            for (int i = 0; i < 16; ++i) useful += stop[i]-cursor[i];
+            if (ok && 16*k >= ratio*useful) {
+                for (int i = 0; i < 16; ++i) cursor[i] = stop[i];
+                continue;
+            }
+            for (int i = 0; i < 16; ++i) {
+                if (cursor[i] > pending[i]) direct_span(x,r+i,pending[i],cursor[i],state[i]);
+                pending[i] = stop[i];
+            }
+        }
         if (ok) {
             if (!ready) {
                 kutacc::sparse_qk_pack_bf16_16x256(x.q + r * 256, packed);
@@ -540,9 +667,19 @@ __attribute__((noinline)) static void score_sparse_range(const qsa_strip::Inputs
                         weights(z[u] * x.scale, s, tile.a[pos], tile.b[pos]);
                     }
                 }
-                pv(s.acc, tile, m);
+                pv_prefill(s.acc, tile, m);
             }
             cursor[i] = stop[i];
+        }
+    }
+    if (ratio) {
+        for (int i = 0; i < 16; ++i)
+            if (cursor[i] > pending[i]) direct_span(x,r+i,pending[i],cursor[i],state[i]);
+    }
+    if constexpr (Stream) {
+        if (!last) {
+            for (int i = 0; i < 16; i++) positions[r + i] = cursor[i];
+            return;
         }
     }
     for (int i = 0; i < 16; i++) {
@@ -613,6 +750,161 @@ struct LocalKV {
         return {keys, values, map};
     }
 };
+#if defined(__ARM_FEATURE_SVE) && defined(KUTACC_FEATURE_SPARSE_QK_16X256)
+// Keep all query states live across disjoint, ordered parts of the history.
+// Each part fits one reusable mirror. Physical pages that do not fit remain
+// readable through Inputs::ptr. Only an optimization for a single request.
+static bool stream_sparse_rows(qsa_strip::Inputs x, const int32_t* logical, float* scratch, int64_t bytes,
+                               int64_t rows, int64_t team, bool paired) {
+    using namespace qsa_strip;
+    constexpr int groups = 512, ratio = 4;
+    if (team <= 0 || rows <= 0 || rows > bytes / int64_t(sizeof(State)) || team > rows) return false;
+    auto logical_row = [&](int64_t r) { return (paired ? int64_t(virtual_qrow(r)) : r) * groups; };
+    constexpr int page = LocalKV::page, panel = 64;
+    const int64_t pages = (x.key_rows + page - 1) / page;
+    const int64_t pitch = (pages + 63) & ~int64_t(63);
+    const int64_t meta = sizeof(State) * rows + sizeof(int) * (2 * rows + 2 * pages) + team * pitch;
+    const int64_t offset = (meta + 63) & ~int64_t(63);
+    const int64_t page_bytes = 2 * width * sizeof(BF) * page;
+    if (bytes < offset + page_bytes || reinterpret_cast<uintptr_t>(scratch) % 64) return false;
+    const int64_t room = (bytes - offset) / page_bytes;
+    // Leave one spare page for a non-page-aligned starting slot.
+    const int64_t step = (room - 1) * page / (ratio * panel) * panel;
+    if (step <= 0) return false;
+    int64_t end = 0;
+    for (int64_t r = 0; r < rows; ++r) {
+        if (x.counts[r] < groups * ratio || x.counts[r] >= (groups + 1) * ratio ||
+            x.counts[r] > x.capacity) return false;
+        int last = logical[logical_row(r) + groups - 1];
+        if (last < 0 || int64_t(last) >= x.key_rows / ratio) return false;
+        end = std::max(end, int64_t(last) + 1);
+    }
+    static const bool hybrid = [] {
+        const auto* v = std::getenv("SGLANG_KUNPENG_QWEN4_QSA_HYBRID");
+        return v && std::strcmp(v, "1") == 0;
+    }();
+    if (end * ratio <= LocalKV::capacity && !(paired && hybrid)) return false;
+    auto* state = reinterpret_cast<State*>(scratch);
+    auto* cursor = reinterpret_cast<int*>(state + rows);
+    auto* stop = cursor + rows;
+    auto* map = stop + rows;
+    auto* order = map + pages;
+    auto* hits = reinterpret_cast<uint8_t*>(order + pages);
+    auto* keys = reinterpret_cast<BF*>(reinterpret_cast<uint8_t*>(scratch) + offset);
+    auto* values = keys + room * page * width;
+    auto* invalid = hits;
+    std::fill_n(invalid, team, uint8_t(0));
+    kutacc::parallel_for(0, team, 1, [&](int64_t lo, int64_t hi) {
+        for (int w = lo; w < hi; ++w) {
+            for (int64_t r = (w * rows) / team; r < ((w + 1) * rows) / team; ++r) {
+                const auto* g = logical + logical_row(r);
+                if (g[0] < 0 || !std::is_sorted(g, g + groups)) invalid[w] = 1;
+                ::new (static_cast<void*>(state + r)) State{};
+                state[r].maximum = -INFINITY;
+                cursor[r] = 0;
+            }
+        }
+    });
+    if (std::find(invalid, invalid + team, 1) != invalid + team) return false;
+    x.local_k = keys;
+    x.local_v = values;
+    x.table = map;
+    const auto* counts = x.counts;
+    x.counts = stop;
+    const int64_t words = pitch / 64;
+    // Existing pitch is one byte per page rounded to 64. Two bitmaps
+    // need only a quarter of that pitch. Leave the mirror offset unchanged.
+    if (reinterpret_cast<uintptr_t>(hits) % alignof(uint64_t)) return false;
+    auto* seen = reinterpret_cast<uint64_t*>(hits) + words;
+    for (int64_t start = 0; start < end; start += step) {
+        const bool last = start + step >= end;
+        kutacc::parallel_for(0, team, 1, [&](int64_t lo, int64_t hi) {
+            for (int w = lo; w < hi; ++w) {
+                auto* used = reinterpret_cast<uint64_t*>(hits + w * pitch);
+                std::fill_n(used, words, uint64_t(0));
+                for (int64_t r = (w * rows) / team; r < ((w + 1) * rows) / team; ++r) {
+                    const auto* g = logical + logical_row(r);
+                    const auto* ids = x.ids + r * x.slot_stride;
+                    int j = cursor[r];
+                    for (; j < groups * ratio && g[j / ratio] < start + step; j += ratio) {
+                        const auto id = x.slot(ids, j);
+                        const auto p = id / page;
+                        used[p >> 6] |= uint64_t(1) << (p & 63);
+                    }
+                    // Preserve the generic path's 8-key grouping at a window boundary.
+                    stop[r] = last ? counts[r] : (paired ? j : (j & ~7));
+                }
+            }
+        });
+        int n = 0;
+        std::fill_n(map, pages, -1);
+        std::fill_n(seen, words, uint64_t(0));
+        for (int w = 0; w < team && n < room; ++w) {
+            const auto* used = reinterpret_cast<const uint64_t*>(hits + w * pitch);
+            for (int64_t word = 0; word < words && n < room; ++word) {
+                auto fresh = used[word] & ~seen[word];
+                seen[word] |= fresh;
+                while (fresh && n < room) {
+                    const int p = int(word * 64 + __builtin_ctzll(fresh));
+                    order[n] = p;
+                    map[p] = n++ * page;
+                    fresh &= fresh - 1;
+                }
+            }
+        }
+        if (n) kutacc::parallel_for(0, n, 1, [&](int64_t lo, int64_t hi) {
+            for (int64_t j = lo; j < hi; ++j) {
+                int64_t src = int64_t(order[j]) * page;
+                size_t copy = std::min<int64_t>(page, x.key_rows - src) * width * sizeof(BF);
+                std::memcpy(keys + j * page * width, x.k + src * width, copy);
+                std::memcpy(values + j * page * width, x.v + src * width, copy);
+            }
+        });
+        kutacc::parallel_for(0, team, 1, [&](int64_t lo, int64_t hi) {
+            TORCH_CHECK(svcnth() == 32);
+            for (int w = lo; w < hi; ++w) {
+                if (paired) {
+                    if (!hybrid) {
+                        for (int r = w * 16; r < rows; r += team * 16)
+                            score_sparse_range<true>(x, r, logical, true, state, cursor, last);
+                        continue;
+                    }
+                    // Data-dependent work per worker, excluding the incomplete causal tail.
+                    // The dense case keeps a 256-slot KV band hot while visiting all its
+                    // 16-query strips. Otherwise defer low-occupancy rectangles across
+                    // the full wave to feed the original ordered eight-key dot product.
+                    const int64_t fence = std::min(start + step, end);
+                    int64_t used = 0;
+                    for (int r = w * 16; r < rows; r += team * 16)
+                        for (int i = r; i < r + 16; ++i) used += (stop[i] - cursor[i]) & ~3;
+                    const bool dense = used >= 3 * (fence - start) * ratio;
+                    const int64_t span = dense ? panel : step;
+                    const int direct = dense ? 0 : 4;
+                    for (int64_t a = start; a < fence; a += span) {
+                        const int64_t b = std::min(a + span, fence);
+                        for (int r = w * 16; r < rows; r += team * 16)
+                            score_sparse_range<true>(x, r, logical, true, state, cursor,
+                                                     last && b == end, b, direct);
+                    }
+                    continue;
+                }
+                for (int64_t r = (w * rows) / team; r < ((w + 1) * rows) / team; ++r) {
+                    auto& s = state[r];
+                    s.count = stop[r];
+                    for (int j = cursor[r]; j < s.count; j += block) advance<false>(x, r, j, s);
+                    cursor[r] = s.count;
+                    if (last) {
+                        const float inv = s.denom > 0.f ? 1.f / s.denom : 0.f;
+                        auto* dst = x.out + r * x.out_stride;
+                        for (int d = 0; d < width; ++d) dst[d] = BF(s.acc[d] * inv);
+                    }
+                }
+            }
+        });
+    }
+    return true;
+}
+#endif
 } // namespace
 
 void qwen4_qsa_attention_window(at::Tensor q, at::Tensor k, at::Tensor v, at::Tensor slots, at::Tensor counts,
@@ -646,12 +938,14 @@ void qwen4_qsa_attention_window(at::Tensor q, at::Tensor k, at::Tensor v, at::Te
     const int64_t v_stride0 = v.stride(0), v_stride1 = v.stride(1);
     const int64_t out_stride0 = out.stride(0), out_stride1 = out.stride(1);
     const int64_t slots_stride0 = slots.stride(0);
+    const int64_t split_words = slots.dim() == 2 ? workers * dv + rows * (2 * slots.size(1) + 1) : -1;
+    const bool striped = scratch.numel() == split_words + workers;
     // When there are fewer queries than workers, split QK by selected keys
     // and PV by independent value columns. Never reduce reordered partial sums.
     if (rows > 0 && rows < workers && heads == 1 && kv_heads == 1 && dim == 256 && dv == 256 &&
         slots.dim() == 2 && slots.size(0) == rows && slots.stride(1) == 1 && counts.is_contiguous() &&
         counts.numel() == rows && scratch.is_contiguous() &&
-        scratch.numel() == workers * dv + rows * (2 * slots.size(1) + 1)) {
+        (scratch.numel() == split_words || striped)) {
         constexpr int64_t stripe = 32; // one 64-byte line of BF16 V
         int64_t lanes = std::min<int64_t>(workers / rows, dv / stripe);
         if (lanes > 1) {
@@ -665,18 +959,49 @@ void qwen4_qsa_attention_window(at::Tensor q, at::Tensor k, at::Tensor v, at::Te
                     const auto* query = qp + r * q_stride0;
                     const auto* row = ids + r * slots_stride0;
                     const int64_t last = n * (lane + 1) / lanes;
+                    float high = -INFINITY;
                     for (int64_t j = n * lane / lanes; j < last; ++j) {
                         const int64_t slot = row[j];
                         TORCH_CHECK(slot >= 0 && slot < key_rows, "QSA invalid physical KV slot");
                         if (j + 4 < last && row[j + 4] >= 0 && row[j + 4] < key_rows)
                             for (int64_t d = 0; d < dim; d += stripe)
                                 __builtin_prefetch(kp + row[j + 4] * k_stride0 + d, 0, 1);
-                        beta[r * cap + j] = dot_bf16(query, kp + slot * k_stride0, dim) * float(scale);
+                        const float score = dot_bf16(query, kp + slot * k_stride0, dim) * float(scale);
+                        beta[r * cap + j] = score;
+                        if (striped) high = std::max(high, score);
                     }
+                    if (striped) sp[split_words + t] = high;
                 }
             });
+            if (striped) {
+                // Max is prefix-composable. The denominator is not: keep its
+                // complete FP32 recurrence on one worker and in key order.
+                const auto* peaks = sp + split_words;
+                kutacc::parallel_for(0, rows * lanes, 1, [&](int64_t begin, int64_t end) {
+                    for (auto t = begin; t < end; ++t) {
+                        const int64_t r = t / lanes, lane = t % lanes, n = ns[r];
+                        float mx = -INFINITY;
+                        for (int64_t u = r * lanes; u < t; ++u) mx = std::max(mx, peaks[u]);
+                        const int64_t last = r * cap + n * (lane + 1) / lanes;
+                        for (int64_t j = r * cap + n * lane / lanes; j < last; ++j) {
+                            const float score = beta[j], next = std::max(mx, score);
+                            const float a = mx - next, b = score - next;
+                            alpha[j] = a == 0.f ? 1.f : std::exp(a);
+                            beta[j] = b == 0.f ? 1.f : std::exp(b);
+                            mx = next;
+                        }
+                    }
+                });
+            }
             kutacc::parallel_for(0, rows, 1, [&](int64_t begin, int64_t end) {
                 for (auto r = begin; r < end; ++r) {
+                    if (striped) {
+                        float denom = 0.f;
+                        for (int64_t j = r * cap; j < r * cap + ns[r]; ++j)
+                            denom = denom * alpha[j] + beta[j];
+                        inv[r] = denom > 0.f ? 1.f / denom : 0.f;
+                        continue;
+                    }
                     float mx = -INFINITY, denom = 0.f;
                     for (int64_t j = r * cap; j < r * cap + ns[r]; ++j) {
                         const float score = beta[j], next = std::max(mx, score);
@@ -726,6 +1051,28 @@ void qwen4_qsa_attention_window(at::Tensor q, at::Tensor k, at::Tensor v, at::Te
     if (rows > 128 && heads == 1 && kv_heads == 1 && dim == 256 && dv == 256 &&
         scratch.numel() >= workers * dv + local_words && scratch.is_contiguous() && k.is_contiguous() &&
         v.is_contiguous()) {
+#if defined(__ARM_FEATURE_SVE) && defined(KUTACC_FEATURE_SPARSE_QK_16X256)
+        static const bool stream = [] {
+            const char* v = std::getenv("SGLANG_KUNPENG_QWEN4_QSA_WAVE");
+            return v && std::strcmp(v, "1") == 0;
+        }();
+        // PR387 provides a virtual row permutation for the original paired
+        // graph only. Other graphs keep the regular unpermuted row order.
+        const auto* stream_ids = paired
+            ? (workers == 32 ? logical : nullptr)
+            : (!logical && indices.defined() && indices.dim() == 2 &&
+               indices.size(0) == rows && indices.size(1) == 512 && indices.is_contiguous() &&
+               indices.scalar_type() == at::kInt ? indices.data_ptr<int32_t>() : nullptr);
+        if (stream && stream_ids && slots.dim() == 2 &&
+            slots.size(0) == rows && slots.stride(1) == 1 && counts.is_contiguous() &&
+            counts.numel() == rows && k_stride0 == 256 && v_stride0 == 256 && q_stride0 == 256 &&
+            out_stride0 == 256 && svcnth() == 32 &&
+            stream_sparse_rows({qp, kp, vp, ids, ns, op, nullptr, nullptr, nullptr,
+                                q_stride0, out_stride0, slots_stride0, key_rows, slots.size(1),
+                                float(scale), prefetch_enabled},
+                               stream_ids, sp, scratch.numel() * int64_t(sizeof(float)), rows,
+                               workers, paired)) return;
+#endif
         local = LocalKV::fill(sp + workers * dv, key_rows, kp, vp, ids, ns, rows, slots_stride0, slots.size(1));
     }
     const int64_t strip_limit = slots.size(1);
@@ -751,6 +1098,24 @@ void qwen4_qsa_attention_window(at::Tensor q, at::Tensor k, at::Tensor v, at::Te
         };
         kutacc::parallel_for(0, rows * heads, 1, [&](int64_t begin, int64_t end) {
 #if defined(__ARM_FEATURE_SVE)
+#if defined(KUTACC_FEATURE_SPARSE_QK_16X256)
+            if constexpr (!decltype(cached)::value) {
+                if (qsa_direct_mode && svcnth() == 32 && rows <= 4 * workers &&
+                    heads == 1 && kv_heads == 1 && dim == 256 && dv == 256 &&
+                    slots.dim() == 2 && slots.size(0) == rows && slots.stride(1) == 1 &&
+                    counts.is_contiguous() && counts.numel() == rows) {
+                    for (auto r = begin; r < end; ++r) {
+                        TORCH_CHECK(ns[r] >= 0 && ns[r] <= strip_limit, "QSA bad row count");
+                        qsa_strip::State s;
+                        direct_qsa(qp + r*q_stride0, kp, vp, k_stride0, v_stride0, key_rows,
+                           ids + r*slots_stride0, ns[r], float(scale), s);
+                        const float inv = s.denom > 0.f ? 1.f / s.denom : 0.f;
+                        for (int d = 0; d < 256; ++d) op[r*out_stride0+d] = BF(s.acc[d]*inv);
+                    }
+                    return;
+                }
+            }
+#endif
             // SVE VL is per thread: qualify on the worker which runs dot8.
             const bool dot8_eligible = rows > 128 && dim == 256 && svcnth() == 32;
             if constexpr (decltype(cached)::value) {
@@ -1008,16 +1373,72 @@ void qwen4_qsa_snapshot(at::Tensor state_ids, at::Tensor raw_state, at::Tensor r
     }
 }
 
+// Dense real verification rows only. Preserve both destinations, including
+// the last writer of repeated physical slots. Validate before any store.
+void qwen4_qsa_write_kv(at::Tensor keys, at::Tensor values, at::Tensor loc, at::Tensor k, at::Tensor v) {
+    for (const auto* x : {&keys, &values, &k, &v})
+        TORCH_CHECK(x->device().is_cpu() && x->scalar_type() == at::kBFloat16 &&
+                    x->dim() == 3 && x->is_contiguous());
+    TORCH_CHECK(keys.sizes() == values.sizes() && k.sizes() == v.sizes() &&
+                keys.sizes().slice(1) == k.sizes().slice(1) && loc.device().is_cpu() &&
+                loc.is_contiguous() && loc.dim() == 1 && loc.numel() == k.size(0) &&
+                k.size(1) > 0 && k.size(2) > 0);
+    // Shared DDR pools may be disjoint views of one backing allocation.
+    const auto separate = [](const at::Tensor& a, const at::Tensor& b) {
+        const auto p = reinterpret_cast<uintptr_t>(a.data_ptr());
+        const auto q = reinterpret_cast<uintptr_t>(b.data_ptr());
+        return p < q ? q - p >= a.nbytes() : p - q >= b.nbytes();
+    };
+    TORCH_CHECK(separate(keys, values) && separate(keys, k) && separate(keys, v) &&
+                separate(values, k) && separate(values, v) && separate(keys, loc) && separate(values, loc));
+    const auto* rows = loc.data_ptr<int64_t>();
+    const auto n = loc.numel(), width = k.size(1) * k.size(2);
+    for (int64_t i = 0; i < n; ++i)
+        TORCH_CHECK(rows[i] >= 0 && rows[i] < keys.size(0), "QSA invalid physical KV slot");
+    const auto *ks = k.data_ptr<BF>(), *vs = v.data_ptr<BF>();
+    auto *kd = keys.data_ptr<BF>(), *vd = values.data_ptr<BF>();
+    for (int64_t i = 0; i < n; ++i) {
+        std::memcpy(kd + rows[i] * width, ks + i * width, sizeof(BF) * width);
+        std::memcpy(vd + rows[i] * width, vs + i * width, sizeof(BF) * width);
+    }
+}
+
 // Only valid real rows may reach main KV. Never scatter a padded sentinel.
 void qwen4_put_real(at::Tensor pool, at::Tensor loc, at::Tensor values, at::Tensor qsl) {
     TORCH_CHECK(qsl.scalar_type() == at::kInt && qsl.is_contiguous() && qsl.numel() >= 3);
     const int64_t live = qsl.data_ptr<int32_t>()[qsl.numel() - 2];
     TORCH_CHECK(live > 0 && live <= values.size(0) && loc.numel() == values.size(0));
+    // Draft Extend buckets include a trailing storage segment. Its locations
+    // can be sentinels. Only the prefix ending at qsl[-2] is materialized.
+    static const bool fast = [] {
+        auto* v = std::getenv("SGLANG_KUNPENG_QWEN4_DRAFT_KV");
+        return v && std::strcmp(v,"1")==0;
+    }();
+    if (fast && live <= kutacc::get_thread_num() && pool.device().is_cpu() &&
+        values.device().is_cpu() && loc.device().is_cpu() && pool.dim()==3 &&
+        values.dim()==3 && pool.sizes().slice(1)==values.sizes().slice(1) &&
+        pool.scalar_type()==at::kBFloat16 && values.scalar_type()==at::kBFloat16 &&
+        loc.scalar_type()==at::kLong && loc.dim()==1 && loc.is_contiguous() &&
+        pool.is_contiguous() && values.is_contiguous()) {
+        auto* dst = pool.data_ptr<BF>();
+        const auto* src = values.data_ptr<BF>();
+        const auto* slots = loc.data_ptr<int64_t>();
+        const int64_t pitch = values.size(1)*values.size(2);
+        const auto p = reinterpret_cast<uintptr_t>(dst), q = reinterpret_cast<uintptr_t>(src);
+        TORCH_CHECK(p < q ? q-p >= pool.nbytes() : p-q >= values.nbytes());
+        for (int64_t i = 0; i < live; ++i)
+            TORCH_CHECK(slots[i]>=0 && slots[i]<pool.size(0), "Invalid Draft Extend KV slot");
+        for (int64_t i = 0; i < live; ++i)
+            std::memcpy(dst+slots[i]*pitch,src+i*pitch,pitch*sizeof(BF));
+        return;
+    }
     pool.index_copy_(0, loc.narrow(0, 0, live), values.narrow(0, 0, live));
 }
 TORCH_LIBRARY_FRAGMENT(sgl_kernel, m) {
     m.def("qwen4_put_real(Tensor(a!) pool, Tensor loc, Tensor values, Tensor qsl) -> ()");
     m.impl("qwen4_put_real", qwen4_put_real);
+    m.def("qwen4_qsa_write_kv(Tensor(a!) keys, Tensor(b!) values, Tensor loc, Tensor k, Tensor v) -> ()");
+    m.impl("qwen4_qsa_write_kv", qwen4_qsa_write_kv);
     m.def("qwen4_topk_window(Tensor q, Tensor kv, Tensor weight, Tensor tables, Tensor lengths, Tensor cur, "
           "Tensor(a!) output, Tensor(b!) scratch, int topk, int coord, int mode, int start, int rows) -> ()");
     m.impl("qwen4_topk_window", qwen4_topk_window);
@@ -1065,6 +1486,7 @@ QSA_GRAPH_REGISTER(qwen4_qsa_prepare_window)
 QSA_GRAPH_REGISTER(qwen4_qsa_project_window)
 QSA_GRAPH_REGISTER(qwen4_qsa_expand)
 QSA_GRAPH_REGISTER(qwen4_put_real)
+QSA_GRAPH_REGISTER(qwen4_qsa_write_kv)
 // Keep all query/length coordinates global. The paged index scorer reads
 // only its own output window. Each visible logical page gets a local number.
 static void local_index_topk(at::Tensor q, at::Tensor kv, at::Tensor weight, at::Tensor table,

@@ -15,6 +15,7 @@
  */
 
 #include <ATen/Tensor.h>
+#include "cpu_kunpeng/qwen4/moe_capacity.h"
 
 #include "register_graph_kernels.h"
 
@@ -32,6 +33,18 @@ void igemm_fusedmoe_down_graph(at::Tensor moe_silu_int8, at::Tensor experts_w2,
 {
     int64_t num_local_experts = experts_offset.size(0) - 1;
     int64_t recv_tokens = experts_offset.data_ptr<int32_t>()[num_local_experts];
+
+    if (token_ids.dim() == 1 && qwen4::use_live_prefix(experts_offset, recv_tokens, token_ids.size(0)) &&
+        experts_w2.dim() == 3 && experts_w2.size(0) == num_local_experts &&
+        moe_silu_int8.dim() == 2 && moe_silu_int8.size(0) == token_ids.size(0) &&
+        moe_silu_int8.size(1) == experts_w2.size(2) &&
+        moe_silu_scale.dim() >= 1 && moe_silu_scale.size(0) == token_ids.size(0) &&
+        moe_down.dim() == 2 && moe_down.size(0) == token_ids.size(0) &&
+        moe_down.size(1) == experts_w2.size(1)) {
+        igemm_fusedmoe_down_kunpeng(moe_silu_int8, experts_w2, moe_silu_scale, experts_w2_scale,
+                                  token_ids, experts_offset, moe_down, tmpx, tmpy, tmp_scales);
+        return;
+    }
 
     igemm_fusedmoe_down_kunpeng(
         moe_silu_int8.slice(0, 0, recv_tokens),

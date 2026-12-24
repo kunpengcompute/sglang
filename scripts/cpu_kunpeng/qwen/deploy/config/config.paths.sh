@@ -22,5 +22,6 @@ export TVM_IMPORT_PYTHON_PATH="$TL_ROOT/3rdparty/tvm/python" # 与该 TVM 配套
 export SGLANG_KUNPENG_NOROOT_PROXY_PATH="$PERF_TUNE" # 工具查找 root_proxy 的位置
 export SGLANG_ENABLE_NOROOT_USER=1 # 服务以当前用户运行，管理操作交给授权代理
 export PATH="$(dirname "$CXX"):$(dirname "$PYTHON"):$PATH" # 优先使用所选编译器和解释器
+export CMAKE_BIN=/usr/bin/cmake # 使用与系统模块目录配套的 CMake
 export BUILD_JOBS=16 # CMake 并行编译任务数
 export KERNEL_BUILD_RECEIPT="" # pack 默认为本部署的 KERNEL_BUILD.json，复用时填匹配的构建记录

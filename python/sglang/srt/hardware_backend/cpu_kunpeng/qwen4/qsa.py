@@ -8,11 +8,15 @@ per query so visibility is floor((logical_position + 1) / compress_ratio).
 
 from __future__ import annotations
 
+from sglang.srt.hardware_backend.cpu_kunpeng.q4_native import native_path
+import os
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Callable
 
+import os
 import torch
+from sglang.srt.hardware_backend.cpu_kunpeng.q4_native import load_library, register_dispatch
 from sglang.srt.graph import is_capturing, ops, register_op
 
 Allocator = Callable[[tuple[int, ...], torch.dtype], torch.Tensor]
@@ -37,6 +41,9 @@ def register() -> None:
         "qwen4_qsa_snapshot",
     ):
         register_op(name, lambda *args: [], getattr(torch.ops.sgl_kernel, name))
+    write = getattr(torch.ops.sgl_kernel, "qwen4_qsa_write_kv", None)
+    if write is not None:
+        register_op("qwen4_qsa_write_kv", lambda *args: [], write)
 
 
 def _zeros(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
@@ -183,6 +190,14 @@ class QSAWorkspace:
         )
 
 
+@lru_cache(None)
+def _register_window(path):
+    lib = load_library(path)
+    register_dispatch("q4_qsa_projection_window", lib.q4_qsa_project_dispatch)
+    register_op("q4_qsa_projection_window", lambda *args: [])
+    return lib
+
+
 def index_projection(module, source, panels, layout, rank, world, workspace):
     from .linear import qsa_projection
 
@@ -216,6 +231,17 @@ def index_projection(module, source, panels, layout, rank, world, workspace):
             sw = validate_readable_weight_scale(module, 640)
             scratch = ops.alloc_buffer(2 * 4096 * 640 + 1024, dtype=torch.bfloat16)
             out = ops.alloc_buffer(4096 * 640, dtype=torch.bfloat16).view(4096, 640)
+            import os
+
+            path = native_path()
+            if path and layout["prefix"].dtype == torch.int32:
+                mode = int(os.environ.get("KUTACC_Q4_QSA_PROJ_WINDOW_MODE", "0"))
+                if 1 <= mode <= 6:
+                    _register_window(path)
+                    ops.q4_qsa_projection_window(
+                        panels[key], module.weight, sw, sx, layout["prefix"], out, scratch, rank * 256, mode
+                    )
+                    return out
             ops.qwen4_qsa_project_window(
                 panels[key], module.weight, sw, sx, layout["prefix"], out, scratch, rank * 256
             )
@@ -251,6 +277,8 @@ def qsa_forward(
     attention_tp_rank: int = 0,
     attention_tp_size: int = 1,
     target_verify: bool = False,
+    draft_bucket: bool = False,
+    tail=None,
 ) -> torch.Tensor:
     """Apply QSA to already-normalized/rotated main-Q and stored main-K/V.
 
@@ -290,13 +318,36 @@ def qsa_forward(
         and rows == 2 * attention_tp_size
     )
     shard_index = (
-        is_capturing()
+        tail is None
+        and is_capturing()
         and attention_tp_size == 16
         and (rows > 128 or full_verify)
         and rows % attention_tp_size == 0
     )
     score_rows = rows // attention_tp_size if shard_index else -1
     score_start = attention_tp_rank * score_rows if shard_index else 0
+    draft_window = (
+        not target_verify and tail is None and (verify or draft_bucket)
+        and os.getenv("SGLANG_KUNPENG_QWEN4_DRAFT_INDEX_TP") == "1"
+    )
+    if (
+        ((target_verify and verify and os.getenv("SGLANG_KUNPENG_QWEN4_QSA_INDEX_TP") == "1")
+         or draft_window)
+        and not shard_index
+        and is_capturing()
+        and 0 < rows <= workspace.attention_scratch.shape[0]
+        and (rows > 1 or (draft_window and verify and not target_verify
+                          and os.getenv("SGLANG_KUNPENG_QWEN4_QSA_LOCAL_OUTPUT") == "1"))
+        and 1 < attention_tp_size
+        and 0 <= attention_tp_rank < attention_tp_size
+    ):
+        # The rank-major gather must end on a complete query window.
+        # Surplus ranks repeat a valid window, discarded after the gather.
+        window = (rows + attention_tp_size - 1) // attention_tp_size
+        if rows % window == 0:
+            shard_index = True
+            score_rows = window
+            score_start = (attention_tp_rank * window) % rows
     sliced = shard_index and rows == 4096 and not verify and ratio == 4 and indices.shape[1] == 512
     prepare_op = ops.qwen4_qsa_prepare_window if sliced else ops.qwen4_qsa_prepare
     extra_prepare = (score_start,) if sliced else ()
@@ -329,6 +380,17 @@ def qsa_forward(
         checkpoint_offset,
         *extra_prepare,
     )
+    if tail is not None:
+        # prepare consumed the original qsl/prefix and published every KV,
+        # compressed key and partial group. Only narrow its read-side outputs.
+        q, iq = tail.select(q), tail.select(iq)
+        tables = tail.select(tables)
+        lengths = ops.tensor_binary(tail.select(lengths), tail.active, 1)
+        rows = tail.take.numel()
+        query_start_loc, prefix_lens = tail.qsl, tail.prefix
+        req_indices = req_indices[:rows]
+        indices, selected = indices[:rows], selected[:rows]
+        counts, output = counts[:rows], output[:rows]
     key_read, value_read, index_read = k_cache, v_cache, compressed_cache
     # SME packs K into private scratch itself. Keep only high-reuse V and IK snapshots.
     padded_keys = (k_cache.shape[0] + 1023) // 1024 * 1024
@@ -350,29 +412,78 @@ def qsa_forward(
     topk_op = ops.qwen4_topk_window if shard_index else ops.paged_mqa_logits_topk_kunpeng
     # The paired KuTACC implementation needs no extra per-window panel arena.
     # The queried workspace covers both token balance and split-KV metadata.
-    topk_op(
-        iq,
-        index_read,
-        workspace.head_weights[:rows],
-        tables,
-        lengths,
-        workspace.one[:rows],
-        indices,
-        workspace.index_scratch,
-        indices.shape[1],
-        1,
-        1 if rows <= workspace.attention_scratch.shape[0] else 0,
-        score_start,
-        score_rows,
+    local_output = (
+        shard_index
+        and is_capturing()
+        and rows <= workspace.attention_scratch.shape[0]
+        and 0 < score_rows <= rows
+        and (target_verify or verify or draft_bucket)
+        and os.getenv("SGLANG_KUNPENG_QWEN4_QSA_LOCAL_OUTPUT") == "1"
     )
+    score_stride = 1
+    if local_output:
+        # Each synthetic sequence has one query. Retain its original logical
+        # prefix, page map and position. Only rebase the view of the query axis.
+        windows = rows // score_rows
+        if rows % score_rows == 0 and attention_tp_size % windows == 0:
+            score_stride = attention_tp_size // windows
+        score_group, unused_lane = divmod(attention_tp_rank, score_stride)
+        score_start = (score_group * score_rows) % rows
+        segment = slice(score_start, score_start + score_rows)
+        # Allocate graph-owned output directly, never promote fixed storage
+        # to shared memory. The subsequent gather owns this storage's last use.
+        local_indices = ops.alloc_buffer(
+            score_rows * indices.shape[1], dtype=indices.dtype, alignment=64
+        ).view(score_rows, indices.shape[1])
+        # Only ranked windows wholly beyond the consumed prefix are discarded.
+        # Keep the fixed collective, dtype, and every rank's KV preparation.
+        if unused_lane or score_group * score_rows >= rows:
+            ops.zero_(local_indices)
+        else:
+            topk_op(
+                iq[segment],
+                index_read,
+                workspace.head_weights[segment],
+                tables[segment],
+                lengths[segment],
+                workspace.one[segment],
+                local_indices,
+                workspace.index_scratch,
+                indices.shape[1],
+                1,
+                1,
+                0,
+                score_rows,
+            )
+    else:
+        topk_op(
+            iq,
+            index_read,
+            workspace.head_weights[:rows],
+            tables,
+            lengths,
+            workspace.one[:rows],
+            indices,
+            workspace.index_scratch,
+            indices.shape[1],
+            1,
+            1 if rows <= workspace.attention_scratch.shape[0] else 0,
+            score_start,
+            score_rows,
+        )
     if shard_index:
-        # A new graph-owned storage is required: the fixed workspace must not
-        # be upgraded in place to SHM. Dtype views preserve the I32 raw bytes.
-        local_indices = ops.contiguous_kunpeng(indices[score_start : score_start + score_rows])
+        if not local_output:
+            # Never promote the fixed workspace to shared memory.
+            local_indices = ops.contiguous_kunpeng(indices[score_start : score_start + score_rows])
         gathered = ops.shm_batched_allgather_kunpeng(
             local_indices.view(torch.bfloat16).view(1, -1), attention_tp_size
         )
-        indices = gathered.view(torch.int32).view(rows, indices.shape[1])
+        if score_stride > 1 and rows > score_rows:
+            # The first rank of each group owns the next contiguous window.
+            windows = gathered.view(torch.int32).view(attention_tp_size, -1)
+            indices = ops.contiguous_kunpeng(windows[::score_stride]).view(rows, indices.shape[1])
+        else:
+            indices = gathered.view(torch.int32).view(-1, indices.shape[1])[:rows]
     paired = sliced and req_indices.numel() == 1
     ops.qwen4_qsa_expand(
         indices,
@@ -417,13 +528,32 @@ def qsa_forward(
         # Graph-private scratch for underoccupied speculative rows, never a persistent KV copy.
         if (
             is_capturing()
-            and verify
+            and (
+                verify
+                or (draft_bucket and tail is None
+                    and os.getenv("SGLANG_KUNPENG_QWEN4_DRAFT_COLUMNS") == "1")
+            )
             and 0 < rows <= workspace.attention_scratch.shape[0] // 2
+            # Two workers per query give each worker half of V but each
+            # must still visit all slots. Let DIRECT own the entire row.
+            and not (
+                scratch.shape[0] // rows == 2
+                and os.getenv("SGLANG_KUNPENG_QWEN4_QSA_DIRECT") == "2"
+                and os.getenv("SGLANG_KUNPENG_QWEN4_QSA_TWO") == "1"
+            )
             and tuple(q.shape[1:]) == (1, 256)
             and tuple(key_read.shape[1:]) == (1, 256)
             and key_read.shape == value_read.shape
         ):
             words = scratch.numel() + rows * (2 * selected.shape[1] + 1)
+            if target_verify:
+                from os import getenv
+
+                if getenv("SGLANG_KUNPENG_QWEN4_QSA_COEFF") == "1":
+                    # One FP32 maximum per worker. Only request this extension
+                    # if the matching native QSA update is installed.
+                    if hasattr(torch.ops.sgl_kernel, "qwen4_qsa_write_kv"):
+                        words += scratch.shape[0]
             scratch = ops.alloc_buffer(words, dtype=torch.float32, alignment=64)
         # Only graph prefill gets a per-call HBW mirror. Keep the DDR cache
         # authoritative and let finalize reuse this storage between layers.
@@ -440,9 +570,16 @@ def qsa_forward(
         ):
             pages64 = (key_read.shape[0] + 63) // 64
             # FP32 accumulators, BF16 K+V, then two I32 arrays for page selection.
-            words = scratch.numel() + 16384 * 256 + 2 * pages64
+            words = scratch.numel() + min(272 * 1024, max(16384, pages64 * 64)) * 256 + 2 * pages64
             scratch = ops.alloc_buffer(words, dtype=torch.float32, alignment=64)
-        attn_op = ops.qwen4_qsa_attention_window if sliced else ops.qwen4_qsa_attention
+        # Retain the original TopK order. Only its already-computed logical
+        # indices are additionally consumed by the native attention kernel.
+        use_window = sliced or (
+            is_capturing() and not verify and not read_snapshot and rows > 128
+            and req_indices.numel() == 1 and ratio == 4 and indices.shape[1] == 512
+            and os.environ.get("SGLANG_KUNPENG_QWEN4_QSA_WAVE") == "1"
+        )
+        attn_op = ops.qwen4_qsa_attention_window if use_window else ops.qwen4_qsa_attention
         attn_op(
             q,
             key_read,
@@ -452,6 +589,6 @@ def qsa_forward(
             output,
             scratch,
             q.shape[-1] ** -0.5,
-            *((indices, paired) if sliced else ()),
+            *((indices, paired) if use_window else ()),
         )
     return output

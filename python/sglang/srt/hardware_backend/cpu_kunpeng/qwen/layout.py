@@ -11,10 +11,22 @@ from functools import lru_cache
 import torch
 
 
+class Q4BA2Tail:
+    """Capture-only handoff. All four buffers are graph-owned dense outputs."""
+    __slots__ = ("z", "b", "a")
+
+    def __init__(self, z, b, a):
+        self.z, self.b, self.a = z, b, a
+
+
 def split_gdn_projection(
     qkvz, ba, key_heads, value_heads, key_dim, value_dim, *, forward_batch=None
 ):
     rows = qkvz.shape[0]
+    if type(ba) is Q4BA2Tail:
+        if (key_heads, value_heads, key_dim, value_dim) != (1, 2, 128, 128):
+            raise ValueError("Qwen4 direct BA2 output requires HK1 HV2 DK128 DV128")
+        return qkvz, ba.z, ba.b, ba.a
     k_width = key_heads * key_dim
     v_width = value_heads * value_dim
     qkv_width = 2 * k_width + v_width

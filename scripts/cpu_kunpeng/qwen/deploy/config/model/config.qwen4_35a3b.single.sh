@@ -12,16 +12,16 @@ export SGLANG_KUNPENG_QWEN4=1 # 启用 Qwen4 专属模型接入
 export SGLANG_KUNPENG_QWEN_VISION=0 # 本版仅文本
 export EP_SIZE=16 # 复用 TP16 的 16 个 rank 切分专家
 export WORLD_SIZE=16 # 单机 PP1
-export CONTEXT_LENGTH=17536 # 16k 输入、1k 输出及 128 行余量
-export MAX_TOTAL_TOKENS=141312 # 全部活跃请求共享的 KV 槽上限
+export CONTEXT_LENGTH=1048704 # 1M 总上下文（1023K 输入 + 1K 输出），另留 128 个槽
+export MAX_TOTAL_TOKENS=1056768 # 共享 KV 池，1M 加 8192 个预留槽
 export MAX_RUNNING_REQUESTS=8 # 本版支持 1 至 8
 
 # 每 rank 的 HBW 与 DDR
 export SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB=0 # 图池按私有池剩余容量分配
-export SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=0 # GDN 验证快照放 DDR，持久状态另行管理
+export SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=1 # 活动状态与卷积使用 HBW，四步 SSM 存入 DDR
 export SGLANG_KUNPENG_SWAP_KV_IN=0 # 共享 DDR 直接读取，不建 GQA 换入镜像
 export SGLANG_KUNPENG_KV_SHARE_GROUP=4 # 主 KV 每 4 个 rank 一组
-export SGLANG_KUNPENG_INDEXER_SHARE_GROUP=8 # 索引每 8 个 rank 一组
+export SGLANG_KUNPENG_INDEXER_SHARE_GROUP=4 # 索引与主 KV 保持同组
 export SGLANG_KUNPENG_INDEXER_K_FP8=0 # 索引 K 保持 BF16
 export SGLANG_KUNPENG_SWAP_INDEX_K_IN=0 # 索引常驻 DDR
 export SGLANG_KUNPENG_SWAP_INDEX_K_BLOCKWISE=0 # 关闭分块换入
@@ -38,5 +38,12 @@ export SGLANG_KUNPENG_GRAPH_CACHE_SIZE=192 # 图缓存条目上限
 export SGLANG_KUNPENG_QWEN_DRAFT_EXTEND_BUCKETS="4,8,16,24,32" # 首次 Draft Extend 捕获，空串按实长
 export SGLANG_KUNPENG_QWEN_DRAFT_EXTEND_PAD=0 # 不叠加旧 Draft 填充
 export SGLANG_KUNPENG_EXTEND_POWER_2_PADDING=0 # 不使用旧 Prefill 桶
-export PREFILL_GRAPH_WARMUP_TOKENS="" # 跳过独立 Prefill 桶预热，保留启动请求
+export PREFILL_GRAPH_WARMUP_TOKENS="2048,4096" # 预热恢复尾块与完整块，完成后清空前缀树
 export SGLANG_KUNPENG_QWEN_INTERLEAVE_CHUNKS=2 # 有 Decode 等待时每两个 Prefill 批次让出一次
+
+# 单机前缀树及 MTP。每 4096 输入行保存两次状态。
+export QWEN_PREFIX_CACHE=1
+export SGLANG_KUNPENG_QWEN_GDN_TRANSPOSE=4
+export SGLANG_Q4_IDLE_GEN2=1
+export KUTACC_FUSEDMOE_TILEBUF=6144
+export KUTACC_INT8_LARGE_M_MACRO_M96=1

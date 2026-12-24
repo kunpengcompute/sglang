@@ -1,4 +1,4 @@
-// Experimental FP32 block recurrence. Included inside qwen36_gdn_decode.cpp's
+// FP32 block recurrence. Included inside qwen36_gdn_decode.cpp's
 // private namespace, after the existing BF16 and pre-token snapshot helpers.
 // Original public workspace and checkpoint ABIs are unchanged. Scratch is a
 // bounded worker stack object, not persistent state or a graph pool allocation.
@@ -77,6 +77,7 @@ __attribute__((always_inline, target("sme"))) inline void gdn_sme_mm16_pair(
     }
 }
 
+
 __attribute__((always_inline, target("sme"))) inline void gdn_sme_pack_qk(
     const uint16_t *q, const uint16_t *k, const float *qs, const float *ks,
     int64_t start, int64_t count, int64_t qh, int64_t q_heads, GdnSmeScratch &s)
@@ -111,15 +112,22 @@ void gdn_prepare_common_call(const uint16_t *q, const uint16_t *k,
     gdn_sme_prepare_common(q, k, qs, ks, start, count, common, scratch);
 }
 
+
 __arm_new("za") __attribute__((target("sme")))
 void gdn_sme_chunk16(const uint16_t *q, const uint16_t *k, const uint16_t *v,
                      const float *qscale, const float *kscale, float *state,
                      uint16_t *output, int64_t start, int64_t count,
                      int64_t qh, int64_t vh, int64_t q_heads,
                      int64_t v_heads, int64_t value_dim, int64_t first,
-                     GdnSmeScratch &s, const float *common, bool dual) __arm_streaming {
+                     GdnSmeScratch &s, const float *common, bool dual, bool transpose) __arm_streaming {
     const auto pv = svptrue_b32();
-    gdn_sme_pack_qk(q, k, qscale, kscale, start, count, qh, q_heads, s);
+#ifdef SGLANG_KUTACC_GDN_TILES
+    const bool full = transpose && count == 16;
+    if (full)
+        kutacc::tiles::gdn_pack_full16(q, k, qscale, kscale, start, qh, q_heads, s.qt, s.kt);
+    else
+#endif
+        gdn_sme_pack_qk(q, k, qscale, kscale, start, count, qh, q_heads, s);
     if (common) {
         for (int64_t i = 0; i < 256; i += 16) {
             svst1_f32(pv, s.kk + i, svld1_f32(pv, common + i));
@@ -144,34 +152,51 @@ void gdn_sme_chunk16(const uint16_t *q, const uint16_t *k, const uint16_t *v,
     //       - sum_{j<i} beta_i R_ij (k_i^T k_j) D_j.
     // R_ij is a short product of the original per-token exp(g), never E_i/E_j
     // (which could be 0/0 for strong decay). Forward substitution is FP32.
+#ifdef SGLANG_KUTACC_GDN_TILES
+    if (full) kutacc::tiles::gdn_scale_full16(s.qk, s.kk, s.a, s.beta, s.decay);
+#else
+    constexpr bool full = false;
+#endif
     float cumulative = 1.0f;
     for (int64_t i = 0; i < count; ++i) {
         cumulative *= s.decay[i];
         s.prefix[i] = cumulative;
-        float ratio = 1.0f;
-        for (int64_t j = i; j >= 0; --j) {
-            s.qk[i * 16 + j] *= ratio;
-            s.kk[i * 16 + j] *= s.beta[i] * ratio;
-            ratio *= s.decay[j];
+        if (!full) {
+            float ratio = 1.0f;
+            for (int64_t j = i; j >= 0; --j) {
+                s.qk[i * 16 + j] *= ratio;
+                s.kk[i * 16 + j] *= s.beta[i] * ratio;
+                ratio *= s.decay[j];
+            }
         }
         const auto vv = gdn_sme_load_bf16(
             pv, v + ((start + i) * v_heads + vh) * value_dim + first);
         auto d = svmul_f32_x(pv, svsub_f32_x(pv, vv,
                     svmul_n_f32_x(pv, svld1_f32(pv, s.ks + i * 16), cumulative)),
                     svdup_f32(s.beta[i]));
-        for (int64_t j = 0; j < i; ++j)
-            d = svmls_n_f32_x(pv, d, svld1_f32(pv, s.delta + j * 16), s.kk[i * 16 + j]);
+        if (!full) {
+            for (int64_t j = 0; j < i; ++j)
+                d = svmls_n_f32_x(pv, d, svld1_f32(pv, s.delta + j * 16), s.kk[i * 16 + j]);
+        }
         svst1_f32(pv, s.delta + i * 16, d);
         // Future tokens are causally masked before the O matrix multiply.
-        for (int64_t j = i + 1; j < count; ++j)
-            s.qk[i * 16 + j] = 0.0f;
+        if (!full) {
+            for (int64_t j = i + 1; j < count; ++j)
+                s.qk[i * 16 + j] = 0.0f;
+        }
     }
+
+#ifdef SGLANG_KUTACC_GDN_TILES
+    if (full) kutacc::tiles::gdn_solve_full16(s.delta, s.kk);
+#endif
 
     // O = diag(E) Q S0 + lower(R .* QK^T) D. Pack only the small score
     // matrix into K-major A; no full-history scores or persistent KV copies.
-    for (int64_t j = 0; j < count; ++j)
-        for (int64_t i = 0; i < count; ++i)
-            s.a[j * 16 + i] = s.qk[i * 16 + j];
+    if (!full) {
+        for (int64_t j = 0; j < count; ++j)
+            for (int64_t i = 0; i < count; ++i)
+                s.a[j * 16 + i] = s.qk[i * 16 + j];
+    }
     gdn_sme_mm16(s.a, 16, s.delta, 16, s.product, 16, count, 16, count);
     for (int64_t i = 0; i < count; ++i) {
         const auto o = svmla_n_f32_x(pv, svld1_f32(pv, s.product + i * 16),
@@ -191,11 +216,19 @@ void gdn_sme_chunk16(const uint16_t *q, const uint16_t *k, const uint16_t *v,
     // pairing two key-row blocks does not add a worker buffer or change stripes.
     for (int64_t base = 0; base < 128; base += dual ? 32 : 16) {
         auto *a2 = s.qt, *product2 = s.qt + 256;
-        for (int64_t j = 0; j < count; ++j)
-            for (int64_t d = 0; d < 16; ++d) {
-                s.a[j * 16 + d] = s.kt[(base + d) * 16 + j];
-                if (dual) a2[j * 16 + d] = s.kt[(base + 16 + d) * 16 + j];
-            }
+#ifdef SGLANG_KUTACC_GDN_TILES
+        if (full) {
+            kutacc::tiles::transpose16(s.kt + base * 16, s.a);
+            if (dual) kutacc::tiles::transpose16(s.kt + (base + 16) * 16, a2);
+        } else
+#endif
+        {
+            for (int64_t j = 0; j < count; ++j)
+                for (int64_t d = 0; d < 16; ++d) {
+                    s.a[j * 16 + d] = s.kt[(base + d) * 16 + j];
+                    if (dual) a2[j * 16 + d] = s.kt[(base + 16 + d) * 16 + j];
+                }
+        }
         if (dual)
             gdn_sme_mm16_pair(s.a, a2, 16, s.weighted, 16,
                              s.product, product2, 16, 16, 16, count);
@@ -225,6 +258,11 @@ void gdn_prefill_columns16_sme(const uint16_t *q, const uint16_t *k, const uint1
                               const float *common = nullptr, const float *decays = nullptr,
                               bool dual = false) {
     GdnSmeScratch scratch;
+    static const bool transpose = [] {
+        const auto *mode = std::getenv("SGLANG_KUNPENG_QWEN_GDN_TRANSPOSE");
+        const auto *model = std::getenv("SGLANG_KUNPENG_QWEN4");
+        return model && !std::strcmp(model, "1") && mode && !std::strcmp(mode, "4");
+    }();
     for (int64_t token = start; token < end;) {
         snapshot_tracked_state(track, token, state, 128, value_dim, first, 16);
         int64_t stop = std::min(token + kGdnSmeBlock, end);
@@ -241,7 +279,7 @@ void gdn_prefill_columns16_sme(const uint16_t *q, const uint16_t *k, const uint1
         }
         gdn_sme_chunk16(q, k, v, qs, ks, state, output, token, stop - token,
                         qh, vh, q_heads, v_heads, value_dim, first, scratch,
-                        common ? common + (token / 16) * 512 : nullptr, dual);
+                        common ? common + (token / 16) * 512 : nullptr, dual, transpose);
         token = stop;
     }
 }

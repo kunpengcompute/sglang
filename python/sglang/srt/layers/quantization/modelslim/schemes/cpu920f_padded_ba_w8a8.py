@@ -37,6 +37,11 @@ class CPU920FPaddedBAW8A8Dynamic(CPU920FModelSlimW8A8Dynamic):
             runtime_plan = tuple(torch.ops.sgl_kernel.igemm_find_optimal_tiling_plan(m, 32, k))[1:]
         if runtime_plan != layer._cpu920f_w8a8_pack_plan:
             raise ValueError('Runtime BA tiling differs from the loaded weight pack')
+        project = getattr(layer, "compact_projection", None)
+        if project is not None:
+            compact = project(layer, x, bias)
+            if compact is not None:
+                return compact
         output = super().apply_weights(layer, x, bias)
         from sglang.srt.graph import ops
         return ops.contiguous_kunpeng(output[:, :layer._cpu920f_ba_logical_n])

@@ -19,8 +19,11 @@ DEPLOY_CONFIG=$(realpath "$DEPLOY_CONFIG")
 source "$DEPLOY_TOOLS/tools/deployment_defaults.sh"
 qwen_load_config "$DEPLOY_CONFIG"
 if [[ "${QWEN_PREFIX_CACHE:-0}" != 0 && "$action" != status && "$action" != stop ]]; then
-  echo '本版保留 --disable-radix-cache。请在单机或 PD 公共配置中设置 QWEN_PREFIX_CACHE=0' >&2
-  exit 2
+  if [[ "$QWEN_PREFIX_CACHE" != 1 || "${SGLANG_KUNPENG_QWEN4:-0}" != 1 ||
+        "${DEPLOY_MODE:-single}" != single || "${SGLANG_KUNPENG_INDEXER_SHARE_GROUP:-}" != 4 ]]; then
+    echo '前缀缓存仅支持 Qwen4 单机四 rank 索引共享组，其他配置请保留 --disable-radix-cache' >&2
+    exit 2
+  fi
 fi
 mode=${DEPLOY_MODE:-single}
 if [[ "$mode" != single && "$mode" != pd ]]; then
@@ -36,8 +39,8 @@ fi
 if [[ "${SGLANG_KUNPENG_QWEN4:-0}" == 1 ]]; then
   if [[ "$mode" != single || "$TP_SIZE" != 16 || "$EP_SIZE" != 16 || "$PP_SIZE" != 1 ||
         "$NNODES" != 1 || "$SGLANG_KUNPENG_SWAP_KV_IN" != 0 || "$MAX_RUNNING_REQUESTS" -lt 1 || "$MAX_RUNNING_REQUESTS" -gt 8 ||
-        "$SGLANG_KUNPENG_KV_SHARE_GROUP" != 4 || "$SGLANG_KUNPENG_INDEXER_SHARE_GROUP" != 8 ]]; then
-    echo 'Qwen4 requires a single TP16/EP16 node, 1..8 requests, DDR groups 4/8 and KV swap off' >&2
+        "$SGLANG_KUNPENG_KV_SHARE_GROUP" != 4 || ( "$SGLANG_KUNPENG_INDEXER_SHARE_GROUP" != 4 && "$SGLANG_KUNPENG_INDEXER_SHARE_GROUP" != 8 ) ]]; then
+    echo 'Qwen4 requires a single TP16/EP16 node, 1..8 requests, DDR groups 4/4 or 4/8 and KV swap off' >&2
     exit 2
   fi
 fi

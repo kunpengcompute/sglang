@@ -1055,6 +1055,8 @@ class SchedulerOutputProcessorMixin:
         i: int,
     ) -> None:
         seq_len = len(req.origin_input_ids) + len(req.output_ids) - 1
+        if getattr(self.tree_cache, "requires_aligned_chunk_snapshots", False):
+            return
         if req.mamba_ping_pong_track_buffer is not None:
             mamba_track_interval = get_global_server_args().mamba_track_interval
             if batch.spec_algorithm.is_none() and seq_len % mamba_track_interval == 0:

@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import logging
 import os
-from pathlib import Path
 import threading
 import time
 import weakref
@@ -43,7 +42,7 @@ from sglang.srt.speculative.kunpeng_sched_spans import (
 )
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.moe.utils import get_moe_a2a_backend
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode, PPProxyTensors
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.utils import (
     is_cpu_920f,
     is_kunpeng_flash_comm,
@@ -968,8 +967,13 @@ class KunpengGraphRunner:
             # ── Extend ──
             if not skip_attn_backend_init:
                 with _sched_span("graph_meta"):
-                    if hasattr(self.model_runner.model, "prepare_forward_batch"):
-                        self.model_runner.model.prepare_forward_batch(forward_batch)
+                    model = self.model_runner.model
+                    late = getattr(model, "layout_on_bind", False) and (
+                        forward_batch.forward_mode.is_target_verify()
+                        or forward_batch.forward_mode.name == "DRAFT_EXTEND"
+                    )
+                    if hasattr(model, "prepare_forward_batch") and not late:
+                        model.prepare_forward_batch(forward_batch)
                     self.model_runner.attn_backend.init_forward_metadata(forward_batch)
 
             if forward_batch.input_embeds is not None:
@@ -2575,6 +2579,9 @@ class KunpengGraphRunner:
         )
         if self._qwen_graph_resources:
             graph_cache_key += (bool(use_hbw),)
+        replay_key = getattr(self.model_runner.model, "kunpeng_replay_key", None)
+        if replay_key is not None:
+            graph_cache_key += replay_key(forward_batch, self.model_runner.server_args.chunked_prefill_size)
 
         # index_share_for_mtp_iteration: the incoming carry (the
         # draft-extend seed for the chain's step 0, or the previous
@@ -2789,6 +2796,9 @@ class KunpengGraphRunner:
                     graph_outputs,
                     external_shm_pool=KunpengGraphRunner._graph_shm_tensor,
                 )
+            bind_args = getattr(self.model_runner.model, "bind_graph_args", None)
+            if bind_args is not None:
+                bind_args(graph)
             graph.has_hidden_states = (not is_pp_output) and hidden_states is not None
 
             # One-time placement receipt during capture, outside warmed timing.

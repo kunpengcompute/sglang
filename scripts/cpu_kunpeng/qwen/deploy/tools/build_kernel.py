@@ -116,15 +116,15 @@ def main(full=False):
                 for name in changed:
                     if (source/name).is_file():
                         os.utime(source/name, None)
-                call(['cmake', '-S', source/'sgl-kernel/csrc/cpu', '-B', build,
+                call([env.get('CMAKE_BIN', 'cmake'), '-S', source/'sgl-kernel/csrc/cpu', '-B', build,
                       '-DCMAKE_BUILD_TYPE=Release', '-DCMAKE_EXPORT_COMPILE_COMMANDS=ON',
                       '-DCMAKE_C_COMPILER='+env['CC'], '-DCMAKE_CXX_COMPILER='+env['CXX'],
                       '-DPython_EXECUTABLE='+str(python), '-DCMAKE_INSTALL_PREFIX='+str(kernel),
                       '-DCMAKE_INSTALL_RPATH='+';'.join(p for p in libraries if p)], 'configure.log')
-                command = ['cmake', '--build', build, '--parallel', env.get('BUILD_JOBS', '16')]
+                command = [env.get('CMAKE_BIN', 'cmake'), '--build', build, '--parallel', env.get('BUILD_JOBS', '16')]
                 if full: command.append('--clean-first')
                 call(command, 'build.log')
-                call(['cmake', '--install', build], 'install.log')
+                call([env.get('CMAKE_BIN', 'cmake'), '--install', build], 'install.log')
                 native = list((kernel/'sgl_kernel').glob('*.so'))
                 if not any(p.name.startswith('common_ops') for p in native):
                     raise RuntimeError('CMake did not install common_ops')

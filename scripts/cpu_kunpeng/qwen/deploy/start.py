@@ -193,7 +193,7 @@ def start(r, logs):
     copy_config(r, env)
     (r/'IMPORT_PATHS.json').write_text(json.dumps(probe, indent=2)+'\n')
     profile = {k: v for k, v in env.items() if k.startswith(('SGLANG_', 'KUTACC_', 'KUPL_', 'MC_'))
-               or k in ('EP_SIZE','PP_SIZE','WORLD_SIZE','HF_HUB_OFFLINE','TRANSFORMERS_OFFLINE',
+               or k in ('QWEN_PREFIX_CACHE','EP_SIZE','PP_SIZE','WORLD_SIZE','HF_HUB_OFFLINE','TRANSFORMERS_OFFLINE',
                         'KMP_AFFINITY','MV2_COMM_WORLD_LOCAL_SIZE','OMP_NUM_THREADS','OMP_PROC_BIND',
                         'PYTHONNOUSERSITE','TORCH_COMPILE_DISABLE','TORCH_USE_KUPL',
                         'SPECULATIVE_DRAFT_MODEL_PATH', 'GLOO_SOCKET_IFNAME', 'IS_PREFILL',
@@ -288,7 +288,7 @@ def start(r, logs):
             if admission['cluster_token'] != os.environ.get('CLUSTER_TOKEN'):
                 raise RuntimeError('PD admission不属于本集群实例')
             from tools import compute_frequency as cores
-            cores.REPLACEMENT_OFFSETS = (16, 37)  # offset19 belongs to Mooncake
+            cores.REPLACEMENT_OFFSETS = tuple(cpu for cpu in cores.REPLACEMENT_OFFSETS if cpu != 19)  # Mooncake
             sampler, state['frequency'] = prepare_compute(r, logs, lambda: checked_warmup(admission['router_url']))
         else:
             state['phase'] = 'FIRST_REQUEST'

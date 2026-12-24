@@ -59,6 +59,7 @@
 // _pp_mtp_evict_rejected_drafts on 920F.  Uses the exact page-alignment
 // formula of verify_mtp_kunpeng so both ranks free identical slot sets.
 
+#include "cpu_kunpeng/qwen4/vocab_lanes.h"
 #include <ATen/ATen.h>
 #include <arm_sve.h>
 #include <torch/all.h>
@@ -586,7 +587,8 @@ std::vector<at::Tensor> verify_mtp_impl(
     at::Tensor req_pool_indices, at::Tensor req_to_token, at::Tensor seq_lens_cpu,
     at::Tensor temperatures, at::Tensor top_ks, at::Tensor top_ps,
     double threshold_single, double threshold_acc,
-    at::Tensor coins, at::Tensor coins_final, bool copy_unfinished_logits)
+    at::Tensor coins, at::Tensor coins_final, bool copy_unfinished_logits, bool tokens_only = false, int64_t shard = 0,
+    bool q4_pack = false, at::IntArrayRef buckets = {})
 {
     CHECK_LAST_DIM_CONTIGUOUS_INPUT(logits);
     CHECK_LAST_DIM_CONTIGUOUS_INPUT(hidden);
@@ -733,6 +735,21 @@ std::vector<at::Tensor> verify_mtp_impl(
     // evict mask [bs*nv] char (0 = keep, 1 = free)
     std::vector<char> evict(bs * nv, 0);
 
+    // Use one independent row per worker. Preserve the original SVE lane
+    // order and tie behaviour, including non-contiguous retrieval indices.
+    const bool rows_first = tokens_only && !prob_mode && nv > 1;
+    TORCH_CHECK(!shard || (rows_first && shard>0 && shard<=32640 && shard%32==0 && V%64==0
+                && V>=64 && svcnth()==32), "Invalid compact lane payload");
+    if (rows_first) {
+        kutacc::parallel_for(0, bs * nv, 1, [&](int64_t start, int64_t end) {
+            for (int64_t row = start; row < end; ++row)
+                node_argmax[row] = shard ? qwen4::merge_lanes(logits_ptr+retr_ptr[row]*V,V,shard)
+                                         : row_argmax_bf16_sve(logits_ptr+retr_ptr[row]*V,V);
+        });
+        if (shard) TORCH_CHECK(std::find(node_argmax.begin(),node_argmax.end(),-1)==node_argmax.end(),
+                               "Invalid lane index or non-finite Qwen4 target logits");
+    }
+
     // ── Pass 1: per-req accept chain (greedy or target-only sampling) + finish + evict ──
     kutacc::parallel_for(0, bs, 1, [&](int64_t start, int64_t end) {
         // Per-thread scratch for the sampling path (kutacc calls this lambda
@@ -802,7 +819,7 @@ std::vector<at::Tensor> verify_mtp_impl(
                 // 1) Per-node-row argmax (each tree node / each logits row has its
                 //    own greedy prediction, mirroring the pre-fusion Python path:
                 //    target_predict = torch.argmax(logits, dim=-1).reshape(bs, nv)).
-                for (int64_t j = 0; j < nv; j++) {
+                if (!rows_first) for (int64_t j = 0; j < nv; j++) {
                     const int64_t flat = retr_ptr[base + j];
                     node_argmax[base + j] = row_argmax_bf16_sve(logits_ptr + flat * V, V);
                 }
@@ -921,19 +938,34 @@ std::vector<at::Tensor> verify_mtp_impl(
     const int64_t Uf = uf_prefix[bs];
     const int64_t M = f_prefix[bs];
 
+    // The private Qwen4 consumer takes only the accepted stream if nobody
+    // finished. Keep unfinished_index intact for Python-side cancellation.
+    const bool one_stream = q4_pack && tokens_only && !prob_mode && U == bs && H > 0;
+    const int64_t second_rows = one_stream ? 0 : Uf;
+    int64_t hidden_rows = K;
+    if (one_stream) {
+        for (const auto cap : buckets) {
+            if (cap >= K && cap <= 32) { hidden_rows = cap; break; }
+        }
+    }
+
     // ---- allocate compact outputs ----
     at::Tensor accepted_tokens_t = at::empty({bs * nv}, logits.options().dtype(at::kInt));
     at::Tensor accepted_offsets_t = at::empty({bs + 1}, logits.options().dtype(at::kInt));
     at::Tensor accepted_cache_loc_t = at::empty({K}, logits.options().dtype(at::kLong));
     at::Tensor accepted_verified_id_t = at::empty({K}, logits.options().dtype(at::kInt));
-    at::Tensor accepted_logits_t = at::empty({K, V}, logits.options());
-    at::Tensor accepted_hidden_t = at::empty({K, H}, hidden.options());
+    at::Tensor accepted_logits_t = at::empty({tokens_only ? 0 : K, V}, logits.options());
+    at::Tensor accepted_hidden_t = at::empty({hidden_rows, H}, hidden.options());
+    if (hidden_rows > K) {
+        std::memset(accepted_hidden_t.data_ptr<at::BFloat16>() + K * H, 0,
+                    (hidden_rows - K) * H * sizeof(at::BFloat16));
+    }
     at::Tensor unfinished_index_t = at::empty({U}, logits.options().dtype(at::kInt));
     at::Tensor unfinished_num_accepted_t = at::empty({U}, logits.options().dtype(at::kInt));
-    at::Tensor unfinished_cache_loc_t = at::empty({Uf}, logits.options().dtype(at::kLong));
-    at::Tensor unfinished_verified_id_t = at::empty({Uf}, logits.options().dtype(at::kInt));
+    at::Tensor unfinished_cache_loc_t = at::empty({second_rows}, logits.options().dtype(at::kLong));
+    at::Tensor unfinished_verified_id_t = at::empty({second_rows}, logits.options().dtype(at::kInt));
     at::Tensor unfinished_logits_t = at::empty({copy_unfinished_logits ? Uf : 0, V}, logits.options());
-    at::Tensor unfinished_hidden_t = at::empty({Uf, H}, hidden.options());
+    at::Tensor unfinished_hidden_t = at::empty({second_rows, H}, hidden.options());
     at::Tensor free_cache_loc_t = at::empty({M}, logits.options().dtype(at::kLong));
 
     int32_t *acc_tok_ptr = accepted_tokens_t.data_ptr<int32_t>();
@@ -965,7 +997,7 @@ std::vector<at::Tensor> verify_mtp_impl(
             for (int64_t j = 0; j < na; j++) {
                 const int64_t flat = retr_ptr[base + j];
                 const int64_t dst = kbase + j;
-                std::memcpy(acc_logits_ptr + dst * V, logits_ptr + flat * V, V * sizeof(at::BFloat16));
+                if (!tokens_only) std::memcpy(acc_logits_ptr + dst * V, logits_ptr + flat * V, V * sizeof(at::BFloat16));
                 acc_cache_ptr[dst] = outloc_ptr[flat];
                 acc_verified_ptr[dst] = accepted_seq[base + j];
             }
@@ -1001,9 +1033,11 @@ std::vector<at::Tensor> verify_mtp_impl(
             // unfinished compact
             if (!finished_ptr[b]) {
                 const int64_t ub = u_prefix[b];
-                const int64_t ufbase = uf_prefix[b];
                 unfin_idx_ptr[ub] = (int32_t)b;
                 unfin_na_ptr[ub] = (int32_t)na;
+            }
+            if (!finished_ptr[b] && !one_stream) {
+                const int64_t ufbase = uf_prefix[b];
                 for (int64_t j = 0; j < na; j++) {
                     const int64_t flat = retr_ptr[base + j];
                     const int64_t dst = ufbase + j;
@@ -1398,6 +1432,69 @@ std::vector<at::Tensor> verify_mtp_compact_kunpeng(
     at::Tensor req_pool_indices, at::Tensor req_to_token, at::Tensor seq_lens_cpu,
     at::Tensor temperatures, at::Tensor top_ks, at::Tensor top_ps,
     double threshold_single, double threshold_acc,
-    at::Tensor coins, at::Tensor coins_final) {
-    return verify_mtp_impl(logits, hidden, candidates, retrieve_index, seq_lens, out_cache_loc, output_ids_len, max_new_tokens, vocab_size, stop_ids_flat, stop_ids_off, eos_ids_flat, eos_ids_off, ignore_eos, nv, page_size, req_pool_indices, req_to_token, seq_lens_cpu, temperatures, top_ks, top_ps, threshold_single, threshold_acc, coins, coins_final, false);
+    at::Tensor coins, at::Tensor coins_final, bool tokens_only, int64_t shard) {
+    return verify_mtp_impl(logits, hidden, candidates, retrieve_index, seq_lens, out_cache_loc, output_ids_len, max_new_tokens, vocab_size, stop_ids_flat, stop_ids_off, eos_ids_flat, eos_ids_off, ignore_eos, nv, page_size, req_pool_indices, req_to_token, seq_lens_cpu, temperatures, top_ks, top_ps, threshold_single, threshold_acc, coins, coins_final, false, tokens_only, shard);
+}
+
+std::vector<at::Tensor> qwen4_verify_pack(
+    at::Tensor logits, at::Tensor hidden, at::Tensor candidates, at::Tensor retrieve_index,
+    at::Tensor seq_lens, at::Tensor out_cache_loc, at::Tensor output_ids_len,
+    at::Tensor max_new_tokens, at::Tensor vocab_size, at::Tensor stop_ids_flat,
+    at::Tensor stop_ids_off, at::Tensor eos_ids_flat, at::Tensor eos_ids_off,
+    at::Tensor ignore_eos, int64_t nv, int64_t page_size,
+    at::Tensor req_pool_indices, at::Tensor req_to_token, at::Tensor seq_lens_cpu,
+    at::Tensor temperatures, at::Tensor top_ks, at::Tensor top_ps,
+    double threshold_single, double threshold_acc,
+    at::Tensor coins, at::Tensor coins_final, int64_t shard, at::IntArrayRef buckets) {
+    return verify_mtp_impl(logits, hidden, candidates, retrieve_index, seq_lens, out_cache_loc, output_ids_len, max_new_tokens, vocab_size, stop_ids_flat, stop_ids_off, eos_ids_flat, eos_ids_off, ignore_eos, nv, page_size, req_pool_indices, req_to_token, seq_lens_cpu, temperatures, top_ks, top_ps, threshold_single, threshold_acc, coins, coins_final, false, true, shard, true, buckets);
+}
+
+TORCH_LIBRARY_FRAGMENT(sgl_kernel, lib) {
+    lib.def(
+        "qwen4_verify_pack("
+        "Tensor logits, Tensor hidden, Tensor candidates, Tensor retrieve_index, "
+        "Tensor(a!) seq_lens, Tensor out_cache_loc, Tensor output_ids_len, "
+        "Tensor max_new_tokens, Tensor vocab_size, "
+        "Tensor stop_ids_flat, Tensor stop_ids_off, "
+        "Tensor eos_ids_flat, Tensor eos_ids_off, "
+        "Tensor ignore_eos, int nv, int page_size, "
+        "Tensor req_pool_indices, Tensor(b!) req_to_token, Tensor(c!) seq_lens_cpu, "
+        "Tensor temperatures, Tensor top_ks, Tensor top_ps, "
+        "float threshold_single, float threshold_acc, "
+        "Tensor coins, Tensor coins_final, int shard, int[] buckets"
+        ") -> Tensor[]", &qwen4_verify_pack);
+
+    lib.def("qwen4_draft_merge(Tensor lanes, int shard) -> Tensor",
+            [](at::Tensor lanes, int64_t shard) {
+        TORCH_CHECK(lanes.device().is_cpu() && lanes.scalar_type()==at::kBFloat16
+                    && lanes.dim()==2 && lanes.size(1)>0 && lanes.size(1)%64==0
+                    && lanes.is_contiguous() && shard>0 && shard<=32640 && shard%32==0);
+        const auto width=lanes.size(1);
+        auto out=at::empty({lanes.size(0),1}, lanes.options().dtype(at::kLong));
+        auto* ids=out.data_ptr<int64_t>();
+        auto* src=lanes.data_ptr<at::BFloat16>();
+        for (int64_t i=0; i<lanes.size(0); ++i) {
+            ids[i]=qwen4::merge_lanes(src+i*width,width,shard);
+            TORCH_CHECK(ids[i]>=0, "invalid Qwen4 Draft vocabulary row");
+        }
+        return out;
+    });
+}
+
+TORCH_LIBRARY_FRAGMENT(sgl_kernel, lib) {
+    lib.def("qwen4_draft_merge_hidden(Tensor lanes, int shard, Tensor hidden) -> (Tensor, Tensor)",
+            [](at::Tensor lanes, int64_t shard, at::Tensor hidden) {
+        TORCH_CHECK(lanes.device().is_cpu() && lanes.scalar_type()==at::kBFloat16
+                    && lanes.dim()==2 && lanes.size(1)>0 && lanes.size(1)%64==0
+                    && lanes.is_contiguous() && shard>0 && shard<=32640 && shard%32==0);
+        const auto width=lanes.size(1);
+        auto out=at::empty({lanes.size(0),1}, lanes.options().dtype(at::kLong));
+        auto* ids=out.data_ptr<int64_t>();
+        auto* src=lanes.data_ptr<at::BFloat16>();
+        for (int64_t i=0; i<lanes.size(0); ++i) {
+            ids[i]=qwen4::merge_lanes(src+i*width,width,shard);
+            TORCH_CHECK(ids[i]>=0, "invalid Qwen4 Draft vocabulary row");
+        }
+        return std::make_tuple(out, hidden.clone());
+    });
 }

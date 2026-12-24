@@ -1026,6 +1026,14 @@ class HybridLinearAttnBackend(AttentionBackend):
         from sglang.srt.hardware_backend.cpu_kunpeng.qwen import enabled
 
         if enabled() and ssm_states.device.type == "cpu":
+            commit = getattr(model, "commit_recurrent_states", None)
+            if commit is not None and commit(
+                    ssm_states, conv_states,
+                    intermediate_state_cache, intermediate_conv_window_cache,
+                    state_indices_tensor, accepted_steps,
+                    mamba_track_indices, mamba_steps_to_track,
+            ):
+                return
             from sglang.srt.hardware_backend.cpu_kunpeng.qwen.speculative import (
                 commit_states,
             )

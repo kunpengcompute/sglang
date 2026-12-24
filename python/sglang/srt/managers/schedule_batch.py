@@ -1831,6 +1831,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         for i, (req, seq_len, pre_len) in enumerate(zip(reqs, seq_lens, prefix_lens)):
             req.req_pool_idx = req_pool_indices[i]
             assert seq_len - pre_len == req.extend_input_len
+            if getattr(self.tree_cache, "requires_aligned_chunk_snapshots", False):
+                self.tree_cache.restore_prefix(req, pre_len)
 
             req.extend_batch_idx += 1
 
@@ -1902,7 +1904,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 req.already_computed = seq_len
             req.is_retracted = False
 
-            if server_args.enable_mamba_extra_buffer():
+            if server_args.enable_mamba_extra_buffer() and not getattr(self.tree_cache, "requires_aligned_chunk_snapshots", False):
                 if use_multi_checkpoints:
                     mamba_track_mask_cpu.append(False)
                     mamba_track_indices_cpu.append(
@@ -2037,7 +2039,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         if use_multi_checkpoints:
             self._prepare_mamba_prefill_checkpoints(reqs)
 
-        if get_global_server_args().enable_mamba_extra_buffer():
+        if get_global_server_args().enable_mamba_extra_buffer() and not getattr(self.tree_cache, "requires_aligned_chunk_snapshots", False):
             self.mamba_track_indices = torch.tensor(
                 mamba_track_indices_cpu,
                 dtype=torch.int64,
@@ -2093,6 +2095,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             ):
                 targets.add(branching_len)
 
+            if getattr(self.tree_cache, 'requires_aligned_chunk_snapshots', False):
+                assert len(reqs) == 1 and prefix_len % stride == 0
+                targets = {t for t in targets if t % stride == 0 and t < len(req.origin_input_ids)}
             req_targets = sorted(
                 target for target in targets if target - prefix_len >= conv_width
             )
@@ -2146,7 +2151,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 tokens, dtype=torch.int32, device=self.device
             )
             self.mamba_checkpoint_indices = (
-                slots.to(dtype=torch.int64, device=self.device)
+                self.req_to_token_pool.mamba_pool.stage_indices(slots).to(dtype=torch.int64, device=self.device)
                 if slots is not None
                 else torch.empty(0, dtype=torch.int64, device=self.device)
             )
@@ -2570,7 +2575,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 self.seq_lens_cpu,
             )
 
-        if get_global_server_args().enable_mamba_extra_buffer():
+        if get_global_server_args().enable_mamba_extra_buffer() and not getattr(self.tree_cache, "requires_aligned_chunk_snapshots", False):
             pin_track = is_pin_memory_available(self.device)
             if len(self.reqs) == 0:
                 self.mamba_track_indices = torch.empty(

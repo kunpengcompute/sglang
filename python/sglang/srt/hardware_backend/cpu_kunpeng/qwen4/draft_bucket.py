@@ -1,5 +1,6 @@
 """Bound the graph shape set for single-node Qwen4 MTP draft extend."""
 
+from sglang.srt.hardware_backend.cpu_kunpeng.q4_native import native_path
 import copy
 import os
 
@@ -63,6 +64,49 @@ def assemble(src, lens, synthetic, capacities):
             and src.out_cache_loc.shape == (m,)
         )
         assert src.spec_info.hidden_states.shape[0] == m
+        if (
+            os.getenv("SGLANG_KUNPENG_QWEN4_BUCKET") == "1"
+            and src.input_ids.device.type == "cpu"
+            and src.spec_info.hidden_states.ndim == 2
+            and src.spec_info.hidden_states.dtype == torch.bfloat16
+            and src.positions.dtype in (torch.int32, torch.int64)
+            and src.out_cache_loc.dtype in (torch.int32, torch.int64)
+            and src.extend_seq_lens.dtype in (torch.int32, torch.int64)
+            and hasattr(torch.ops.sgl_kernel, "qwen4_bucket_inputs")
+        ):
+            layout = src._qwen4_layout
+            h = src.spec_info.hidden_states
+            owner = getattr(src.spec_info, "hidden_storage", None)
+            # Only the original valid prefix may use this zero-filled owner.
+            prepared = (
+                owner is not None and owner.shape == (rows, h.shape[1])
+                and h.is_contiguous() and owner.data_ptr() == h.data_ptr()
+            )
+            pack = (torch.ops.sgl_kernel.qwen4_bucket_prepared if prepared
+                    else torch.ops.sgl_kernel.qwen4_bucket_inputs)
+            (
+                x.input_ids,
+                x.positions,
+                x.out_cache_loc,
+                x.spec_info.hidden_states,
+                rope,
+                req,
+                prefix,
+                qsl,
+                x.extend_seq_lens,
+            ) = pack(
+                [
+                    src.input_ids.to(torch.int64), src.positions, src.out_cache_loc,
+                    owner if prepared else h, layout["rope"], layout["req"],
+                    layout["prefix"], layout["qsl"], src.extend_seq_lens,
+                ],
+                rows, count, lens,
+            )
+            x.extend_seq_lens_cpu = lens + [0] * (count - b)
+            x._qwen4_layout = dict(
+                qsl=qsl, req=req, prefix=prefix, rope=rope, verify=False, checkpoint_offset=0,
+            )
+            return x
         x.input_ids = padded(src.input_ids.to(torch.int64), rows)
         x.positions = padded(src.positions, rows)
         x.out_cache_loc = padded(src.out_cache_loc, rows, -1)
@@ -95,6 +139,47 @@ def assemble(src, lens, synthetic, capacities):
     return x
 
 
+_BUCKET28 = None
+if (native_path() and os.getenv("SGLANG_KUNPENG_QWEN4_BUCKET") == "1"
+        and os.getenv("SGLANG_KUNPENG_QWEN4_CPU_FUSED") == "1"):
+    _BUCKET28 = torch.ops.qwen4_draft_bucket.pack
+
+
+def _pack28(src, b, capacities):
+    spec = src.spec_info
+    lens = src.extend_seq_lens_cpu
+    if (not getattr(spec, "owns_accepted_counts", False) or not isinstance(lens, list)
+            or not 1 <= b <= 8 or len(lens) != b or not all(1 <= n <= 4 for n in lens)
+            or src.mm_input_embeds is not None or src.input_embeds is not None
+            or getattr(spec, "select_index", None) is not None
+            or getattr(src, "_qwen4_draft_step", -1) != -1
+            or src.seq_lens is None or src.extend_start_loc is None):
+        return None
+    rows = next((v for v in capacities if v >= sum(lens)), None)
+    if rows is None:
+        return None
+    h = spec.hidden_states
+    owner = getattr(spec, "hidden_storage", None)
+    axes = getattr(src, "mrope_positions", None)
+    packed = _BUCKET28(
+        [src.input_ids, src.positions, src.out_cache_loc, h, src.seq_lens, src.extend_start_loc,
+         src.req_pool_indices, src.extend_seq_lens, h if owner is None else owner,
+         src.positions if axes is None else axes],
+        rows, 8, lens,
+    )
+    if not packed:
+        return None
+    x = copy.copy(src)
+    x.spec_info = copy.copy(spec)
+    x.batch_size, x._warm_bucket, x._warm_capture_only, x.extend_num_tokens = 8, True, False, rows
+    (x.input_ids, x.positions, x.out_cache_loc, x.spec_info.hidden_states,
+     rope, req, prefix, qsl, x.extend_seq_lens) = packed
+    x.extend_seq_lens_cpu = lens + [0] * (8 - b)
+    x._qwen4_layout = dict(qsl=qsl, req=req, prefix=prefix, rope=rope,
+                           verify=False, checkpoint_offset=0)
+    return x
+
+
 class DraftBuckets:
     """Keep only the menu on the runner. Graph storage belongs to its normal LRU."""
 
@@ -118,6 +203,16 @@ class DraftBuckets:
 
     def forward(self, runner, fb, hbw, kwargs):
         model = runner.model_runner.model
+        if (_BUCKET28 is not None and self.warmed and getattr(model, "layout_on_bind", False)
+                and type(model).__name__ == "Qwen4ExpForCausalLMMTP"
+                and fb.forward_mode.name == "DRAFT_EXTEND"):
+            x = _pack28(fb, fb.batch_size, self.capacities)
+            if x is not None:
+                runner._graph_bindings = None
+                ins = model.get_kunpeng_graph_inputs(x)
+                logits, hidden = runner._graph_forward(x, ins, "DRAFT_EXTEND", use_hbw=hbw, **kwargs)
+                assert hidden.shape[0] == logits.shape[0] == 8
+                return logits[:fb.batch_size], hidden[:fb.batch_size]
         model.prepare_forward_batch(fb)
         runner._graph_bindings = None
         b = fb.batch_size

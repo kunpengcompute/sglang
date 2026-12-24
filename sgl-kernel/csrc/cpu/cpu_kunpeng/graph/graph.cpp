@@ -355,6 +355,38 @@ void Graph::precompute_replay()
     }
 }
 
+// Capture-time only. Callers opt in only for native dispatchers which never
+// replace tensor handles. Dynamic storage and all its aliases are excluded.
+void Graph::bind_stable_args(const std::vector<std::string>& names)
+{
+    const std::unordered_set<std::string> native(names.begin(), names.end());
+    bound_args_.clear();
+    if (native.empty()) return;
+    std::vector<uint8_t> dynamic(cached_tensors_.size(), 0);
+    for (int id : input_view_ids_) dynamic[id] = 1;
+    for (const auto& aliases : input_alias_vids_)
+        for (int id : aliases) dynamic[id] = 1;
+    bound_args_.resize(total_ops_);
+    for (int i = 0; i < total_ops_; ++i) {
+        const int count = op_vid_count_[i], begin = op_vid_begin_[i];
+        if (count == 0 || !native.count(op_records_[i].op_name)) continue;
+        bool fixed = true;
+        for (int j = 0; j < count; ++j) {
+            int vid = flat_vids_[begin + j];
+            // Exclude the entire input storage, including all its views.
+            if (dynamic[vid] || views_[vid].storage_id < num_inputs_) {
+                fixed = false;
+                break;
+            }
+        }
+        if (!fixed) continue;
+        auto& args = bound_args_[i];
+        args.reserve(count);
+        for (int j = 0; j < count; ++j)
+            args.push_back(cached_tensors_[flat_vids_[begin + j]]);
+    }
+}
+
 void Graph::hold_fixed(const std::unordered_map<int, torch::Tensor> &fixed)
 {
     fixed_tensors_.resize(fixed_storage_ids_.size());
@@ -402,9 +434,13 @@ std::vector<torch::Tensor> Graph::run(const std::vector<torch::Tensor> &inputs)
         const int begin = op_vid_begin_[op_idx];
         const int count = op_vid_count_[op_idx];
 
-        op_tensors_.clear();
-        for (int j = 0; j < count; ++j)
-            op_tensors_.push_back(cached_tensors_[flat_vids_[begin + j]]);
+        const bool bound = !bound_args_.empty() && !bound_args_[op_idx].empty();
+        auto& args = bound ? bound_args_[op_idx] : op_tensors_;
+        if (!bound) {
+            args.clear();
+            for (int j = 0; j < count; ++j)
+                args.push_back(cached_tensors_[flat_vids_[begin + j]]);
+        }
 
         if (profile_enabled_) {
             auto ts = std::chrono::high_resolution_clock::now();
@@ -436,7 +472,11 @@ std::vector<torch::Tensor> Graph::run(const std::vector<torch::Tensor> &inputs)
                 std::cout << std::endl;
             }
         }
-        op_dispatch_[op_idx](op_tensors_, op_records_[op_idx].scalar_args);
+        // The alloc_buffer adapter is empty. Preserve its node,
+        // profile boundary, debug/record events and planned tensor storage.
+        if (!(bound && count == 1 &&
+              op_records_[op_idx].op_name == "alloc_buffer"))
+            op_dispatch_[op_idx](args, op_records_[op_idx].scalar_args);
     }
 
     if (profile_enabled_) {

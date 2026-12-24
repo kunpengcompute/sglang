@@ -1,9 +1,15 @@
 """CPU checkpoints for linear, top-k-one Qwen MTP verification."""
 
 import os
+from functools import lru_cache
 
 import torch
 
+from sglang.srt.hardware_backend.cpu_kunpeng.q4_native import (
+    load_library,
+    native_path,
+    register_dispatch,
+)
 from sglang.srt.graph import ops
 
 # Fused verify recurrence (one native call per (layer, batch) instead of one
@@ -38,6 +44,22 @@ def verify_fused_enabled() -> bool:
     return _FUSED_VERIFY
 
 
+def _register_verify_conv(path):
+    from sglang.srt.graph import register_op
+
+    if path in _conv_libraries:
+        return
+    lib = load_library(path)
+    if lib.q4_verify_conv_init() != 1:
+        raise RuntimeError("verify conv SiLU initialization failed")
+    register_dispatch("qwen_conv_verify_roll", lib.q4_verify_conv_dispatch)
+    register_op("qwen_conv_verify_roll", lambda x, *args: [(tuple(x.shape), x.dtype)])
+    _conv_libraries[path] = lib
+
+
+_conv_libraries = {}
+
+
 def verify_conv(x, state, weight, cache_indices, checkpoints, checkpoint_indices):
     # x is the token-major [tokens, dim] qkv partition (dense rows, possibly a
     # strided projection partition); the result keeps that layout.
@@ -48,6 +70,19 @@ def verify_conv(x, state, weight, cache_indices, checkpoints, checkpoint_indices
         # The kernel walks the steps itself and writes each window snapshot
         # straight into the checkpoint block: no per-step gather/slice/stack/
         # fancy-index node is captured, and no repack is required.
+        from sglang.srt.graph import is_capturing
+        path = native_path()
+        mode = os.environ.get("KUTACC_Q4_VCONV_MODE", "1")
+        if (path and mode == "1" and is_capturing()
+                and os.environ.get("SGLANG_KUNPENG_QWEN4") == "1"
+                and x.dtype == torch.bfloat16 and x.device.type == "cpu"
+                and x.ndim == 2 and x.stride(1) == 1 and x.stride(0) >= dim
+                and steps > 0 and dim > 0 and 0 < batch <= 256):
+            _register_verify_conv(path)
+            return ops.qwen_conv_verify_roll(
+                x, state, weight, cache_indices, checkpoints, checkpoint_indices,
+                profile_name=f"qwen_conv_verify_roll@T{x.shape[0]}xS{steps}xC{dim}",
+            )
         return ops.qwen_conv_verify(
             x, state, weight, cache_indices, checkpoints, checkpoint_indices,
             profile_name=(
@@ -68,6 +103,20 @@ def verify_conv(x, state, weight, cache_indices, checkpoints, checkpoint_indices
         )
         checkpoints[checkpoint_indices, step] = local_state
     return torch.stack(outputs, dim=2).transpose(1, 2).reshape(batch * steps, dim)
+
+
+@lru_cache(None)
+def _register_q4_gdn_slab(path):
+    from sglang.srt.graph import register_op
+
+    lib = load_library(path)
+    register_dispatch("qwen_gdn_verify_slab", lib.q4_gdn_slab_dispatch)
+
+    def shape(A, bias, q, k, v, a, b, state, indices, checkpoints, ck_indices):
+        return [(tuple(v.shape), v.dtype)]
+
+    register_op("qwen_gdn_verify_slab", shape)
+    return lib
 
 
 def verify_gdn(
@@ -166,10 +215,25 @@ def verify_gdn(
         v = v.reshape(-1, v.shape[-2], v.shape[-1])
         a = a.reshape(-1, a.shape[-1])
         b = b.reshape(-1, b.shape[-1])
-        workspace = ops.alloc_buffer(
-            batch * (2 * q.shape[1] + 3 * v.shape[2]), dtype=torch.float32
+        from sglang.srt.graph import is_capturing
+        path = native_path()
+        use_slab = (
+            path and is_capturing()
+            and os.environ.get("SGLANG_KUNPENG_QWEN4") == "1"
+            and q.shape[1:] == (1, 128) and v.shape[1:] == (2, 128)
+            and steps > 0 and batch > 0
         )
-        output = ops.qwen_gdn_verify(
+        if use_slab:
+            _register_q4_gdn_slab(path)
+            extra = ()
+        else:
+            workspace = ops.alloc_buffer(
+                batch * (2 * q.shape[1] + 3 * v.shape[2]), dtype=torch.float32
+            )
+            extra = (workspace,)
+        name = "qwen_gdn_verify_slab" if use_slab else "qwen_gdn_verify"
+        op = ops.qwen_gdn_verify_slab if use_slab else ops.qwen_gdn_verify
+        output = op(
             A_log,
             dt_bias,
             q,
@@ -181,9 +245,9 @@ def verify_gdn(
             cache_indices,
             checkpoints,
             checkpoint_indices,
-            workspace,
+            *extra,
             profile_name=(
-                f"qwen_gdn_verify@B{batch}xS{steps}"
+                f"{name}@B{batch}xS{steps}"
                 f"xHQ{q.shape[1]}xHV{v.shape[1]}"
                 f"xDK{q.shape[2]}xDV{v.shape[2]}"
             ),

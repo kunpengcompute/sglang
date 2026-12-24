@@ -86,6 +86,12 @@ def check_qwen4_sdk(env):
         header = Path(env["KUTACC_PREFIX"]) / "include/kutacc.h"
         if not header.is_file() or "KUTACC_FEATURE_SPARSE_QK_16X256" not in header.read_text():
             raise RuntimeError("Qwen4 requires matching KuTACC headers and libkutacc.so with sparse QK")
+        for name in (
+            "kutacc_gdn_sme.h", "kutacc_sparse_pv.h", "kutacc_shared_expert.h",
+            "kutacc_hc_tiles.h", "kutacc_moe_merge.h", "kutacc_conv_verify.h",
+        ):
+            if not (header.parent / name).is_file():
+                raise RuntimeError(f"Qwen4 optimized profile requires {header.parent / name}")
 
 
 def environment(dependencies_only=False):
@@ -166,7 +172,7 @@ imports=imports)))'''.replace('LOAD_MODULES', repr(load_modules))
     if not load_modules:
         probe_env.pop('LD_PRELOAD', None)
     result = subprocess.run([env['PYTHON'], '-B', *([] if load_modules else ['-S']), '-c', code], env=probe_env,
-                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+                            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=360 if os.environ.get('SGLANG_KUNPENG_QWEN4') == '1' else 120)
     if result.returncode:
         raise RuntimeError('运行环境探测失败，进程返回 ' + str(result.returncode) + '：\n'
                            + result.stdout[-2000:] + result.stderr[-6000:])
@@ -275,6 +281,7 @@ def validate_images(version):
         raise RuntimeError('NUMA副本目录已移动或不完整，不能引用其他部署的绝对路径')
 
 
+
 def copy_config(target, env):
     # Keep the three source files together, including for externally maintained configs.
     if env.get("QWEN_MODEL_CONFIG"):
@@ -308,7 +315,7 @@ def check_paths(env):
         paths["TL_ROOT"] = "build/libtilelang_module.so"
     missing = [f"{key}  {Path(env.get(key, '')) / suffix}" for key, suffix in paths.items()
                if not env.get(key) or not (Path(env[key]) / suffix).exists()]
-    if not env.get("DEPLOY_RELEASE") and not shutil.which("cmake"):
+    if not env.get("DEPLOY_RELEASE") and not shutil.which(env.get("CMAKE_BIN", "cmake")):
         missing.append("PATH  cmake")
     if env.get("SGLANG_KUNPENG_QWEN4") == "1":
         if not (Path(env["MODEL_PATH"]) / "quant_model_description.json").is_file():

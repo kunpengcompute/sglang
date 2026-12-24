@@ -15,39 +15,56 @@ def warmup(url, output, flush_urls=None):
     if not raw.strip():
         return
     buckets = [int(value) for value in raw.split(",")]
-    minimum = int(os.environ.get("SGLANG_KUNPENG_EXTEND_PAD_MIN_TOKENS", "64"))
-    if minimum <= 0 or minimum & (minimum - 1):
-        raise ValueError("EXTEND_PAD_MIN_TOKENS must be a positive power of two")
-    expected = [1 << exponent for exponent in range(minimum.bit_length() - 1, 13)]
-    if (os.environ.get("SGLANG_KUNPENG_EXTEND_POWER_2_PADDING") != "1"
-            or int(os.environ.get("SGLANG_KUNPENG_EXTEND_PAD_STEP", "0")) != 0
-            or buckets != sorted(set(buckets)) or not set(buckets).issubset(expected)):
-        raise ValueError("Prefill warmup requires increasing, distinct configured power-of-two buckets through 4096")
+    exact = (os.environ.get("SGLANG_KUNPENG_QWEN4") == "1"
+             and os.environ.get("SGLANG_KUNPENG_EXTEND_POWER_2_PADDING") == "0")
+    if exact:
+        # Prime the checkpoint tail and a full chunk at their true lengths.
+        # Never turn on padding for the sake of warming a graph.
+        expected = [2048, 4096]
+    else:
+        minimum = int(os.environ.get("SGLANG_KUNPENG_EXTEND_PAD_MIN_TOKENS", "64"))
+        if minimum <= 0 or minimum & (minimum - 1):
+            raise ValueError("EXTEND_PAD_MIN_TOKENS must be a positive power of two")
+        expected = [1 << exponent for exponent in range(minimum.bit_length() - 1, 13)]
+        if (os.environ.get("SGLANG_KUNPENG_EXTEND_POWER_2_PADDING") != "1"
+                or int(os.environ.get("SGLANG_KUNPENG_EXTEND_PAD_STEP", "0")) != 0):
+            raise ValueError("Prefill bucket warmup requires power-of-two padding")
+    if buckets != sorted(set(buckets)) or not set(buckets).issubset(expected):
+        raise ValueError(f"Expected increasing, distinct warmup sizes from {expected}")
+    passes = 1 if exact else 2
+    output_tokens = 4 if exact else 1
     client = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     receipt = {"scope": "single request; Target and enabled Draft; no prefix cache retained",
                "buckets": buckets, "unprimed_buckets": [n for n in expected if n not in buckets],
-               "passes": 2, "requests": [], "complete": False}
+               "passes": passes, "exact_lengths": exact, "requests": [], "complete": False}
     write_json(output, receipt)
-    for repeat in range(2):
-        for tokens in buckets:
-            # Token 1 is a valid Qwen vocabulary entry. Length is exact and no
-            # tokenizer/chat-template work can change the bucket being primed.
-            body = {"input_ids": [1] * tokens, "stream": False,
-                    "sampling_params": {"temperature": 0, "max_new_tokens": 1,
-                                        "ignore_eos": True}}
-            request = urllib.request.Request(url + "/generate", json.dumps(body).encode(),
-                                             {"Content-Type": "application/json"})
-            started = time.perf_counter()
-            with client.open(request, timeout=600) as response:
-                result = json.load(response)
-            meta = result.get("meta_info", {})
-            if (result.get("error") or meta.get("prompt_tokens") != tokens
-                    or meta.get("completion_tokens") != 1):
-                raise RuntimeError("Prefill bucket warmup failed: " + str(result))
-            receipt["requests"].append({"tokens": tokens, "pass": repeat + 1,
-                                        "elapsed_s": time.perf_counter() - started,
-                                        "cached_tokens": meta.get("cached_tokens")})
-            write_json(output, receipt)
+    plan = [(n, i + 1, 0) for i in range(passes) for n in buckets]
+    if exact and os.environ.get("QWEN_PREFIX_CACHE") == "1" and buckets == expected:
+        # Graph keys include prefix_len % chunk_size. Replay the synthetic
+        # full chunk to exercise the midpoint checkpoint, not offset zero.
+        plan.append((4096, 2, 2048))
+    for tokens, pass_id, expected_hit in plan:
+        # Distinct prefixes prevent a 2048 hit from turning 4096 into a
+        # second 2048 computation. These IDs never come from a benchmark.
+        ids = [32 + (tokens + i) % 8192 for i in range(tokens)] if exact else [1] * tokens
+        body = {"input_ids": ids, "stream": False,
+                "sampling_params": {"temperature": 0, "max_new_tokens": output_tokens,
+                                    "ignore_eos": True}}
+        request = urllib.request.Request(url + "/generate", json.dumps(body).encode(),
+                                         {"Content-Type": "application/json"})
+        started = time.perf_counter()
+        with client.open(request, timeout=600) as response:
+            result = json.load(response)
+        meta = result.get("meta_info", {})
+        if (result.get("error") or meta.get("prompt_tokens") != tokens
+                or meta.get("completion_tokens") != output_tokens
+                or (exact and meta.get("cached_tokens") != expected_hit)):
+            raise RuntimeError("Prefill bucket warmup failed: " + str(result))
+        receipt["requests"].append({"tokens": tokens, "pass": pass_id,
+                                    "extend_tokens": tokens - expected_hit if exact else None,
+                                    "elapsed_s": time.perf_counter() - started,
+                                    "cached_tokens": meta.get("cached_tokens")})
+        write_json(output, receipt)
     # Requests are complete before flushing; keep captured graphs but release
     # warmup KV/prefix and recurrent request slots through the normal API.
     receipt["flush_responses"] = []
@@ -55,6 +72,9 @@ def warmup(url, output, flush_urls=None):
         request = urllib.request.Request(worker + "/flush_cache?timeout=30", b"{}",
                                          {"Content-Type": "application/json"})
         with client.open(request, timeout=60) as response:
-            receipt["flush_responses"].append({"url": worker, "response": response.read().decode()})
+            message = response.read().decode()
+            if exact and not message.startswith("Cache flushed"):
+                raise RuntimeError(f"Warmup cache flush failed for {worker}: {message}")
+            receipt["flush_responses"].append({"url": worker, "response": message})
     receipt["complete"] = True
     write_json(output, receipt)

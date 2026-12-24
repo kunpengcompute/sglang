@@ -249,6 +249,9 @@ class MambaPool:
             enable=enable_memory_saver
         )
         num_mamba_layers = len(mamba_layer_ids)
+        rows = self._state_rows(size, spec_state_size, cache_params, num_mamba_layers,
+                                device, speculative_num_draft_tokens)
+
         def state_zeros(*, size, dtype, device):
             from sglang.srt.utils import is_kunpeng_hbw_pool
             if str(device) == 'cpu' and is_kunpeng_hbw_pool():
@@ -272,7 +275,7 @@ class MambaPool:
         ):
             conv_state = [
                 state_zeros(
-                    size=(num_mamba_layers, size + 1) + conv_shape,
+                    size=(num_mamba_layers, rows) + conv_shape,
                     dtype=conv_dtype,
                     device=device,
                 )
@@ -295,7 +298,7 @@ class MambaPool:
                 conv_state = _init_amx_conv_state(conv_state)
 
             temporal_state = state_zeros(
-                size=(num_mamba_layers, size + 1) + temporal_state_shape,
+                size=(num_mamba_layers, rows) + temporal_state_shape,
                 dtype=ssm_dtype,
                 device=device,
             )
@@ -308,7 +311,8 @@ class MambaPool:
                 )
                 # Cache intermediate SSM states per draft token during target verify
                 # Shape: [num_layers, size + 1, speculative_num_draft_tokens, HV, K, V]
-                intermediate_ssm_state_cache = checkpoint_zeros(
+                ssm_zeros = getattr(self, "ssm_checkpoint_allocator", checkpoint_zeros)
+                intermediate_ssm_state_cache = ssm_zeros(
                     size=(
                         num_mamba_layers,
                         spec_state_size + 1,
@@ -359,9 +363,7 @@ class MambaPool:
                     f"ssm_state size: {get_tensor_size_bytes(temporal_state) / GB:.2f}GB "
                 )
             # The padded slot 0 is used for writing dummy outputs from padded tokens.
-            self.free_slots = torch.arange(
-                1, self.size + 1, dtype=torch.int64, device=self.device
-            )
+            self.clear()
             self.mem_usage = self.mamba_cache.mem_usage_bytes() / GB
             self.num_mamba_layers = num_mamba_layers
 
@@ -372,8 +374,17 @@ class MambaPool:
     def mamba2_layer_cache(self, layer_id: int):
         return self.mamba_cache.at_layer_idx(layer_id)
 
+    def _state_rows(self, size, spec_size, params, layers, device, draft_tokens):
+        return size + 1
+
     def available_size(self):
         return len(self.free_slots)
+
+    def alloc_active(self, *, restore=False):
+        return self.alloc(1)
+
+    def stage_indices(self, slots):
+        return slots
 
     def alloc(self, need_size: int) -> Optional[torch.Tensor]:
         if need_size > len(self.free_slots):
@@ -417,7 +428,7 @@ class MambaPool:
         return
 
     def fork_from(self, src_index: torch.Tensor) -> Optional[torch.Tensor]:
-        dst_index = self.alloc(1)
+        dst_index = self.alloc_active(restore=True)
         if dst_index is None:
             return None
         self.copy_from(src_index, dst_index)
@@ -520,6 +531,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         speculative_num_draft_tokens: int = None,
         enable_overlap_schedule: bool = True,
         start_layer: Optional[int] = None,
+        mamba_pool_type=MambaPool,
     ):
         super().__init__(
             size=size,
@@ -533,6 +545,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         self.enable_memory_saver = enable_memory_saver
         self.start_layer = start_layer if start_layer is not None else 0
         self.layer_transfer_counter = None
+        self._mamba_pool_type = mamba_pool_type
         self._init_mamba_pool(
             mamba_size=mamba_size,
             mamba_spec_state_size=mamba_spec_state_size,
@@ -553,7 +566,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
         enable_mamba_extra_buffer: bool,
         speculative_num_draft_tokens: int = None,
     ):
-        self.mamba_pool = MambaPool(
+        self.mamba_pool = self._mamba_pool_type(
             size=mamba_size,
             spec_state_size=mamba_spec_state_size,
             cache_params=cache_params,
@@ -599,7 +612,7 @@ class HybridReqToTokenPool(ReqToTokenPool):
             if req.mamba_pool_idx is not None:  # for radix cache
                 mid = req.mamba_pool_idx
             else:
-                mid = self.mamba_pool.alloc(1)
+                mid = self.mamba_pool.alloc_active()
                 assert (
                     mid is not None
                 ), f"Not enough space for mamba cache, try to increase --mamba-full-memory-ratio or --max-mamba-cache-size. {mid=}, {self.mamba_pool.size=}, {self.mamba_pool.available_size()=}, {len(reqs)=}"

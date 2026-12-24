@@ -10,6 +10,10 @@
 #include <vector>
 
 #include <kutacc.h>
+#if __has_include(<kutacc_gdn_sme.h>)
+#include <kutacc_gdn_sme.h>
+#define SGLANG_KUTACC_GDN_TILES
+#endif
 
 namespace {
 

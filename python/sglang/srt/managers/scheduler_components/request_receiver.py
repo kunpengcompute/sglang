@@ -64,6 +64,7 @@ class SchedulerRequestReceiver:
     # PP group to test for it and the bound Scheduler method that drains it.
     pp_group: Any
     recv_pp_input_reqs: Callable[[], Any]
+    local_inbox: Optional[Any] = None
 
     def recv_limit_reached(self, num_recv_reqs: int) -> bool:
         if self.max_recv_per_poll < 0:
@@ -179,12 +180,16 @@ class SchedulerRequestReceiver:
                 )
             recv_reqs = work_reqs + control_reqs
         elif self.ps.tp_size != 1:
-            recv_reqs = broadcast_pyobj(
-                recv_reqs,
-                self.tp_group.rank,
-                self.tp_cpu_group,
-                src=self.tp_group.ranks[0],
-            )
+            inbox = self.local_inbox
+            if inbox is not None and not inbox.have(recv_reqs):
+                recv_reqs = []
+            else:
+                recv_reqs = broadcast_pyobj(
+                    recv_reqs,
+                    self.tp_group.rank,
+                    self.tp_cpu_group,
+                    src=self.tp_group.ranks[0],
+                )
 
         # Process MM requests under EPD-disaggregation mode
         if (

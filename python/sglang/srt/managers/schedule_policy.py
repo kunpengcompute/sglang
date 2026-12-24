@@ -866,6 +866,9 @@ class PrefillAdder:
             if input_tokens >= self.rem_input_tokens and len(self.can_run_list) != 0:
                 return AddReqResult.OTHER
 
+            block_budget = self.rem_chunk_tokens
+            if block_budget is not None and getattr(self.tree_cache, 'requires_aligned_chunk_snapshots', False):
+                block_budget = self.tree_cache.chunk_budget(prefix_len, block_budget)
             if self.dllm_config is not None:
                 if self.rem_dllm_tokens <= 0:
                     return AddReqResult.OTHER
@@ -876,7 +879,7 @@ class PrefillAdder:
 
                 self._add_dllm_req(req, prefix_len)
                 self._req_inc_lock_ref(req)
-            elif self.rem_chunk_tokens is None or input_tokens <= self.rem_chunk_tokens:
+            elif block_budget is None or input_tokens <= block_budget:
                 # Non-chunked prefill
                 self.can_run_list.append(req)
 
@@ -891,7 +894,7 @@ class PrefillAdder:
                 )
             else:
                 # Make sure at least one page is available
-                trunc_len = self.rem_chunk_tokens // self.page_size * self.page_size
+                trunc_len = block_budget // self.page_size * self.page_size
 
                 if trunc_len <= 0:
                     return AddReqResult.OTHER

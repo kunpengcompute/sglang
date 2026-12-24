@@ -9,7 +9,7 @@
 import logging
 import os
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 logger = logging.getLogger(__name__)
 
@@ -25,12 +25,16 @@ def spans_active() -> bool:
     return _active
 
 
-@contextmanager
+_off = nullcontext()
+
+
 def span(name: str):
+    return _measured(name) if _active else _off
+
+
+@contextmanager
+def _measured(name: str):
     """相位累加：active 时累计 wall 时间，inactive 时零开销直通。"""
-    if not _active:
-        yield
-        return
     t0 = time.perf_counter()
     try:
         yield

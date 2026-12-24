@@ -231,6 +231,7 @@ void init_graph_cpp(py::module& m)
             return self.wait();
         })
         .def("get_worker_timestamps", &Graph::get_worker_timestamps)
+        .def("bind_stable_args", &Graph::bind_stable_args)
         .def("set_fixed", &Graph::set_fixed)
         .def("describe_plan", &Graph::describe_plan)
         .def("enable_profile", &Graph::enable_profile)

@@ -14,6 +14,16 @@ qwen_load_config() {
 
   qwen_apply_defaults
   source "$1"
+  if [[ ${SGLANG_KUNPENG_QWEN4:-0} == 1 && ${TP_SIZE:-0} == 16 ]]; then
+    qwen_tp16_kernel_defaults
+    if [[ $KUTACC_ASYNC_LAUNCH == 1 ]]; then
+      export SGLANG_KUNPENG_ASYNC_CALLER_CPU=16
+    fi
+  else
+    unset KUTACC_EXECUTION_PROFILE
+  fi
+  # 异步提交独占一核，保留 32 个计算线程。
+  export KUPL_EXECUTOR_COUNT="${KUPL_EXECUTOR_COUNT:-$((32 + KUTACC_ASYNC_LAUNCH))}"
 
   # These paths depend on the final model and site configuration.
   export SPECULATIVE_DRAFT_MODEL_PATH="${SPECULATIVE_DRAFT_MODEL_PATH:-$MODEL_PATH}"
@@ -26,7 +36,7 @@ qwen_load_config() {
 # 通用默认值先于路径、部署模式和模型配置生效。
 qwen_apply_defaults() {
   # 模型、推测解码与输入
-  export QWEN_PREFIX_CACHE=0 # 当前配方仅支持请求内 KV 复用。
+  export QWEN_PREFIX_CACHE=0 # 单机 Qwen4 可在模型配置中开启。
   export SGLANG_ENABLE_MTP="${SGLANG_ENABLE_MTP:-1}" # 1启用MTP，0关闭；草稿步数由下一行设置。
   export SGLANG_SPECULATIVE_NUM_STEPS="${SGLANG_SPECULATIVE_NUM_STEPS:-3}" # 未在部署配置中指定时默认草稿3步。
   export SGLANG_KUNPENG_QWEN_VISION="${SGLANG_KUNPENG_QWEN_VISION:-1}" # 保留Qwen视觉接入能力；文本请求不会因此额外执行图像前向。
@@ -63,11 +73,10 @@ qwen_apply_defaults() {
 
   # 线程、通信与基础矩阵计算
   export KUPL_EXECUTOR_BACKEND="${KUPL_EXECUTOR_BACKEND:-pthread}" # KuPL执行器使用已验证的pthread后端。
-  export KUPL_EXECUTOR_COUNT="${KUPL_EXECUTOR_COUNT:-32}" # 每rank的KuPL执行器配方为32，与计算线程配方对应。
   export KUPL_SHM_ENABLE_HUGEPAGE="${KUPL_SHM_ENABLE_HUGEPAGE:-y}" # KuPL共享窗口使用大页配方。
   export KUPL_SHM_ON_PACKAGE="${KUPL_SHM_ON_PACKAGE:-y}" # 保留当前KuPL片上共享窗口放置配方。
   export KUPL_SHM_TYPE="${KUPL_SHM_TYPE:-sls}" # 使用当前已验证的SLS共享内存通信实现。
-  export KUTACC_ASYNC_LAUNCH="${KUTACC_ASYNC_LAUNCH:-0}" # 0保留当前同步launch方式，不引入新的异步提交时序。
+  export KUTACC_ASYNC_LAUNCH=1 # 与 KuTACC 编译选项一致
   export KUTACC_BF16_SMALL_M_FULL_K="${KUTACC_BF16_SMALL_M_FULL_K:-1}" # 保留KuTACC小M BF16全K路径选择，具体实现由匹配SDK提供。
   export KUTACC_BF16_SMALL_OUTPUT_DOT="${KUTACC_BF16_SMALL_OUTPUT_DOT:-1}" # 保留KuTACC小输出BF16 dot路径选择。
   export MV2_COMM_WORLD_LOCAL_SIZE="${MV2_COMM_WORLD_LOCAL_SIZE:-16}" # 本机通信rank数量配方为16，不是PP4的全局64rank数量。
@@ -221,4 +230,43 @@ qwen_resolve_node() {
     echo 'Target/Draft mirrors require SWAP_KV_IN=1. Draft residency V2 requires DRAFT_MIRROR_REUSE=1.' >&2
     return 2
   fi
+}
+
+# Load once before forking TP ranks. Explicit model settings take precedence.
+qwen_tp16_kernel_defaults() {
+  local setting key kind
+  export KUTACC_EXECUTION_PROFILE=qwen4_tp16
+  for setting in AG=11 AQ_MODE=3 AR_ATOMIC256=1 \
+      AR_GROUP=256 BA2_MODE=3 BA_MODE=1 BLOCKING=PIBS \
+      DMOE_MODE=2 EP_DOWN=1 EP_GATE=1 \
+      GOUT_MODE=2 HC10_MODE=5 HC10_PREPARED=1 \
+      HC10_STRIDE=1 HC13_MODE=4 HC14_MODE=3 HC22=1 \
+      HC3_MODE=17 HC7_MIX=6 HC7_PREPARED=6 \
+      MERGE_VERIFY=1 MOE_ACTIVE=1 MOE_COMPACT=1 \
+      MOE_WIDE=32 OWNER=INAP PAIR_TILE=512 PC_MODE=3 \
+      PLE_ROWS=1 POST_MODE=3 QSA_PROJ_WINDOW_MODE=3 ROUTER_MODE=1 \
+      RQ_MODE=4 SMALL=5 STREAM=B6G6I6Q6V6 \
+      VCONV_MODE=1; do
+    key="KUTACC_Q4_${setting%%=*}"
+    if [[ ! -v $key ]]; then export "$key=${setting#*=}"; fi
+  done
+
+  for setting in BATCH_EOS=1 BIND=2 BUCKET=1 \
+      CHAIN_IDS=1 COMMIT_TABLE=1 CPU_FUSED=1 CPU_META=1 \
+      DRAFT_COLUMNS=1 DRAFT_INDEX_TP=1 DRAFT_KV=1 DRAFT_LANES=1 \
+      DRAFT_PAIR=1 DRAFT_TERMS=1 EXTEND_META=1 FLAT_IDS=1 \
+      LAYOUT=1 LOCAL_BRIDGE=1 META=1 \
+      MOE_NOSLICE=1 MOE_TRANSPORT=1 MTP_OPT=12 PACK_CHAIN=1 \
+      POLL=1 PREPARE_PAIR=1 QSA_COEFF=1 QSA_DIRECT=2 \
+      QSA_GROUPED_INDEX=1 QSA_HYBRID=1 QSA_INDEX_TP=1 QSA_KV=1 \
+      QSA_LOCAL_OUTPUT=1 QSA_PACKED_INDEX=1 QSA_SPLIT_INDEX=1 QSA_TWO=1 \
+      QSA_WAVE=1 QSA_ZIP=1 ROPE_STABLE=1 SKIP_GQA_ROWS=1 \
+      TREE_CACHE=1 VERIFY_IDS=1 VERIFY_PACK=2 VOCAB_LANES=1; do
+    key="SGLANG_KUNPENG_QWEN4_${setting%%=*}"
+    if [[ ! -v $key ]]; then export "$key=${setting#*=}"; fi
+  done
+  for kind in GROUPED SPLIT PACKED; do
+    key="SGLANG_KUNPENG_QWEN4_QSA_${kind}_INDEX"
+    export "KUTACC_Q4_QSA_${kind}_INDEX=${!key}"
+  done
 }

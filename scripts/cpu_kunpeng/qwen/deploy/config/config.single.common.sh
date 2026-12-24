@@ -4,7 +4,7 @@ source "$QWEN_CONFIG_ROOT/config.paths.sh" # 模型及 SDK 路径
 
 # 单节点混合服务
 # 下列覆盖示例按需取消注释并调整。
-# export KUPL_EXECUTOR_COUNT=32    # 每 rank 的 KuPL 工作线程
+# export KUTACC_ASYNC_LAUNCH=0  # 仅用于同步编译的 KuTACC
 # export CPU_FREQ_MODE=keep        # 默认 apply，目标 2000 MHz，恢复 1550 MHz
 # export HBM_HUGEPAGE_MODE=check   # 默认 ensure，仅检查时改为 check
 export DEPLOY_MODE=single # 本地同时处理 Prefill 和 Decode

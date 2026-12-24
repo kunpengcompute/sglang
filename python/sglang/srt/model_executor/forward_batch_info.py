@@ -634,21 +634,25 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         else:
             assert isinstance(extend_seq_lens, list)
             assert isinstance(extend_prefix_lens, list)
-            ret.extend_seq_lens = torch.tensor(extend_seq_lens, dtype=torch.int32).to(
-                device, non_blocking=True
-            )
-            ret.extend_prefix_lens = torch.tensor(
-                extend_prefix_lens, dtype=torch.int32
-            ).to(device, non_blocking=True)
-            ret.extend_num_tokens = batch.extend_num_tokens
-            positions, ret.extend_start_loc = compute_position(
-                model_runner.server_args.attention_backend,
-                ret.extend_prefix_lens,
-                ret.extend_seq_lens,
-                ret.extend_num_tokens,
-            )
-            if ret.positions is None:
-                ret.positions = positions
+            policy = getattr(ret.spec_info, "extend_policy", None)
+            if policy is None or not policy.bind_extend(
+                ret, batch, extend_seq_lens, extend_prefix_lens, device
+            ):
+                ret.extend_seq_lens = torch.tensor(extend_seq_lens, dtype=torch.int32).to(
+                    device, non_blocking=True
+                )
+                ret.extend_prefix_lens = torch.tensor(
+                    extend_prefix_lens, dtype=torch.int32
+                ).to(device, non_blocking=True)
+                ret.extend_num_tokens = batch.extend_num_tokens
+                positions, ret.extend_start_loc = compute_position(
+                    model_runner.server_args.attention_backend,
+                    ret.extend_prefix_lens,
+                    ret.extend_seq_lens,
+                    ret.extend_num_tokens,
+                )
+                if ret.positions is None:
+                    ret.positions = positions
             ret.extend_prefix_lens_cpu = extend_prefix_lens
             ret.extend_seq_lens_cpu = extend_seq_lens
             ret.extend_logprob_start_lens_cpu = extend_logprob_start_lens
@@ -775,6 +779,10 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         batch_size = self.seq_lens.shape[0]
         device = model_runner.device
         mm_inputs = batch.multimodal_inputs
+
+        prepare = getattr(model_runner.model, "prepare_spec_positions", None)
+        if prepare is not None and prepare(self, model_runner, batch):
+            return
 
         if batch.forward_mode.is_draft_extend():  # draft_extend_after_decode
             mrope_deltas = []
