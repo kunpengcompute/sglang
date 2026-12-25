@@ -87,7 +87,7 @@ def suppress_adapter_dispatch():
     return _suppress_adapter_dispatch
 
 
-def finalize(outputs, external_pool=None, external_shm_pool=None):
+def finalize(outputs, external_pool=None, external_shm_pool=None, *, on_pool_shortage=None):
     global _captured_storages, _captured_views, _captured_ops, \
            _captured_num_inputs, _captured_fixed, _captured_input_map
     if _captured_storages is None:
@@ -141,9 +141,29 @@ def finalize(outputs, external_pool=None, external_shm_pool=None):
             output_view_ids.append(view.id)
 
     memory_alignment = int(os.environ.get("SGLANG_KUNPENG_MEMORY_ALIGNMENT", 4096))
-    gh = _C.Graph(storages, views, ops, output_view_ids, num_inputs, fixed,
-                  external_pool, external_shm_pool, memory_alignment)
-    return gh
+    args = (storages, views, ops, output_view_ids, num_inputs, fixed)
+    try:
+        return _C.Graph(*args, external_pool, external_shm_pool, memory_alignment)
+    except RuntimeError as exc:
+        if on_pool_shortage is None or external_pool is None:
+            raise
+        import re
+
+        # Only the size check in plan_memory, before precompute or any replay.
+        match = re.fullmatch(
+            r"plan_memory: external regular pool too small \((\d+) bytes vs needed (\d+) bytes\)",
+            str(exc).split("\n", 1)[0],
+        )
+        if not match:
+            raise
+        capacity, required = map(int, match.groups())
+        if capacity != external_pool.nbytes or required <= capacity:
+            raise
+        replacement = on_pool_shortage(capacity, required)
+        if replacement is None:
+            raise
+    # Reuse the captured descriptors, including the original fixed and SHM bindings.
+    return _C.Graph(*args, replacement, external_shm_pool, memory_alignment)
 
 
 def is_capturing():

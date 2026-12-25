@@ -616,6 +616,23 @@ def forward_attention(q, k, v, layer, fb, save_kv_cache):
     return output.reshape(-1, heads * dim)
 
 
+@lru_cache(maxsize=1)
+def _overflow_arena():
+    # Same lifetime/serialization as the rank's regular HBW graph pool.
+    # Reserve virtual space only. First touch is by the CPU replay workers.
+    alignment = 2 * 1024 * 1024
+    capacity = 1 << 30
+    raw = torch.empty(capacity + alignment, dtype=torch.uint8, device="cpu")
+    offset = (-raw.data_ptr()) % alignment
+    return raw.narrow(0, offset, capacity)
+
+
+def regular_overflow_pool(required):
+    if not 0 < required <= 1 << 30:
+        return None
+    return _overflow_arena()
+
+
 class GraphResources:
     """Qwen placement policy; capture, execution and ownership stay in the runner."""
 

@@ -255,7 +255,7 @@ Qwen4 的容量按实际 token 计算，包含聊天模板、输入、思考和�
 | 主 KV 和索引 | `SGLANG_KUNPENG_KV_SHARE_GROUP=4`、`SGLANG_KUNPENG_INDEXER_SHARE_GROUP=4`、`SGLANG_KUNPENG_INDEXER_K_FP8=0` | 主 KV 固定 4。开前缀缓存时索引也须为 4。关缓存后入口还接受索引组 8。默认索引 K 为 BF16 |
 | 跨请求复用 | `QWEN_PREFIX_CACHE=1` | 可调。开启时 Mamba 使用 extra_buffer，设 0 后禁用前缀树并切换到 no_buffer。关闭后重复请求不再复用已完成请求的前缀 |
 | 内存换入 | `SGLANG_KUNPENG_SWAP_KV_IN=0`、`SGLANG_KUNPENG_SWAP_KV_OUT=0`、`SGLANG_KUNPENG_SWAP_INDEX_K_IN=0`、`SGLANG_KUNPENG_SWAP_INDEX_K_BLOCKWISE=0`、`SGLANG_KUNPENG_SWAP_EXPERT=0` | 保留直接读共享 DDR 的方式。Qwen4 启动器拒绝开启主 KV 换入。不要套用 Qwen3.8 的双缓冲参数 |
-| 图和状态 | `SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB=0`、`SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=1`、`SGLANG_KUNPENG_HBW_ALLOW_DDR_FALLBACK=0` | 图池使用剩余私有预算。HBW 分配失败时不自动回退，历史和四步 SSM 快照仍按模型策略放在 DDR |
+| 图和状态 | `SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB=0`、`SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=1`、`SGLANG_KUNPENG_HBW_ALLOW_DDR_FALLBACK=0` | 图池使用剩余私有预算。常规 HBW 分配失败仍报错。仅 Qwen4 EXTEND 图规划时普通池不足，可改用每 rank 复用的 CPU 工作区重试一次，最多 1 GiB。日志标记为 `Q4PrefillPool`。SHM 和 Decode 不走此回退，历史和四步 SSM 快照仍放在 DDR |
 | 主机与端口 | `SERVER_HOST=0.0.0.0`、`SERVER_PORT=31086`、`DIST_PORT=29986`、`DIST_INIT_ADDR=127.0.0.1:29987` | 在单机公共配置中调整。仅限本机时改为 127.0.0.1。业务客户端只访问 HTTP 端口 |
 
 #### 前缀保存间隔与预热长度分开设置
@@ -307,7 +307,8 @@ PY
 | `QWEN_PREFIX_CACHE` | Qwen3.8 默认 0，Qwen4 单机模型配置覆盖为 1。只有 Qwen4 单机 4/4 共享组支持开启 |
 | `SGLANG_ENABLE_GRAPH_CAPTURE=1` | 启用显式计算图。`SGLANG_ENABLE_NUMA_DUPLICATION=0` 控制运行时复制，打包阶段仍会准备 16 份运行镜像。Prefill 和 Draft 图分别由 `SGLANG_KUNPENG_ENABLE_PREFILL_GRAPH=1` 和 `SGLANG_KUNPENG_QWEN_DRAFT_GRAPH_CAPTURE=1` 控制。`SGLANG_ENABLE_GRAPH_PROFILE=0` 关闭图采集，正式测速保持该值 |
 | `SGLANG_KUNPENG_GRAPH_CACHE_SIZE` | Qwen3.8 默认 40，Qwen4 默认 192。调大之前先确认图键数量与复用情况 |
-| `PREFILL_GRAPH_WARMUP_TOKENS` | Qwen3.8 默认 `64,128,256,512,1024,2048,4096`，按配置做两遍单请求预热。Qwen4 单机默认 `2048,4096`，先各执行一次独立实长请求。两档均开启且启用前缀树时，再重放合成的 4096 请求，要求命中 2048 以覆盖块内偏移不同的图。预热结束清空前缀树后才标记 READY，空串可跳过 |
+| `SGLANG_KUNPENG_EXTEND_POWER_2_PADDING` | Qwen4 默认开启，沿用公共 Prefill 向上取整。最小档由 `SGLANG_KUNPENG_EXTEND_PAD_MIN_TOKENS=32` 指定。补齐行不写 KV，不延长 GDN 状态区间 |
+| `PREFILL_GRAPH_WARMUP_TOKENS` | Qwen3.8 默认 `64,128,256,512,1024,2048,4096`，每档预热两遍。Qwen4 单机默认`32,64,128,256,512,1024,2048,4096`。空串跳过预热，运行时分桶配置独立生效 |
 | `SGLANG_KUNPENG_QWEN_INTERLEAVE_CHUNKS` | 单机有 Decode 等待时，每 N 个 Prefill 批次让出一次。Qwen4 默认 2，Qwen3.8 默认 0 关闭 |
 | `SGLANG_KUNPENG_QWEN_INTERLEAVE_FIRST_DECODE` | 首轮 Decode 优先，默认 0。启用前先把上一项设成 0。切换后批次和输出顺序可能变化 |
 | `SGLANG_ENABLE_MTP`、`SGLANG_SPECULATIVE_NUM_STEPS` | Qwen3.8 可在模式内调整，PD 两侧一致。Qwen4 本版固定 1 和 3，`SGLANG_ENABLE_SPEC_V2=0` |
@@ -317,7 +318,7 @@ PY
 #### 三种容易混淆的预热
 
 1. **启动探活**。单机管理器先用 16 个输出 token 检查服务能否生成，结果保存在 FIRST_REQUEST.json。框架传入的 `--skip-server-warmup` 只跳过框架自身的默认预热。
-2. **Prefill 图预热**。由 [prefill_warmup.py](tools/prefill_warmup.py) 在 READY 前执行。默认 Qwen4 三次请求的输入长度依次为 2048、4096、4096，预期命中 0、0、2048。核对 PREFILL_GRAPH_WARMUP.json 的 complete、requests 和清缓存回执。若关闭前缀树，仅执行前两次。Draft Extend 的五档图见下文。
+2. **Prefill 图预热**。由 [prefill_warmup.py](tools/prefill_warmup.py) 在 READY 前执行。Qwen4 默认预热八个二次幂档位及各档少一行的补齐图。启用前缀树时重放 4096、4095 和 3071，验证 2048 命中及相应的尾段图。预热结束后清空前缀树，核对 `PREFILL_GRAPH_WARMUP.json` 的 `complete`、`requests` 和清缓存回执。Draft Extend 的五档图见下文。
 3. **客户端压测热身**。显式执行 `bash run.sh bench "$CFG"` 后，[bench.py](tools/bench.py) 才读取单机公共文件的 `BENCH_INPUT_TOKENS=16384`、`BENCH_OUTPUT_TOKENS=1024`、`BENCH_CONCURRENCY=1` 和 `BENCH_WARMUP_TOKENS=16`。热身与正式结果分开记录。内置合成文本只用于检查服务和压测流程。评估真实业务要另用业务输入并报告命中情况。
 
 ### 3.3 按前向顺序查算子
@@ -347,7 +348,7 @@ Qwen4 TP16 内部策略集中在 [qwen_tp16_kernel_defaults](tools/deployment_de
 export SGLANG_KUNPENG_QWEN_DRAFT_EXTEND_BUCKETS="4,8,16,24,32"
 ```
 
-档位须严格递增，末档至少覆盖 `4 × MAX_RUNNING_REQUESTS`，且不能超过 32。八并发时末档需要 32。空串关闭这组固定档位。档位按验证行数计算，与并发数不同。具体约束见 [parse_buckets](../../../../python/sglang/srt/hardware_backend/cpu_kunpeng/qwen4/draft_bucket.py)。保持 `SGLANG_KUNPENG_QWEN_DRAFT_EXTEND_PAD=0`。Qwen3.8 的 Prefill 预热使用二次幂填充，Qwen4 单机按实长预热并保持填充关闭。
+档位须严格递增，末档至少覆盖 `4 × MAX_RUNNING_REQUESTS`，且不能超过 32。八并发时末档需要 32。空串关闭这组固定档位。档位按验证行数计算，与并发数不同。具体约束见 [parse_buckets](../../../../python/sglang/srt/hardware_backend/cpu_kunpeng/qwen4/draft_bucket.py)。保持 `SGLANG_KUNPENG_QWEN_DRAFT_EXTEND_PAD=0`。Qwen3.8 和 Qwen4 的 Prefill 均使用公共二次幂填充，和 Draft Extend 的五档配置相互独立。
 
 <a id="versions"></a>
 ## 4. 增量发布的判断和核验

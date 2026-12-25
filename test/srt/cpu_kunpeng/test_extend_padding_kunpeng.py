@@ -30,6 +30,7 @@ trimming correct:
   draft), and no padding happens at/over the cap or on empty batches.
 """
 
+import os
 import types
 import unittest
 from unittest import mock
@@ -71,6 +72,10 @@ class _FakeExtendBatch:
 
 class TestExtendPadding(unittest.TestCase):
     def setUp(self):
+        env = mock.patch.dict(os.environ, SGLANG_KUNPENG_EXTEND_PAD_STEP="0",
+                              SGLANG_KUNPENG_EXTEND_PAD_MIN_TOKENS="1")
+        env.start()
+        self.addCleanup(env.stop)
         self._enabled_patch = mock.patch.object(
             khb, "is_kunpeng_extend_pad", return_value=True
         )
@@ -187,7 +192,56 @@ class TestExtendPadding(unittest.TestCase):
         fb = _FakeExtendBatch(live=4)
         self._pad(fb, cap=4)
         self.assertEqual(fb.input_ids.numel(), 4)
-        self.assertIsNone(fb.num_token_non_padded)
+        # Exact buckets still publish the same live-count input as padded ones.
+        self.assertEqual(fb.num_token_non_padded.item(), 4)
+        self.assertEqual(fb.num_token_non_padded_cpu, 4)
+
+    def test_qwen4_target_and_draft_real_segments(self):
+        from sglang.srt.hardware_backend.cpu_kunpeng.qwen4 import prefill_bucket
+
+        for live, capacity in [(33, 64), (129, 256), (824, 1024), (2872, 4096)]:
+            for draft in (False, True):
+                with self.subTest(live=live, draft=draft):
+                    fb = _FakeExtendBatch(live, mrope=True)
+                    fb.batch_size = 1
+                    fb.spec_info = types.SimpleNamespace(hidden_states=torch.ones(live, 4))
+                    self._pad(fb, cap=4096)
+                    x = prefill_bucket.prepare(fb, draft)
+                    x._qwen4_layout = dict(
+                        qsl=torch.tensor([0, capacity]),
+                        req=torch.tensor([2]),
+                        prefix=torch.tensor([2048]),
+                    )
+                    prefill_bucket.add_inactive_tail(x)
+                    self.assertEqual(x._qwen4_layout["qsl"].tolist(), [0, live, capacity])
+                    self.assertEqual(x._qwen4_layout["prefix"].tolist(), [2048, -1])
+                    self.assertEqual(x.extend_seq_lens.tolist(), [live])
+                    self.assertEqual(x.input_ids.numel(), capacity)
+                    self.assertTrue((x.out_cache_loc[live:] == -1).all())
+                    self.assertEqual(fb.spec_info.hidden_states.shape[0], live)
+                    if draft:
+                        self.assertEqual(x.spec_info.hidden_states.shape[0], capacity)
+                        self.assertFalse(x.spec_info.hidden_states[live:].any())
+
+    def test_qwen4_midpoint_uses_cold_reduction_geometry(self):
+        from sglang.srt.hardware_backend.cpu_kunpeng.qwen4 import reduce_chunk
+
+        fb = _FakeExtendBatch(824)
+        self._pad(fb, cap=4096)
+        fb._q4_reduction_origin = (2048, 4096)
+        x = torch.ones(1024, 4)
+        with mock.patch("sglang.srt.graph.ops") as ops:
+            ops.alloc_buffer = torch.empty
+            ops.zero_ = torch.Tensor.zero_
+            ops.copy_kunpeng = torch.Tensor.copy_
+            y = reduce_chunk(x, fb)
+        ops.shm_allreduce_kunpeng.assert_called_once()
+        buf = ops.shm_allreduce_kunpeng.call_args.args[0]
+        self.assertEqual(buf.shape, (khb.padded_tokens(2872), 4))
+        self.assertFalse(buf[:2048].any())
+        self.assertTrue(torch.equal(buf[2048:3072], x))
+        self.assertFalse(buf[3072:].any())
+        self.assertTrue(torch.equal(y, x))
 
     def test_disabled_switch_is_a_noop(self):
         fb = _FakeExtendBatch(live=5)

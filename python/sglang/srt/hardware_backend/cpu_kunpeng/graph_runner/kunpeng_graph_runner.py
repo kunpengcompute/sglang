@@ -1683,6 +1683,11 @@ class KunpengGraphRunner:
                 row["max_prefix"] = max(
                     row["max_prefix"], max(map(int, prefixes), default=0)
                 )
+        if (forward_batch.forward_mode.name == "EXTEND"
+                and os.getenv("SGLANG_KUNPENG_QWEN4") == "1"):
+            from sglang.srt.hardware_backend.cpu_kunpeng.qwen4.prefill_bucket import prepare
+
+            forward_batch = prepare(forward_batch, self.model_runner.is_draft_worker)
         supported = self._graph_supports_forward(forward_batch, kwargs)
         if not supported:
             reason = self._graph_unsupported_reason(forward_batch, kwargs)
@@ -1707,13 +1712,20 @@ class KunpengGraphRunner:
             if buckets is not None and forward_batch.forward_mode.name == "DRAFT_EXTEND":
                 return buckets.forward(self, forward_batch, use_hbw, kwargs)
         inputs = self._build_kunpeng_graph_inputs(forward_batch, kwargs)
-        return self._graph_forward(
+        result = self._graph_forward(
             forward_batch,
             inputs,
             forward_batch.forward_mode.name,
             use_hbw=use_hbw,
             **kwargs,
         )
+
+        live = getattr(forward_batch, "_q4_prefill_live", None)
+        if live is not None and not self.model_runner.is_draft_worker:
+            logits, hidden = result
+            if hidden is not None and hidden.shape[0] == forward_batch.input_ids.numel():
+                return logits, hidden[:live]
+        return result
 
     def _forward_idle(
         self,
@@ -2786,10 +2798,30 @@ class KunpengGraphRunner:
                         "[HBW graph] claimed %d MB for graph capture buffers",
                         remaining // (1024 * 1024),
                     )
+                shortage = None
+                if (self._qwen_graph_resources
+                        and forward_batch.forward_mode.name == "EXTEND"
+                        and os.environ.get("SGLANG_KUNPENG_QWEN4") == "1"):
+                    from sglang.srt.hardware_backend.cpu_kunpeng.qwen.prefill_graph import (
+                        regular_overflow_pool,
+                    )
+
+                    def shortage(capacity, required):
+                        buf = regular_overflow_pool(required)
+                        if buf is not None:
+                            logger.warning(
+                                "[Q4PrefillPool] mode=EXTEND tokens=%d batch=%d draft=%s "
+                                "hbw_bytes=%d required_bytes=%d placement=DDR capacity_bytes=%d",
+                                total_tokens, forward_batch.batch_size,
+                                self.model_runner.is_draft_worker, capacity, required, buf.nbytes,
+                            )
+                        return buf
+
                 graph = finalize(
                     graph_outputs,
                     external_pool=KunpengGraphRunner._graph_hbw_tensor,
                     external_shm_pool=KunpengGraphRunner._graph_shm_tensor,
+                    on_pool_shortage=shortage,
                 )
             else:
                 graph = finalize(

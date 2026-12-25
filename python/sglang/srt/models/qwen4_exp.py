@@ -648,6 +648,7 @@ class Qwen4DecoderLayer(nn.Module):
                     fb._qwen4_layout["prefix"],
                     fb._qwen4_layout["verify"],
                 ),
+                storage_tail=hasattr(fb, "_q4_prefill_live"),
             )
         if local and self.ple is not None:
             residual = self.attn_hyper_connection.local_rows(residual)
@@ -1015,6 +1016,7 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
 
         return (
             draft_tail.local_bridge.get()
+            and not hasattr(fb, "_q4_prefill_live")
             and fb.forward_mode.name == "EXTEND" and fb.batch_size == 1
             and fb.capture_hidden_mode is not None and fb.capture_hidden_mode.is_full()
             and fb.input_ids.numel() >= 2048 and fb.input_ids.numel() % 16 == 0
@@ -1026,6 +1028,8 @@ class Qwen4ExpForConditionalGeneration(nn.Module):
     def get_kunpeng_graph_cache_signature(self, fb):
         if fb.forward_mode.is_target_verify():
             return int(getattr(fb.spec_info, "_q4_vocab_shard", 0))
+        if hasattr(fb, "_q4_prefill_live"):
+            return -2
         return -1 if self._use_local_bridge(fb) else 0
 
     def get_kunpeng_graph_inputs(self, fb):
@@ -1395,6 +1399,9 @@ def prepare_layout(fb):
         "verify": verify,
         "checkpoint_offset": max(0, draft_step),
     }
+    if hasattr(fb, "_q4_prefill_live"):
+        from sglang.srt.hardware_backend.cpu_kunpeng.qwen4.prefill_bucket import add_inactive_tail
+        add_inactive_tail(fb)
 
 
 def load_qwen4_weights(root, weights):

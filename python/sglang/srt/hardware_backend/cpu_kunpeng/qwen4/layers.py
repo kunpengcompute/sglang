@@ -720,7 +720,7 @@ class PLELayer(nn.Module):
             persistent=False,
         )
 
-    def forward(self, residual, ids, metadata):
+    def forward(self, residual, ids, metadata, *, storage_tail=False):
         qsl, slots, prefix, verify = metadata
         embedding = self.ple_embedding(ids, qsl, slots, prefix, verify)
         from .linear import apply_dense
@@ -748,7 +748,10 @@ class PLELayer(nn.Module):
         conv_input = self.norm_conv(gated)
         step = self.midpoint_stride
         if step and not verify and conv_input.shape[0] > step:
-            assert slots.numel() == 1
+            # The storage-only segment does not own a request or a checkpoint.
+            # The preceding 2048 bucket guarantees the live sequence covers step.
+            assert slots.numel() == 1 + int(storage_tail)
+            assert qsl.numel() == slots.numel() + 1
             rows = self.midpoint_input.shape[0]
             ops.copy_kunpeng(self.midpoint_input, conv_input[step-rows:step])
         return _pc_conv(

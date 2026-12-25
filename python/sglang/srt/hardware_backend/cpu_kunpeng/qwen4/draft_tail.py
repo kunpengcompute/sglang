@@ -127,7 +127,12 @@ def finish(model, fused, fb, tail):
     choose = (lambda x: tail.gather_last(x, hc)) if tail.shard else tail.select
     # The fourth entry is a local router hint and cannot be indexed with
     # global row numbers. combine only needs the residual and norm/gates.
-    reduced = (choose(saved[0]), choose(saved[1]))
+    gate = saved[1]
+    if len(saved) == 4 and saved[2] == "local" and gate.shape[1] != hc.hc:
+        # HC may defer the gate and save the normalized residual instead.
+        # Only the final local stripe survives the Draft handoff.
+        gate = ops.qwen4_hc_prepare_gate(gate[-1:], hc.block_inject_weight.weight, hc.hc)
+    reduced = (choose(saved[0]), choose(gate))
     if len(saved) == 4:
         reduced += ("prepared_gate", None)
     residual = hc.combine(branch, reduced)
