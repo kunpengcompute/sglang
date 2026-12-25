@@ -20,7 +20,9 @@ def warmup(url, output, flush_urls=None):
     if exact:
         # Prime the checkpoint tail and a full chunk at their true lengths.
         # Never turn on padding for the sake of warming a graph.
-        expected = [2048, 4096]
+        if any(n < 1 or n > 4096 for n in buckets):
+            raise ValueError("Exact prefill sizes must be within [1,4096]")
+        expected = sorted({2048, 4096, *buckets})
     else:
         minimum = int(os.environ.get("SGLANG_KUNPENG_EXTEND_PAD_MIN_TOKENS", "64"))
         if minimum <= 0 or minimum & (minimum - 1):
@@ -39,10 +41,15 @@ def warmup(url, output, flush_urls=None):
                "passes": passes, "exact_lengths": exact, "requests": [], "complete": False}
     write_json(output, receipt)
     plan = [(n, i + 1, 0) for i in range(passes) for n in buckets]
-    if exact and os.environ.get("QWEN_PREFIX_CACHE") == "1" and buckets == expected:
+    if exact and os.environ.get("QWEN_PREFIX_CACHE") == "1" and {2048, 4096}.issubset(buckets):
         # Graph keys include prefix_len % chunk_size. Replay the synthetic
         # full chunk to exercise the midpoint checkpoint, not offset zero.
         plan.append((4096, 2, 2048))
+    if exact and os.environ.get("SGLANG_KUNPENG_QWEN4_PREFILL_BUCKETS"):
+        # Full 2K and 4K chunks have separate fast paths. Prime their masked
+        # variants too, and exercise short replay with a different live length.
+        plan.extend((n, 1, 0) for n in (20, 23, 2047, 4095)
+                    if any(b >= n for b in buckets))
     for tokens, pass_id, expected_hit in plan:
         # Distinct prefixes prevent a 2048 hit from turning 4096 into a
         # second 2048 computation. These IDs never come from a benchmark.
