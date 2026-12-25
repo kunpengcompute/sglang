@@ -348,7 +348,12 @@ def qsa_forward(
             shard_index = True
             score_rows = window
             score_start = (attention_tp_rank * window) % rows
-    sliced = shard_index and rows == 4096 and not verify and ratio == 4 and indices.shape[1] == 512
+    # Match index_projection and the native paired-row contract. A
+    # storage tail is a second segment, even in a single-request batch.
+    sliced = (
+        shard_index and rows == 4096 and not verify and ratio == 4
+        and indices.shape[1] == 512 and req_indices.numel() == 1
+    )
     prepare_op = ops.qwen4_qsa_prepare_window if sliced else ops.qwen4_qsa_prepare
     extra_prepare = (score_start,) if sliced else ()
     prepare_op(
@@ -484,7 +489,7 @@ def qsa_forward(
             indices = ops.contiguous_kunpeng(windows[::score_stride]).view(rows, indices.shape[1])
         else:
             indices = gathered.view(torch.int32).view(-1, indices.shape[1])[:rows]
-    paired = sliced and req_indices.numel() == 1
+    paired = sliced
     ops.qwen4_qsa_expand(
         indices,
         query_start_loc,

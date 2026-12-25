@@ -10,13 +10,22 @@ def reduce_chunk(x, fb):
     # Only the communication tensor is extended. Cached rows never enter a layer.
     n, width = x.shape
     count = min(span - left, n)
-    tmp = ops.alloc_buffer((left + count) * width, dtype=x.dtype).view(left + count, width)
+    # A midpoint cache hit must reproduce the cold collective's row
+    # offset AND size. E.g. 2048 + a 1024-row tail was reduced as 3072,
+    # whereas the cold graph used 4096. Only the transport is padded.
+    from ..attention.kunpeng_hybrid_backend import padded_tokens
+
+    rows = padded_tokens(left + count, cap=span)
+    tmp = ops.alloc_buffer(rows * width, dtype=x.dtype).view(rows, width)
     ops.zero_(tmp[:left])
-    ops.copy_kunpeng(tmp[left:], x[:count])
+    if rows > left + count:
+        ops.zero_(tmp[left + count:])
+    active = tmp[left:left + count]
+    ops.copy_kunpeng(active, x[:count])
     ops.shm_allreduce_kunpeng(tmp)
     if count == n:
-        return tmp[left:]
-    ops.copy_kunpeng(x[:count],tmp[left:])
+        return active
+    ops.copy_kunpeng(x[:count], active)
     ops.shm_allreduce_kunpeng(x[count:])
     return x
 

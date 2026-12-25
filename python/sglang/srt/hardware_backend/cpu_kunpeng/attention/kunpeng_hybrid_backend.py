@@ -225,8 +225,7 @@ class KunpengGDNBackend(GDNAttnBackend):
     ):
         initial = ops.tensor_scalar(fb.extend_prefix_lens, 0., 2)
         x = conv_prefill(mixed_qkv.transpose(0,1), layer.conv_weights, layer.bias, layer.activation,
-                         conv, initial, indices, qsl, fb.extend_seq_lens_cpu,
-                         bucketed=hasattr(fb, "_q4_prefill_live")).transpose(0,1)
+                         conv, initial, indices, qsl, fb.extend_seq_lens_cpu).transpose(0,1)
         q, k, v = self._split(layer, x)
         g, beta = gating(layer.A_log, a, b, layer.dt_bias)
         plan = getattr(fb, "kunpeng_checkpoint_plan", None)
@@ -350,8 +349,7 @@ class KunpengGDNBackend(GDNAttnBackend):
         probe = _gdn_probe_enabled()
         marks = [time.perf_counter()] if probe else None
         x = conv_prefill(mixed_qkv.transpose(0,1), layer.conv_weights, layer.bias, layer.activation,
-                         conv, initial, indices, qsl, fb.extend_seq_lens_cpu, metadata_validated=True,
-                         bucketed=hasattr(fb, "_q4_prefill_live")).transpose(0,1)
+                         conv, initial, indices, qsl, fb.extend_seq_lens_cpu, metadata_validated=True).transpose(0,1)
         if probe:
             marks.append(time.perf_counter())
         q, k, v = self._split(layer, x)

@@ -1683,6 +1683,11 @@ class KunpengGraphRunner:
                 row["max_prefix"] = max(
                     row["max_prefix"], max(map(int, prefixes), default=0)
                 )
+        if (forward_batch.forward_mode.name == "EXTEND"
+                and os.getenv("SGLANG_KUNPENG_QWEN4") == "1"):
+            from sglang.srt.hardware_backend.cpu_kunpeng.qwen4.prefill_bucket import prepare
+
+            forward_batch = prepare(forward_batch, self.model_runner.is_draft_worker)
         supported = self._graph_supports_forward(forward_batch, kwargs)
         if not supported:
             reason = self._graph_unsupported_reason(forward_batch, kwargs)
@@ -1706,11 +1711,6 @@ class KunpengGraphRunner:
             buckets = self._qwen_graph_resources.draft_buckets
             if buckets is not None and forward_batch.forward_mode.name == "DRAFT_EXTEND":
                 return buckets.forward(self, forward_batch, use_hbw, kwargs)
-        if (forward_batch.forward_mode.name == "EXTEND"
-                and os.getenv("SGLANG_KUNPENG_QWEN4") == "1"):
-            from sglang.srt.hardware_backend.cpu_kunpeng.qwen4.prefill_bucket import prepare
-
-            forward_batch = prepare(forward_batch, self.model_runner.is_draft_worker)
         inputs = self._build_kunpeng_graph_inputs(forward_batch, kwargs)
         result = self._graph_forward(
             forward_batch,
