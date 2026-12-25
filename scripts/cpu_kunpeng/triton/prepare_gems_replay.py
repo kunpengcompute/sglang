@@ -42,6 +42,114 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+# ---------------------------------------------------------------------------
+# 环境自举：本脚本对 LD_LIBRARY_PATH 顺序（conda libstdc++ 必须先于 IDE/系统
+# lib）与 triton-cpu 工具链变量敏感。首次运行若环境不完整，以修正后的环境
+# re-exec 自身，保证“裸跑即可用”。
+# ---------------------------------------------------------------------------
+
+CONDA_ENV = Path(os.environ.get("SGLANG_KUNPENG_CONDA_ENV", sys.prefix))
+LLVM_INSTALL_DIR = Path(os.environ["SGLANG_KUNPENG_LLVM_DIR"]) \
+    if os.environ.get("SGLANG_KUNPENG_LLVM_DIR") else None
+TRITON_CPU_HOME = Path(os.environ["SGLANG_KUNPENG_TRITON_CPU_HOME"]) \
+    if os.environ.get("SGLANG_KUNPENG_TRITON_CPU_HOME") else None
+TRITON_SRC = TRITON_CPU_HOME / "python" if TRITON_CPU_HOME else None
+TRITON_SHARED_INC = TRITON_SRC.parent / "triton-shared/backend/include" \
+    if TRITON_SRC else None
+
+# Python 版本决定 triton-shared-opt 的 CMake 构建目录后缀（cpython-3.12 / cpython-3.11）。
+# 与部署工具使用同一环境变量：SGLANG_KUNPENG_PYTHON_VERSION=311 切换到 3.11，默认 312（3.12）。
+_PYTHON_VERSION = os.environ.get("SGLANG_KUNPENG_PYTHON_VERSION", "312").strip().replace(".", "")
+if _PYTHON_VERSION not in ("311", "312"):
+    raise SystemExit(
+        "SGLANG_KUNPENG_PYTHON_VERSION 只能为 311 或 312"
+        f"（当前: {os.environ.get('SGLANG_KUNPENG_PYTHON_VERSION')!r}）")
+CPYTHON_TAG = f"{_PYTHON_VERSION[0]}.{_PYTHON_VERSION[1:]}"
+TRITON_SHARED_OPT = (
+    TRITON_SRC / f"build/cmake.linux-aarch64-cpython-{CPYTHON_TAG}/third_party/"
+    "triton_shared/tools/triton-shared-opt/triton-shared-opt"
+) if TRITON_SRC else None
+CLANGXX = LLVM_INSTALL_DIR / "bin/clang++" if LLVM_INSTALL_DIR else None
+
+# 打了 kupl 补丁的 torch 运行期依赖 libkupl.so(.1) / libkutacc.so；未加入
+# LD_LIBRARY_PATH 时 import torch 会报 libkupl.so。与部署 config 命名一致：
+# KUPL_PREFIX / KUTACC_PREFIX（未设置时保持原行为，不追加）。
+KUPL_PREFIX = Path(os.environ["KUPL_PREFIX"]) if os.environ.get("KUPL_PREFIX") else None
+KUTACC_PREFIX = Path(os.environ["KUTACC_PREFIX"]) if os.environ.get("KUTACC_PREFIX") else None
+_LD_LIBRARY_DIRS = [f"{CONDA_ENV}/lib"]
+if KUPL_PREFIX:
+    _LD_LIBRARY_DIRS.append(f"{KUPL_PREFIX}/lib")
+if KUTACC_PREFIX:
+    _LD_LIBRARY_DIRS.append(f"{KUTACC_PREFIX}/lib")
+_LD_LIBRARY_DIRS.extend(["/usr/lib64", "/usr/lib"])
+
+REQUIRED_ENV = {
+    "LD_LIBRARY_PATH": ":".join(_LD_LIBRARY_DIRS),
+    "GEMS_VENDOR": "kunpeng",
+    "TRITON_USE_SHARED_BACKEND": "1",
+    "TRITON_DISABLE_LINE_INFO": "1",
+    "TRITON_ALWAYS_COMPILE": "0",
+}
+if LLVM_INSTALL_DIR:
+    REQUIRED_ENV.update({
+        "LLVM_INSTALL_DIR": str(LLVM_INSTALL_DIR),
+        "LLVM_BINARY_DIR": f"{LLVM_INSTALL_DIR}/bin",
+        "LLVM_SYSPATH": str(LLVM_INSTALL_DIR),
+    })
+if TRITON_SRC:
+    REQUIRED_ENV["TRITON_SHARED_OPT_PATH"] = str(TRITON_SHARED_OPT)
+
+
+def _require_toolchain() -> None:
+    """编译类入口 fail-fast：工具链目录缺失时一次性列出并退出。"""
+    missing = []
+    if not (CONDA_ENV / "lib").is_dir():
+        missing.append(
+            "SGLANG_KUNPENG_CONDA_ENV: conda env（需含 lib/，用于 LD_LIBRARY_PATH "
+            "引导；未设置时按当前 sys.prefix 解析，须在目标 env 内运行）")
+    if LLVM_INSTALL_DIR is None or not LLVM_INSTALL_DIR.is_dir():
+        missing.append(
+            "SGLANG_KUNPENG_LLVM_DIR: llvm-project install 目录"
+            "（需含 bin/clang++ 与 include/，用于链接产物 .so）")
+    if TRITON_SRC is None or not TRITON_SRC.is_dir():
+        missing.append(
+            "SGLANG_KUNPENG_TRITON_CPU_HOME: triton-cpu 源码树"
+            "（需含 python/ 与 triton-shared 后端；TRITON_SHARED_INC/OPT 随其派生）")
+    if missing:
+        raise SystemExit(
+            "缺少编译工具链（env 未设置或目录不存在）:\n  - "
+            + "\n  - ".join(missing)
+            + "\n用法: 在目标 conda env 内运行，并 export SGLANG_KUNPENG_CONDA_ENV / "
+              "SGLANG_KUNPENG_LLVM_DIR / SGLANG_KUNPENG_TRITON_CPU_HOME")
+
+
+def _ensure_env() -> None:
+    need = False
+    for key, val in REQUIRED_ENV.items():
+        cur = os.environ.get(key, "")
+        if key == "LD_LIBRARY_PATH":
+            # conda lib 必须排在最前（libstdc++/libicu 版本需求）；配置了
+            # KUPL_PREFIX/KUTACC_PREFIX 时其 lib 目录也必须在搜索路径中，
+            # 否则 import torch 会报找不到 libkupl.so。
+            parts = cur.split(":")
+            if not cur.startswith(f"{CONDA_ENV}/lib:"):
+                need = True
+            elif KUPL_PREFIX and f"{KUPL_PREFIX}/lib" not in parts:
+                need = True
+            elif KUTACC_PREFIX and f"{KUTACC_PREFIX}/lib" not in parts:
+                need = True
+        elif cur != val:
+            need = True
+    if need:
+        env = dict(os.environ)
+        env.update(REQUIRED_ENV)
+        env["GEMS_REPLAY_ENV_BOOTSTRAPPED"] = "1"
+        os.execve(sys.executable, [sys.executable] + sys.argv, env)
+
+
+if os.environ.get("GEMS_REPLAY_ENV_BOOTSTRAPPED") != "1":
+    _ensure_env()
+
 ARTIFACTS_DIR = Path(__file__).resolve().parents[3] / \
     "sgl-kernel/csrc/cpu/cpu_kunpeng/gems_replay/artifacts"
 
@@ -1839,86 +1947,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-# ---------------------------------------------------------------------------
-# 环境自举：本脚本对 LD_LIBRARY_PATH 顺序（conda libstdc++ 必须先于 IDE/系统
-# lib）与 triton-cpu 工具链变量敏感。首次运行若环境不完整，以修正后的环境
-# re-exec 自身，保证“裸跑即可用”。
-# ---------------------------------------------------------------------------
-
-CONDA_ENV = Path(os.environ.get("SGLANG_KUNPENG_CONDA_ENV", sys.prefix))
-LLVM_INSTALL_DIR = Path(os.environ["SGLANG_KUNPENG_LLVM_DIR"]) \
-    if os.environ.get("SGLANG_KUNPENG_LLVM_DIR") else None
-TRITON_CPU_HOME = Path(os.environ["SGLANG_KUNPENG_TRITON_CPU_HOME"]) \
-    if os.environ.get("SGLANG_KUNPENG_TRITON_CPU_HOME") else None
-TRITON_SRC = TRITON_CPU_HOME / "python" if TRITON_CPU_HOME else None
-TRITON_SHARED_INC = TRITON_SRC.parent / "triton-shared/backend/include" \
-    if TRITON_SRC else None
-TRITON_SHARED_OPT = (
-    TRITON_SRC / "build/cmake.linux-aarch64-cpython-3.11/third_party/"
-    "triton_shared/tools/triton-shared-opt/triton-shared-opt"
-) if TRITON_SRC else None
-CLANGXX = LLVM_INSTALL_DIR / "bin/clang++" if LLVM_INSTALL_DIR else None
-
-REQUIRED_ENV = {
-    "LD_LIBRARY_PATH": f"{CONDA_ENV}/lib:/usr/lib64:/usr/lib",
-    "GEMS_VENDOR": "kunpeng",
-    "TRITON_USE_SHARED_BACKEND": "1",
-    "TRITON_DISABLE_LINE_INFO": "1",
-    "TRITON_ALWAYS_COMPILE": "0",
-}
-if LLVM_INSTALL_DIR:
-    REQUIRED_ENV.update({
-        "LLVM_INSTALL_DIR": str(LLVM_INSTALL_DIR),
-        "LLVM_BINARY_DIR": f"{LLVM_INSTALL_DIR}/bin",
-        "LLVM_SYSPATH": str(LLVM_INSTALL_DIR),
-    })
-if TRITON_SRC:
-    REQUIRED_ENV["TRITON_SHARED_OPT_PATH"] = str(TRITON_SHARED_OPT)
-
-
-def _require_toolchain() -> None:
-    """编译类入口 fail-fast：工具链目录缺失时一次性列出并退出。"""
-    missing = []
-    if not (CONDA_ENV / "lib").is_dir():
-        missing.append(
-            "SGLANG_KUNPENG_CONDA_ENV: conda env（需含 lib/，用于 LD_LIBRARY_PATH "
-            "引导；未设置时按当前 sys.prefix 解析，须在目标 env 内运行）")
-    if LLVM_INSTALL_DIR is None or not LLVM_INSTALL_DIR.is_dir():
-        missing.append(
-            "SGLANG_KUNPENG_LLVM_DIR: llvm-project install 目录"
-            "（需含 bin/clang++ 与 include/，用于链接产物 .so）")
-    if TRITON_SRC is None or not TRITON_SRC.is_dir():
-        missing.append(
-            "SGLANG_KUNPENG_TRITON_CPU_HOME: triton-cpu 源码树"
-            "（需含 python/ 与 triton-shared 后端；TRITON_SHARED_INC/OPT 随其派生）")
-    if missing:
-        raise SystemExit(
-            "缺少编译工具链（env 未设置或目录不存在）:\n  - "
-            + "\n  - ".join(missing)
-            + "\n用法: 在目标 conda env 内运行，并 export SGLANG_KUNPENG_CONDA_ENV / "
-              "SGLANG_KUNPENG_LLVM_DIR / SGLANG_KUNPENG_TRITON_CPU_HOME")
-
-
-def _ensure_env() -> None:
-    need = False
-    for key, val in REQUIRED_ENV.items():
-        cur = os.environ.get(key, "")
-        if key == "LD_LIBRARY_PATH":
-            # conda lib 必须排在最前（libstdc++/libicu 版本需求）
-            if not cur.startswith(f"{CONDA_ENV}/lib:"):
-                need = True
-        elif cur != val:
-            need = True
-    if need:
-        env = dict(os.environ)
-        env.update(REQUIRED_ENV)
-        env["GEMS_REPLAY_ENV_BOOTSTRAPPED"] = "1"
-        os.execve(sys.executable, [sys.executable] + sys.argv, env)
-
-
-if os.environ.get("GEMS_REPLAY_ENV_BOOTSTRAPPED") != "1":
-    _ensure_env()
-
 WORKSPACE = Path(__file__).resolve().parents[3]
 DEFAULT_OUT_DIR = (
     WORKSPACE / "sgl-kernel/csrc/cpu/cpu_kunpeng/gems_replay/artifacts"
@@ -2280,7 +2308,7 @@ def resolve_targets(args) -> list[dict]:
     """
     if not args.targets_json:
         return [
-            {"node": "tensor_unary", "kind": 5,
+            {"node": "tensor_unary", "op_key": "tensor_unary:silu", "kind": 5,
              "name": spec["name"], "shape": spec["shape"],
              "strides": contiguous_strides(spec["shape"]),
              "dtype": spec["dtype"]}
