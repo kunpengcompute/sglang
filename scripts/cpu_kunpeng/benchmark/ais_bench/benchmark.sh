@@ -109,6 +109,11 @@ DEFAULT_SHAREGPT_MAX_CONCURRENCY=256
 # auto-derived from the side envs; SHAREGPT_ROUTED_DP_RANK_MOD /
 # SHAREGPT_PREFILL_DP_SIZE / SHAREGPT_PREFILL_INSTANCE_COUNT override them.
 DEFAULT_SHAREGPT_DP_PIN=1
+# (sharegpt) bench_serving built-in single-request warmup; default 0 because a
+# max-length random prompt warmup is expensive when prefill is slow (just run
+# the benchmark once more instead).  Set to >=1 only if you explicitly want
+# the built-in warmup request.
+DEFAULT_SHAREGPT_WARMUP_REQUESTS=0
 # (sharegpt) client core binding. Default reuses the aisbench client range
 # (DEFAULT_AIS_TASKSET_CPUS, tuned in runtime/.user_env_base.sh, e.g.
 # 532-568 = NUMA 14) — a NUMA that is idle on the router node. Override with
@@ -368,6 +373,14 @@ Env overrides (runtime): HOST PORT PARALLEL
             override with SHAREGPT_ROUTED_DP_RANK_MOD /
             SHAREGPT_PREFILL_DP_SIZE / SHAREGPT_PREFILL_INSTANCE_COUNT)
             SHAREGPT_REQUEST_RATE (req/s; empty or inf = send all at once)
+            SHAREGPT_START_INDEX (skip first N requests; keeps DP pin index)
+            SHAREGPT_CACHE_HIT_RATE (0..1, random/random-ids only; token-level
+            prefix hit: keep leading hit_rate tokens, mutate boundary suffix;
+            1.0 = canonical prompts; requires them already cached)
+            SHAREGPT_CACHE_MISS_NONCE (optional fixed nonce; default random)
+            SHAREGPT_CACHE_MISS_STATE (default
+            $TMPDIR/sglang_bench_prefix_cache_marker_state.json)
+            SHAREGPT_WARMUP_REQUESTS (default 0 = no built-in warmup)
   aisbench: AIS_CONDA_ENV AIS_BASE (default: auto-detected from the conda env)
             AIS_TYPE AIS_REQUESTS AIS_IN_LEN AIS_IN_LEN_MAX
             AIS_OUT_LEN AIS_OUT_LEN_MAX AIS_MAX_OUT_LEN AIS_BATCH
@@ -783,6 +796,18 @@ case "$SUITE" in
         # requests out so they reach the router in index order, which the DP
         # pin's "one sweep per prefill instance" assumes.
         rate_args=(--request-rate "${SHAREGPT_REQUEST_RATE:-inf}")
+        # Optional token-level prefix cache-hit-rate mutation (random/random-ids
+        # only): every request keeps the leading hit-rate fraction of tokens
+        # from the canonical cached prompt and changes a few boundary tokens so
+        # the suffix is recomputed. No state file is needed.
+        cache_args=()
+        if [[ -n "${SHAREGPT_CACHE_HIT_RATE:-}" ]]; then
+            cache_args=(--cache-hit-rate "$SHAREGPT_CACHE_HIT_RATE")
+            if [[ -n "${SHAREGPT_CACHE_MISS_NONCE:-}" ]]; then
+                cache_args+=(--cache-miss-nonce "$SHAREGPT_CACHE_MISS_NONCE")
+            fi
+            echo "[sharegpt] cache-hit-rate=${SHAREGPT_CACHE_HIT_RATE} (token-level prefix, fresh run nonce)" >&2
+        fi
         run_logged "$SUITE_RESULTS/run.log" \
             "${launch_prefix[@]}" python3 -m sglang.bench_serving \
             --backend "${SHAREGPT_BACKEND:-$DEFAULT_SHAREGPT_BACKEND}" \
@@ -793,9 +818,12 @@ case "$SUITE" in
             --dataset-name "$SHAREGPT_DATASET_NAME" \
             --dataset-path "${SHAREGPT_DATASET_PATH:-$DEFAULT_SHAREGPT_DATASET_PATH}" \
             --num-prompts "${SHAREGPT_NUM_PROMPTS:-$DEFAULT_SHAREGPT_NUM_PROMPTS}" \
+            --start-index "${SHAREGPT_START_INDEX:-0}" \
+            --warmup-requests "${SHAREGPT_WARMUP_REQUESTS:-$DEFAULT_SHAREGPT_WARMUP_REQUESTS}" \
             "${random_args[@]}" \
             "${dp_pin_args[@]}" \
             "${rate_args[@]}" \
+            "${cache_args[@]}" \
             --output-file "$SUITE_RESULTS/result.jsonl" \
             "$@"
         ;;

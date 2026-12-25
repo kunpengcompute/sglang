@@ -1858,16 +1858,50 @@ def run_benchmark(args_: argparse.Namespace):
     model_id = args.served_model_name or args.model
     tokenizer_id = args.tokenizer if args.tokenizer is not None else args.model
     tokenizer = get_tokenizer(tokenizer_id)
+    routed_dp_rank_mod = getattr(args, "routed_dp_rank_mod", 0) or 0
+    prefill_dp_size = getattr(args, "prefill_dp_size", 0) or routed_dp_rank_mod
+    prefill_instances = max(1, getattr(args, "prefill_instance_count", 1) or 1)
+
+    cache_hit_rate = getattr(args, "cache_hit_rate", None)
+    if cache_hit_rate is not None:
+        cache_hit_rate = float(cache_hit_rate)
+        if not (0.0 <= cache_hit_rate <= 1.0):
+            raise ValueError(
+                f"--cache-hit-rate must be in [0, 1], got {args.cache_hit_rate!r}"
+            )
+        if args.dataset_name not in ("random", "random-ids"):
+            raise ValueError(
+                "--cache-hit-rate requires --dataset-name random or random-ids "
+                f"(deterministic token prompts); got {args.dataset_name!r}"
+            )
+        miss_nonce = getattr(args, "cache_miss_nonce", None)
+        if not miss_nonce:
+            # 128-bit per-run nonce; random.py's marker state additionally
+            # guarantees strict non-reuse across runs.
+            miss_nonce = uuid.uuid4().hex
+        args._cache_miss_nonce = miss_nonce
+        print(
+            f"[cache-hit] token-level prefix cache hit rate={cache_hit_rate:.3f}: "
+            "each request keeps the leading prefix tokens identical to the "
+            "already-cached canonical prompt and mutates a few boundary tokens "
+            f"(run nonce={miss_nonce}) so the suffix is recomputed."
+        )
+
     input_requests = get_dataset(args, tokenizer, model_id)
+    start_index = max(0, getattr(args, "start_index", 0) or 0)
+    if start_index:
+        total = len(input_requests)
+        input_requests = input_requests[start_index:]
+        print(
+            f"Start index {start_index}: sending requests {start_index}..{total - 1} "
+            f"({len(input_requests)} of {total})"
+        )
 
     # Per-request DP pinning for PD benchmarks: routed_dp_rank cycles over the
     # decode DP ranks (request_index % N); the prefill hint is the same value
     # wrapped into the prefill DP space (routed % M), matching the prefill-side
     # routed_dp_rank % dp_size wrap. 0 = disabled.
-    routed_dp_rank_mod = getattr(args, "routed_dp_rank_mod", 0) or 0
     if routed_dp_rank_mod > 0:
-        prefill_dp_size = getattr(args, "prefill_dp_size", 0) or routed_dp_rank_mod
-        prefill_instances = max(1, getattr(args, "prefill_instance_count", 1) or 1)
         for i, req in enumerate(input_requests):
             if isinstance(req, dict):  # mooncake returns raw dicts
                 continue
@@ -1875,7 +1909,7 @@ def run_benchmark(args_: argparse.Namespace):
             # With P prefill instances the router round-robins requests across
             # them, so repeat each rank P times (0,0,1,1,...): every instance
             # then sees each rank once per sweep.
-            routed_rank = (i // prefill_instances) % routed_dp_rank_mod
+            routed_rank = ((i + start_index) // prefill_instances) % routed_dp_rank_mod
             extra["routed_dp_rank"] = routed_rank
             extra["disagg_prefill_dp_rank"] = routed_rank % prefill_dp_size
             req.extra_request_body = extra
@@ -1895,7 +1929,7 @@ def run_benchmark(args_: argparse.Namespace):
         else None
     )
 
-    return asyncio.run(
+    result = asyncio.run(
         benchmark(
             backend=backend,
             api_url=api_url,
@@ -1921,6 +1955,7 @@ def run_benchmark(args_: argparse.Namespace):
             profile_decode_url=getattr(args, "profile_decode_url", None),
         )
     )
+    return result
 
 
 class LoRAPathAction(argparse.Action):
@@ -2001,6 +2036,13 @@ if __name__ == "__main__":
         type=int,
         default=1000,
         help="Number of prompts to process. Default is 1000.",
+    )
+    parser.add_argument(
+        "--start-index",
+        type=int,
+        default=0,
+        help="Skip the first N requests and send the rest (0 = send all). "
+        "Useful for resuming a long benchmark from a specific request.",
     )
     parser.add_argument(
         "--sharegpt-output-len",
@@ -2099,6 +2141,26 @@ if __name__ == "__main__":
         "--print-requests",
         action="store_true",
         help="Print requests immediately during benchmarking. Useful to quickly realize issues.",
+    )
+    parser.add_argument(
+        "--cache-hit-rate",
+        type=float,
+        default=None,
+        help="Token-level prefix cache hit rate in [0, 1] for --dataset-name "
+        "random/random-ids. Every prompt keeps the leading hit-rate fraction of "
+        "its tokens identical to the already-cached canonical prompt and mutates "
+        "only a few boundary tokens, so ~hit_rate of tokens hit cache and the "
+        "remaining suffix (~1-hit_rate) is recomputed. Requires canonical "
+        "prompts 0..N-1 (same seed/length/tokenizer) to already be cached; a "
+        "fresh per-run nonce keeps repeated runs at the target hit rate.",
+    )
+    parser.add_argument(
+        "--cache-miss-nonce",
+        type=str,
+        default=None,
+        help="Override the per-run nonce used to mutate the prefix-cache miss "
+        "boundary tokens (default: random each run so the mutated suffix stays "
+        "cold across runs).",
     )
     parser.add_argument(
         "--disable-tqdm",
