@@ -22,7 +22,7 @@ Qwen3.8 的 GDN 线性注意力层不能像全注意力 KV 那样按任意前缀
 --chunked-prefill-size 2048
 --max-running-requests 16
 --mamba-scheduler-strategy extra_buffer
---mamba-checkpoint-stride-pages 1      # stride = 1 × 64 = 64 token
+--mamba-checkpoint-stride-pages 8      # stride = 8 × 64 = 512 token
 --mamba-track-interval 256
 --max-mamba-cache-size 128             # 必须显式设置，见下文
 ```
@@ -82,8 +82,9 @@ Qwen3.8-27B / TP16 下每个 slot 的主状态（conv + SSM）约 9.18 MiB：
 
 因此 `--max-mamba-cache-size 128` 的主状态池（含 padding slot，共 129 个）约 1.16 GiB。默认这块连续内存
 从 `KunpengHBWPool` 的 4000 MiB/rank HBW 池里切；同一块池还被常驻权重（W8A8 约 1.6 GiB/rank，实际值见启动日志 `[HBW weights] moved non_expert=`）、
-KV 换入镜像、MTP checkpoint 和图 arena 占用，剩余的最大连续块只放得下实测的 128 个 slot（1.16 GiB）；
-256 个 slot 需要约 2.30 GiB，会在分配时报 `HBW pool exhausted`。总预算 4000 MiB 和每 HBM NUMA 的大页数
+KV 换入镜像、MTP checkpoint 和图 arena 占用，能放下多少个 slot 取决于这些住户：开启 KV 换入镜像（约 1050 MiB）后，
+连 8 个 slot 的默认配置都给图 arena 剩不下 174 MiB（见下文）；放不下的 slot 数会在分配时报 `HBW pool exhausted`。
+总预算 4000 MiB 和每 HBM NUMA 的大页数
 由 `SGLANG_KUNPENG_WEIGHTS_HBW_POOL_SIZE_MB` 与部署工具固定，不能只调 `--mamba-full-memory-ratio` 放大。
 
 `SGLANG_KUNPENG_MAMBA_STATE_DDR=1` 把 **Mamba 的 conv/SSM 主状态**改从 DDR 分配（`torch.zeros`），
@@ -110,8 +111,11 @@ DDR 模式下可能超卖。
 剩余预算的约 47% 分给 Mamba 状态：HBW 模式下这个数通常放不进 HBW 池，启动时报 `HBW pool exhausted`；
 DDR 模式下能够放下，但会静默占用近一半的 KV 预算。
 
-Mamba 状态的读写随之改走 DDR，对 decode 耗时的影响尚未实测。建议先保持 slot 数不变，只切换
-`SGLANG_KUNPENG_MAMBA_STATE_DDR` 对比 TPOT，再决定是否调大 `--max-mamba-cache-size`。
+Mamba 状态的读写随之改走 DDR。一次实测（Qwen3.8-27B / TP16，16k 输入、1k 输出、单请求）：TTFT 增加约
+300 ms，TPOT 增加约 1 ms。TTFT 的增量主要来自 prefill 期间写入 stride checkpoint 的流量：16k 输入按 256 个
+token 一份要写 64 份、约 590 MiB，调大 `--mamba-checkpoint-stride-pages` 可以等比例减少。前缀命中节省的
+prefill 时间通常远大于这个代价；以冷启动 prefill 为主的负载需要自行权衡。DDR 状态所在的 NUMA 节点由首次
+触页的线程决定，实测落在 rank 的本地节点；透明大页为 `always` 时自动生效，不需要额外设置。
 
 启动日志会打印实际占用：
 
@@ -123,3 +127,10 @@ Mamba cache state: max_mamba_cache_size=384 backing=cpu-ddr per-slot=9.18 MiB ma
 `SGLANG_KUNPENG_HBW_RESIDENT_NON_EXPERT_WEIGHTS=0`（权重约 1.6 GiB/rank）、`QWEN_KV_SWAP=0`
 （KV 换入镜像）、`SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=0`（MTP checkpoint，8 并发/4 draft token 约 0.32 GiB，即 330 MiB）、
 `SGLANG_KUNPENG_HBW_RESIDENT_GRAPH=0`（图 arena，约 0.17 GiB）；这些都会以吞吐/时延为代价。
+
+HBW 池还必须给图捕获缓冲区留出连续空间，大小由 `SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB` 决定（混合部署为 174 MiB）。
+留不够时服务可以启动，但第一条请求会报 `Insufficient contiguous Qwen graph capacity`。默认混合配方
+（8 并发、MTP 开启、KV 换入开启、Mamba 8 个 slot）下，常驻权重、KV 换入镜像和 MTP checkpoint 占用之后，
+池内只剩约 147 MiB。两种解决办法都已实测可行：开启 `SGLANG_KUNPENG_MAMBA_STATE_DDR=1`，主状态离开 HBW 后
+池内剩余约 229 MiB；或者在 `config.sh` 里设置 `SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=0`（部署工具默认为 1，
+即留在 HBW），腾出约 330 MiB 后池内剩余约 477 MiB。后者的代价是 MTP 验证时状态的读写改走 DDR。
