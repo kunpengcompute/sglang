@@ -2776,7 +2776,9 @@ class KunpengGraphRunner:
                             f"{pool.used_bytes / 1024 / 1024:.1f} MB "
                             f"free={(pool.pool_size - pool.used_bytes) / 1024 / 1024:.1f} MB. "
                             f"Enlarge SGLANG_KUNPENG_WEIGHTS_HBW_POOL_SIZE_MB, or free "
-                            f"HBW via SGLANG_KUNPENG_HBW_RESIDENT_NON_EXPERT_WEIGHTS=0 / "
+                            f"HBW via SGLANG_KUNPENG_MAMBA_STATE_DDR=1 / "
+                            f"SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=0 / "
+                            f"SGLANG_KUNPENG_HBW_RESIDENT_NON_EXPERT_WEIGHTS=0 / "
                             f"SGLANG_KUNPENG_HBW_RESIDENT_EXPERT_WEIGHTS=0, or disable graph "
                             f"HBW with SGLANG_KUNPENG_HBW_RESIDENT_GRAPH=0."
                         )
