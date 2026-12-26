@@ -36,7 +36,7 @@ qwen_load_config() {
 # 通用默认值先于路径、部署模式和模型配置生效。
 qwen_apply_defaults() {
   # 模型、推测解码与输入
-  export QWEN_PREFIX_CACHE=0 # 单机 Qwen4 可在模型配置中开启。
+  export QWEN_PREFIX_CACHE=0 # 单机 Qwen3.8 和 Qwen4 可在模型配置中开启。
   export SGLANG_ENABLE_MTP="${SGLANG_ENABLE_MTP:-1}" # 1启用MTP，0关闭；草稿步数由下一行设置。
   export SGLANG_SPECULATIVE_NUM_STEPS="${SGLANG_SPECULATIVE_NUM_STEPS:-3}" # 未在部署配置中指定时默认草稿3步。
   export SGLANG_KUNPENG_QWEN_VISION="${SGLANG_KUNPENG_QWEN_VISION:-1}" # 保留Qwen视觉接入能力；文本请求不会因此额外执行图像前向。

@@ -304,7 +304,7 @@ PY
 
 | 配置 | 行为 |
 |---|---|
-| `QWEN_PREFIX_CACHE` | Qwen3.8 默认 0，Qwen4 单机模型配置覆盖为 1。只有 Qwen4 单机 4/4 共享组支持开启 |
+| `QWEN_PREFIX_CACHE` | Qwen3.8 默认 0，单机模型配置可开启（该配置默认 `SGLANG_KUNPENG_MAMBA_STATE_DDR=1`，Mamba 状态放 DDR）。Qwen4 单机模型配置覆盖为 1，需要 4/4 共享组。开启时 Mamba 使用 extra_buffer |
 | `SGLANG_ENABLE_GRAPH_CAPTURE=1` | 启用显式计算图。`SGLANG_ENABLE_NUMA_DUPLICATION=0` 控制运行时复制，打包阶段仍会准备 16 份运行镜像。Prefill 和 Draft 图分别由 `SGLANG_KUNPENG_ENABLE_PREFILL_GRAPH=1` 和 `SGLANG_KUNPENG_QWEN_DRAFT_GRAPH_CAPTURE=1` 控制。`SGLANG_ENABLE_GRAPH_PROFILE=0` 关闭图采集，正式测速保持该值 |
 | `SGLANG_KUNPENG_GRAPH_CACHE_SIZE` | Qwen3.8 默认 40，Qwen4 默认 192。调大之前先确认图键数量与复用情况 |
 | `SGLANG_KUNPENG_EXTEND_POWER_2_PADDING` | Qwen4 默认开启，沿用公共 Prefill 向上取整。最小档由 `SGLANG_KUNPENG_EXTEND_PAD_MIN_TOKENS=32` 指定。补齐行不写 KV，不延长 GDN 状态区间 |

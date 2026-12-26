@@ -19,9 +19,9 @@ DEPLOY_CONFIG=$(realpath "$DEPLOY_CONFIG")
 source "$DEPLOY_TOOLS/tools/deployment_defaults.sh"
 qwen_load_config "$DEPLOY_CONFIG"
 if [[ "${QWEN_PREFIX_CACHE:-0}" != 0 && "$action" != status && "$action" != stop ]]; then
-  if [[ "$QWEN_PREFIX_CACHE" != 1 || "${SGLANG_KUNPENG_QWEN4:-0}" != 1 ||
-        "${DEPLOY_MODE:-single}" != single || "${SGLANG_KUNPENG_INDEXER_SHARE_GROUP:-}" != 4 ]]; then
-    echo '前缀缓存仅支持 Qwen4 单机四 rank 索引共享组，其他配置请保留 --disable-radix-cache' >&2
+  if [[ "$QWEN_PREFIX_CACHE" != 1 || "${DEPLOY_MODE:-single}" != single ||
+        ( "${SGLANG_KUNPENG_QWEN4:-0}" == 1 && "${SGLANG_KUNPENG_INDEXER_SHARE_GROUP:-}" != 4 ) ]]; then
+    echo '前缀缓存仅支持单机部署，Qwen4 还需要 4 rank 索引共享组' >&2
     exit 2
   fi
 fi

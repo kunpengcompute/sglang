@@ -27,6 +27,11 @@ Qwen3.8 的 GDN 线性注意力层不能像全注意力 KV 那样按任意前缀
 --max-mamba-cache-size 128             # 必须显式设置，见下文
 ```
 
+使用 Qwen 部署工具时，在模型配置里设置 `QWEN_PREFIX_CACHE=1`（Qwen3.8 的模型配置默认已把主状态放在 DDR），
+`run.sh start` 会去掉 `--disable-radix-cache`，并传入 `--mamba-scheduler-strategy extra_buffer`、160 个 slot 和
+32 页（2048 个 token）的 stride。共同前缀较长时这个 stride 足够；共同前缀短于 2048 个 token 时，需要像上面这样
+直接用服务参数把 stride 调小。
+
 ```bash
 # 环境变量
 export SGLANG_USE_CPU_920F=1

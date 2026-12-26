@@ -165,9 +165,13 @@ def main():
     ]
     prefix_cache = base_env.get("QWEN_PREFIX_CACHE") == "1"
     if prefix_cache:
-        if not (qwen4 and args.disaggregation_mode == "null" and args.pp_size == 1
-                and args.tp_size == 16 and base_env.get("SGLANG_KUNPENG_INDEXER_SHARE_GROUP") == "4"):
-            parser.error("Qwen4 prefix caching requires single-node TP16 and 4-rank index groups")
+        # Qwen4 shares its index-K groups across 4 ranks. Qwen3.8 only needs the
+        # single-node recipe; its model config places the Mamba state in DDR so
+        # the HBW pool keeps room for the graph arena.
+        if args.disaggregation_mode != "null" or args.pp_size != 1 or args.tp_size != 16:
+            parser.error("Prefix caching requires single-node TP16")
+        if qwen4 and base_env.get("SGLANG_KUNPENG_INDEXER_SHARE_GROUP") != "4":
+            parser.error("Qwen4 prefix caching requires 4-rank index groups")
         cli.remove("--disable-radix-cache")
         context = int(cli[cli.index("--context-length") + 1])
         cli += ["--max-mamba-cache-size", "544" if context > 270336 else "160",
@@ -201,6 +205,10 @@ def main():
             "--tool-call-parser", os.environ.get("TOOL_CALL_PARSER", "qwen3_coder"),
             "--reasoning-parser", "qwen3",
         ])
+        if prefix_cache:
+            # The Mamba radix cache keeps in-flight states in the extra buffers,
+            # and --mamba-checkpoint-stride-pages requires this strategy.
+            cli += ["--mamba-scheduler-strategy", "extra_buffer"]
     base_env.update(SGLANG_KUNPENG_PP_LAYOUT="node_block", PP_SIZE=str(args.pp_size))
     if args.pp_size > 1:
         base_env["WORLD_SIZE"] = str(args.tp_size * args.pp_size)
