@@ -33,4 +33,4 @@ export PD_PREFILL_QWEN_PACKED_KV_HBW=1 # P的packed K/V工作区放HBW，改0则
 export PREFILL_SWAP_KV_IN=0 # P不使用Decode KV换入镜像，保持关闭。
 export PD_DECODE_QWEN_PACKED_KV_HBW=0 # D的Prefill专用工作区保留DDR，HBW优先用于镜像。
 export DECODE_SWAP_KV_IN=1 # D统一开启Target双镜像与Draft复用，改0时这些功能一起关闭。
-# 默认HBW状态、权重、图及其他小缓冲不另加用户开关。
+# Mamba状态、权重、图及其他小缓冲沿用部署默认值，不另加用户开关。

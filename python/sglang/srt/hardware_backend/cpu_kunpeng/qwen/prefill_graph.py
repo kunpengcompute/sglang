@@ -689,6 +689,14 @@ class GraphResources:
     def bind_pool(self, pool):
         if self.cap_bytes:
             if pool.numel() < self.cap_bytes:
-                raise RuntimeError("Insufficient contiguous Qwen graph capacity")
+                raise RuntimeError(
+                    f"Insufficient contiguous Qwen graph capacity: graph capture needs "
+                    f"{self.cap_bytes / 1024 / 1024:.0f} MiB of contiguous HBW pool "
+                    f"(SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB), but only "
+                    f"{pool.numel() / 1024 / 1024:.1f} MiB could be claimed. Free HBW "
+                    "residents with SGLANG_KUNPENG_MAMBA_STATE_DDR=1, "
+                    "SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=0, "
+                    "SGLANG_KUNPENG_HBW_RESIDENT_NON_EXPERT_WEIGHTS=0 or QWEN_KV_SWAP=0."
+                )
             pool = pool[:self.cap_bytes]
         return pool

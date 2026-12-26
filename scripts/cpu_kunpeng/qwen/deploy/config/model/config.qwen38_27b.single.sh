@@ -15,7 +15,8 @@ export MAX_RUNNING_REQUESTS=8 # 同时运行的请求上限
 # GQA、GDN 和图内存
 export SGLANG_KUNPENG_QWEN_PREFILL_PACKED_KV_HBW=0 # packed K/V 工作区留在 DDR
 export SGLANG_KUNPENG_SWAP_KV_IN=1 # Target 双镜像与 Draft 增量复用，权威 KV 留在 DDR
-export SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB=174 # 限制混合服务图池并留出对齐空间
+export SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB=174 # 限制混合服务图池并留出对齐空间；Mamba 主状态按默认放 DDR，图池才有足够空间
+# export QWEN_PREFIX_CACHE=1 # 开启跨请求前缀复用（radix cache、extra_buffer 和 stride checkpoint）
 
 # 推测解码默认开 3 步，按需取消注释后修改
 # export SGLANG_ENABLE_MTP=1 # 0 关闭
