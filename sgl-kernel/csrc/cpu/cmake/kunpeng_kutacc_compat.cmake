@@ -76,6 +76,14 @@ if(SGLANG_KUNPENG_ALLOW_MISSING_OPTIONAL_KUTACC_APIS)
         "std::vector<bfloat16_t*> send, recv;
          kutacc::moe_combine_init(nullptr,0,0,0,0,0,std::move(send),0,
                                  std::move(recv),nullptr,0);")
+    kunpeng_optional_kutacc_api(SGLANG_KUTACC_HAS_RDMA_ALLREDUCE
+        cpu_kunpeng/comm/allreduce.cpp
+        "kutacc::rdma_channel_h ch=nullptr;
+         kutacc::rdma_channel_create(16,0,nullptr,nullptr,nullptr,nullptr,1,ch);
+         kutacc::shm_allreduce_request_h r=nullptr;
+         kupl_shm_win_h w{};
+         kutacc::shm_allreduce_request_init(nullptr,w,w,w,w,r,ch);
+         kutacc::shm_rdma_allreduce(nullptr,0,r);")
     set(CMAKE_REQUIRED_INCLUDES "${_saved_required_includes}")
     if(_saved_try_compile_target_type)
         set(CMAKE_TRY_COMPILE_TARGET_TYPE "${_saved_try_compile_target_type}")

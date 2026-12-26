@@ -3,9 +3,10 @@
 
 def reduce_chunk(x, fb):
     from sglang.srt.graph import ops
+    from sglang.srt.hardware_backend.cpu_kunpeng.qwen.backend import allreduce
     left, span = getattr(fb, "_q4_reduction_origin", (0, 0))
     if not left or x.size(0) != fb.input_ids.numel():
-        ops.shm_allreduce_kunpeng(x)
+        allreduce(x)
         return x
     # Only the communication tensor is extended. Cached rows never enter a layer.
     n, width = x.shape
@@ -22,11 +23,11 @@ def reduce_chunk(x, fb):
         ops.zero_(tmp[left + count:])
     active = tmp[left:left + count]
     ops.copy_kunpeng(active, x[:count])
-    ops.shm_allreduce_kunpeng(tmp)
+    allreduce(tmp)
     if count == n:
         return active
     ops.copy_kunpeng(x[:count], active)
-    ops.shm_allreduce_kunpeng(x[count:])
+    allreduce(x[count:])
     return x
 
 

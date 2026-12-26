@@ -406,6 +406,11 @@ int get_intra_node_size()
     return intra_node_size;
 }
 
+void *get_intra_node_group_ptr()
+{
+    return reinterpret_cast<void *>(g_intra_node_group);
+}
+
 bool is_shm_initialized()
 {
     return g_shm_initialized;

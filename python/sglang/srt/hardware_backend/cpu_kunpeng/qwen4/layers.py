@@ -11,7 +11,7 @@ from math import isqrt
 import torch
 from sglang.srt.hardware_backend.cpu_kunpeng.q4_native import load_library, register_dispatch
 from sglang.srt.graph import is_capturing, ops, register_op
-from sglang.srt.hardware_backend.cpu_kunpeng.qwen.backend import cast, contiguous
+from sglang.srt.hardware_backend.cpu_kunpeng.qwen.backend import allreduce, cast, contiguous
 from sglang.srt.hardware_backend.cpu_kunpeng.qwen.linear import declare_projection
 from sglang.srt.layers.dp_attention import get_attention_tp_rank, get_attention_tp_size
 from sglang.srt.layers.linear import ReplicatedLinear
@@ -590,7 +590,7 @@ class NGramEmbedding(nn.Module):
             added_vocab_start=shard.added_vocab_start_index,
             added_vocab_end=shard.added_vocab_end_index,
         ).view(ids.numel(), -1)
-        ops.shm_allreduce_kunpeng(local)
+        allreduce(local)
         return local
 
     def load_shard(self, index, weight):

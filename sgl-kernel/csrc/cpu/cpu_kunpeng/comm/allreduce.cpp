@@ -19,6 +19,7 @@
 #include <torch/library.h>
 #include <torch/extension.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -30,7 +31,12 @@
 #include "sgl_kernel_ops.h"
 #include "kunpeng_comm.h"
 #include "../memory/kunpeng_shm.h"
+#include "../utils/kunpeng_oob.h"
 #include <kutacc.h>
+
+#ifndef SGLANG_KUTACC_HAS_RDMA_ALLREDUCE
+#define SGLANG_KUTACC_HAS_RDMA_ALLREDUCE 1
+#endif
 
 namespace {
 bool prefill_hierarchical_ready() {
@@ -47,6 +53,42 @@ static size_t extra_buffer_size = 0;
 static bool g_ar_initialized = false;
 static int intra_node_rank;
 static int intra_node_size;
+
+// ── shm_rdma_allreduce state (kutacc::rdma_channel over the intra-node group) ──
+#if SGLANG_KUTACC_HAS_RDMA_ALLREDUCE
+static kutacc::rdma_channel_h g_ar_rdma_channel = nullptr;
+static bool g_ar_rdma_enabled = false;
+// Dedicated request for NIC exchange: its capacity is capped to the 4MB NIC
+// block limit (16M bf16 elements), independently of the full-capacity request
+// above. Larger allreduces are split into <=capacity chunks by the caller.
+static kutacc::shm_allreduce_request_h g_ar_rdma_request = nullptr;
+static std::vector<bfloat16_t *> extra_buffers_rdma;
+static size_t extra_buffer_size_rdma = 0;
+static size_t g_ar_rdma_max_elements = 0;
+#endif
+
+// SGLANG_KUNPENG_RDMA_ALLREDUCE=1 routes the TP16 allreduce socket swap
+// onto the RoCE NICs (kutacc::shm_rdma_allreduce) instead of the shm path.
+static bool rdma_allreduce_requested()
+{
+    const char *env = std::getenv("SGLANG_KUNPENG_RDMA_ALLREDUCE");
+    return env != nullptr && std::strcmp(env, "1") == 0;
+}
+
+// Bump-allocate from the shared SHM pool with an explicit alignment. The pool
+// allocator only guarantees 1-byte alignment; RDMA staging needs hugepage/page
+// alignment for ibv_reg_mr on sls windows and the fence slots live on 128B
+// boundaries (kutacc ALIGNMENT), so align both explicitly like the reference
+// kupl_shm_win_alloc staging window does.
+static void *alloc_shm_aligned(size_t bytes, size_t alignment)
+{
+    TORCH_CHECK(alignment > 0 && (alignment & (alignment - 1)) == 0,
+                "alloc_shm_aligned: alignment must be a power of two, got ", alignment);
+    void *raw = alloc_shm_raw(bytes + alignment - 1);
+    uintptr_t addr = reinterpret_cast<uintptr_t>(raw);
+    addr = (addr + alignment - 1) & ~static_cast<uintptr_t>(alignment - 1);
+    return reinterpret_cast<void *>(addr);
+}
 
 // ── shm_allreduce_min_int8 state ──
 static bool g_ar_min_int8_initialized = false;
@@ -94,6 +136,62 @@ void shm_allreduce_min_int8_init_kunpeng(int64_t max_elements)
               << ", max_elements=" << g_ar_min_int8_max_elements << std::endl;
 }
 
+#if SGLANG_KUTACC_HAS_RDMA_ALLREDUCE
+// Build the one-sided RDMA block-exchange channel used by
+// kutacc::shm_rdma_allreduce for the TP16 socket swap. Mirrors kutacc's own
+// init-time wiring condition (kutacc.h shm_allreduce_request_init): only
+// comm_size 16 can run on the NIC, everything else stays on the pure-shm path.
+// The caller sizes max_num_elements within the 4MB NIC exchange-block cap.
+// Collective over the intra-node group, so every rank must reach it in the
+// same call.
+static kutacc::rdma_channel_h create_ar_rdma_channel(size_t max_num_elements)
+{
+    const size_t block_bytes = max_num_elements / 8 * sizeof(bfloat16_t);
+    if (intra_node_size != 16) {
+        std::cout << "[KuTACC] rdma allreduce disabled: comm_size=" << intra_node_size
+                  << ", the NIC socket swap only supports 16" << std::endl;
+        return nullptr;
+    }
+
+    // Each side covers the exchange block plus its flip half (the channel area
+    // alternates per call), so one staging buffer is 2 * block_bytes. Both come
+    // from the shm pool (kupl window memory, already marked MADV_DONTFORK whole
+    // at pool creation); keep the pair hugepage-aligned like the reference
+    // dedicated staging window before registering the MRs.
+    const size_t staging_bytes = 2 * block_bytes;
+    constexpr size_t STAGING_ALIGN = 2 * 1024 * 1024;
+    uint8_t *base = reinterpret_cast<uint8_t *>(
+        alloc_shm_aligned(2 * staging_bytes, STAGING_ALIGN));
+    uint8_t *send_buf = base;
+    uint8_t *recv_buf = base + staging_bytes;
+
+    kutacc::kurmcl_oob_cb_t oob_cbs;
+    kutacc::kurmcl_oob_cb_h oob_cbs_h = &oob_cbs;
+    oob_cbs_h->oob_allgather = kunpeng_oob::kurmcl_oob_allgather;
+    oob_cbs_h->oob_barrier = kunpeng_oob::kurmcl_oob_barrier;
+    oob_cbs_h->oob_alltoall = kunpeng_oob::kurmcl_oob_alltoall;
+
+    kutacc::rdma_channel_h channel = nullptr;
+    int ret = kutacc::rdma_channel_create(intra_node_size, intra_node_rank, oob_cbs_h, get_intra_node_group_ptr(),
+                                          send_buf, recv_buf, staging_bytes, channel);
+    TORCH_CHECK(ret == 0, "rdma_channel_create failed with code ", ret);
+
+    // rdma_channel_create goes through kurmcl_comm_create, so the channel joins
+    // the process-global kurmcl domain: with an existing MoE/PP domain it maps
+    // onto the same QPs/CQs, and its count-based arrivals poll can then consume
+    // that domain's completions. Only one kurmcl consumer may run at a time.
+    std::cout << "[KuTACC] RDMA allreduce channel created, rank=" << intra_node_rank << ", size=" << intra_node_size
+              << ", staging=" << staging_bytes << " B, existing kurmcl domain=" << (g_comm_initialized ? "yes" : "no")
+              << std::endl;
+    if (g_comm_initialized) {
+        std::cout << "[KuTACC] WARNING: the allreduce channel shares the kurmcl QPs/CQs of the MoE/PP data plane; "
+                     "overlapping count-based waits are unsafe"
+                  << std::endl;
+    }
+    return channel;
+}
+#endif
+
 void shm_allreduce_init_kunpeng(int64_t max_num_elements)
 {
     TORCH_CHECK(is_shm_initialized(), "shm_allreduce_init_kunpeng called before shm_pool_create_kunpeng");
@@ -122,7 +220,8 @@ void shm_allreduce_init_kunpeng(int64_t max_num_elements)
                                          kutacc::SHM_DATATYPE_BFLOAT16, extra_buffer_size, g_ar_request);
     std::cout << "[KuTACC] AllReduce extra_buffer_size = " << extra_buffer_size << std::endl;
 
-    void *extra_ptr = alloc_shm_raw(extra_buffer_size);
+    constexpr size_t EXTRA_ALIGN = 4096;
+    void *extra_ptr = alloc_shm_aligned(extra_buffer_size, EXTRA_ALIGN);
     extra_buffers[intra_node_rank] = reinterpret_cast<bfloat16_t *>(extra_ptr);
 
     for (int i = 0; i < intra_node_size; ++i) {
@@ -131,8 +230,48 @@ void shm_allreduce_init_kunpeng(int64_t max_num_elements)
         }
     }
 
+#if SGLANG_KUTACC_HAS_RDMA_ALLREDUCE
+    kutacc::shm_allreduce_request_init((void **)extra_buffers.data(), kupl_win_intra_node, kupl_win_intra_die,
+                                       kupl_win_intra_socket, kupl_win_intra_node, g_ar_request, nullptr);
+    if (rdma_allreduce_requested()) {
+        // The 4MB NIC exchange-block cap allows 16M bf16 elements for the 8-way
+        // exchange. Keep a dedicated request within that cap; larger allreduce
+        // calls are split into <=capacity chunks by allreduce_kunpeng_impl.
+        constexpr size_t RDMA_MAX_ELEMENTS = 16 * 1024 * 1024;
+        size_t rdma_elements = std::min(static_cast<size_t>(max_num_elements), RDMA_MAX_ELEMENTS);
+        if (granularity > 0) rdma_elements = (rdma_elements / granularity) * granularity;
+        if (rdma_elements > 0) {
+            g_ar_rdma_channel = create_ar_rdma_channel(rdma_elements);
+        }
+        if (g_ar_rdma_channel != nullptr) {
+            kutacc::shm_allreduce_request_create(intra_node_rank, intra_node_size, rdma_elements,
+                                                 kutacc::SHM_DATATYPE_BFLOAT16, extra_buffer_size_rdma,
+                                                 g_ar_rdma_request);
+            extra_buffers_rdma.resize(intra_node_size);
+            void *extra_rdma_ptr = alloc_shm_aligned(extra_buffer_size_rdma, EXTRA_ALIGN);
+            extra_buffers_rdma[intra_node_rank] = reinterpret_cast<bfloat16_t *>(extra_rdma_ptr);
+            for (int i = 0; i < intra_node_size; ++i) {
+                if (i != intra_node_rank) {
+                    get_peer_shm_baseptr(i, extra_buffers_rdma[intra_node_rank],
+                                         (void **)&extra_buffers_rdma[i]);
+                }
+            }
+            kutacc::shm_allreduce_request_init((void **)extra_buffers_rdma.data(), kupl_win_intra_node,
+                                               kupl_win_intra_die, kupl_win_intra_socket, kupl_win_intra_node,
+                                               g_ar_rdma_request, g_ar_rdma_channel);
+            g_ar_rdma_max_elements = rdma_elements;
+            g_ar_rdma_enabled = true;
+            std::cout << "[KuTACC] RDMA allreduce enabled: capacity=" << g_ar_rdma_max_elements
+                      << " elements (larger requests are chunked)" << std::endl;
+        }
+    }
+#else
+    TORCH_CHECK(!rdma_allreduce_requested(),
+                "This KuTACC build does not provide SGLANG_KUTACC_HAS_RDMA_ALLREDUCE; install a matching KuTACC "
+                "release to use SGLANG_KUNPENG_RDMA_ALLREDUCE");
     kutacc::shm_allreduce_request_init((void **)extra_buffers.data(), kupl_win_intra_node, kupl_win_intra_die,
                                        kupl_win_intra_socket, kupl_win_intra_node, g_ar_request);
+#endif
 
     g_ar_initialized = true;
     std::cout << "[KuTACC] AllReduce initialized, rank=" << intra_node_rank << ", size=" << intra_node_size
@@ -200,9 +339,11 @@ void shm_allreduce_naive(void **buffers, int64_t num_elements)
     kupl_shm_fence(kupl_win_intra_node);
 }
 
-void shm_allreduce_kunpeng(at::Tensor input)
+// rdma selects the dedicated NIC entry (kutacc::shm_rdma_allreduce) for the
+// TP16 socket swap; staging, fences and copy in/out are identical.
+static void allreduce_kunpeng_impl(at::Tensor input, bool rdma)
 {
-    TORCH_CHECK(g_ar_initialized, "shm_allreduce_kunpeng called before shm_allreduce_init_kunpeng");
+    TORCH_CHECK(g_ar_initialized, "allreduce called before shm_allreduce_init_kunpeng");
 
     int64_t batch = input.size(0);
     int64_t dim = input.size(1);
@@ -244,8 +385,9 @@ void shm_allreduce_kunpeng(at::Tensor input)
         input.scalar_type()==at::kBFloat16 && input.is_contiguous() &&
         kutacc::get_thread_num()==32 && input.numel()%(8*32)==0 && !use_naive;
     // The qualified comm16 path publishes local inputs with its die fence
-    // and remote partials via ready flags. All other paths need the node fence.
-    if (!(eligible && prefill_hierarchical_ready())) {
+    // and remote partials via ready flags. All other paths need the node fence;
+    // RDMA always needs the node fence even for the eligible prefill shape.
+    if (!(eligible && prefill_hierarchical_ready() && !rdma)) {
         kupl_shm_fence(kupl_win_intra_node);
     }
 
@@ -255,6 +397,62 @@ void shm_allreduce_kunpeng(at::Tensor input)
     // non-kutacc implementation instead of kutacc::shm_allreduce.
     if (use_naive) {
         shm_allreduce_naive((void **)remote_buffers_ptr, num_elements);
+    } else if (rdma) {
+#if SGLANG_KUTACC_HAS_RDMA_ALLREDUCE
+        const int threads = kutacc::get_thread_num();
+        const size_t granularity = threads > 0 ? static_cast<size_t>(8 * threads) : 0;
+        const bool divisible = granularity > 0 && num_elements % granularity == 0;
+        if (g_ar_rdma_enabled && divisible) {
+            if (num_elements <= g_ar_rdma_max_elements) {
+                kutacc::shm_rdma_allreduce((void **)remote_buffers_ptr, num_elements, g_ar_rdma_request);
+            } else {
+                // Prefill tensors can exceed the 16M-element NIC cap (e.g.
+                // 4096 x 5120 = 20.97M). Split into <=capacity RDMA chunks; the
+                // peer pointer array is offset per slice, and every chunk stays
+                // a multiple of 8*threads because capacity and total both are.
+                static bool warned_chunked = false;
+                if (!warned_chunked) {
+                    warned_chunked = true;
+                    std::cout << "[KuTACC] RDMA allreduce: chunking num_elements=" << num_elements
+                              << " into chunks of <= " << g_ar_rdma_max_elements << std::endl;
+                }
+                bfloat16_t *slice_buffers[16];
+                size_t elem_offset = 0;
+                while (elem_offset < num_elements) {
+                    const size_t chunk = std::min(g_ar_rdma_max_elements, num_elements - elem_offset);
+                    for (int i = 0; i < intra_node_size; ++i) {
+                        slice_buffers[i] = remote_buffers_ptr[i] + elem_offset;
+                    }
+                    kutacc::shm_rdma_allreduce((void **)slice_buffers, chunk, g_ar_rdma_request);
+                    elem_offset += chunk;
+                }
+            }
+        } else if (g_ar_rdma_enabled) {
+            // kutacc's comm16 split kernel requires num_elements to be a
+            // multiple of 8*threads (reference bench aborts at startup if not);
+            // keep unaligned shapes on the shm request instead of truncating.
+            static bool warned_unaligned = false;
+            if (!warned_unaligned) {
+                warned_unaligned = true;
+                std::cout << "[KuTACC] RDMA allreduce: num_elements=" << num_elements
+                          << " is not a multiple of 8*threads=" << 8 * threads
+                          << ", falling back to shm_allreduce" << std::endl;
+            }
+            kutacc::shm_allreduce((void **)remote_buffers_ptr, num_elements, g_ar_request);
+        } else {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                std::cout << "[KuTACC] WARNING: shm_rdma_allreduce requested without a wired channel, "
+                             "falling back to shm_allreduce"
+                          << std::endl;
+            }
+            kutacc::shm_allreduce((void **)remote_buffers_ptr, num_elements, g_ar_request);
+        }
+#else
+        TORCH_CHECK(false, "This KuTACC build does not provide SGLANG_KUTACC_HAS_RDMA_ALLREDUCE; install a matching "
+                           "KuTACC release to use shm_rdma_allreduce_kunpeng");
+#endif
     } else {
         kutacc::shm_allreduce((void **)remote_buffers_ptr, num_elements, g_ar_request);
     }
@@ -262,6 +460,16 @@ void shm_allreduce_kunpeng(at::Tensor input)
     // copy out: SHM buffer -> user input (only for the eager fallback path)
     if (!input_in_shm)
         std::memcpy(input.data_ptr(), local_buffer_ptr, total_bytes);
+}
+
+void shm_allreduce_kunpeng(at::Tensor input)
+{
+    allreduce_kunpeng_impl(input, false);
+}
+
+void shm_rdma_allreduce_kunpeng(at::Tensor input)
+{
+    allreduce_kunpeng_impl(input, true);
 }
 
 // ── shm_allreduce_min_int8 ────────────────────────────────────────────────
@@ -364,11 +572,33 @@ void shm_allreduce_min_int8_finalize_kunpeng()
 
 void shm_allreduce_finalize_kunpeng()
 {
-    // Cleanup bf16 sum-allreduce
+    // Cleanup bf16 sum-allreduce: destroy both requests before the RDMA channel
+    // (the requests own kupl events pointing at the executor, while the channel
+    // only deregisters the staging MRs). Mirrors kutacc bench_allreduce.cpp
+    // destroy() ordering.
+#if SGLANG_KUTACC_HAS_RDMA_ALLREDUCE
+    if (g_ar_rdma_request != nullptr) {
+        kutacc::shm_allreduce_request_destroy(g_ar_rdma_request);
+        g_ar_rdma_request = nullptr;
+    }
+#endif
     if (g_ar_request != nullptr) {
         kutacc::shm_allreduce_request_destroy(g_ar_request);
         g_ar_request = nullptr;
     }
+#if SGLANG_KUTACC_HAS_RDMA_ALLREDUCE
+    // Deregisters the channel MRs; the staging buffers stay in the shm pool and
+    // the shared kurmcl conn is left alone (kurmcl_comm_create hands out the
+    // same pointer for a group that already owns a domain).
+    if (g_ar_rdma_channel != nullptr) {
+        kutacc::rdma_channel_destroy(g_ar_rdma_channel);
+        g_ar_rdma_channel = nullptr;
+    }
+    extra_buffers_rdma.clear();
+    extra_buffer_size_rdma = 0;
+    g_ar_rdma_max_elements = 0;
+    g_ar_rdma_enabled = false;
+#endif
     g_ar_initialized = false;
 
     // Cleanup uint8 min-allreduce (pre-allocated SHM buffer)

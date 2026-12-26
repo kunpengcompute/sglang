@@ -523,6 +523,8 @@ void shm_allreduce_init_kunpeng(int64_t max_num_elements);
 
 void shm_allreduce_kunpeng(at::Tensor input);
 
+void shm_rdma_allreduce_kunpeng(at::Tensor input);
+
 void shm_allreduce_min_int8_kunpeng(at::Tensor input, at::Tensor group_ranks);
 
 void shm_allreduce_min_int8_init_kunpeng(int64_t max_elements);
@@ -1431,6 +1433,9 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m)
 
     m.def("shm_allreduce_kunpeng(Tensor(a!) input) -> ()");
     m.impl("shm_allreduce_kunpeng", shm_allreduce_kunpeng);
+
+    m.def("shm_rdma_allreduce_kunpeng(Tensor(a!) input) -> ()");
+    m.impl("shm_rdma_allreduce_kunpeng", shm_rdma_allreduce_kunpeng);
 
     m.def("shm_allreduce_finalize_kunpeng() -> ()");
     m.impl("shm_allreduce_finalize_kunpeng", shm_allreduce_finalize_kunpeng);

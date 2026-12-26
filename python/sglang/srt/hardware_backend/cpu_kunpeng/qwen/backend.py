@@ -1027,9 +1027,10 @@ class QwenGatedRMSNorm(RMSNorm):
 def apply_gqa_output_gate(output, gate, forward_batch):
     return ops.sigmoid_mul_bf16_kunpeng(output, gate)
 
-def allreduce(tensor):
-    ops.shm_allreduce_kunpeng(tensor)
-    return tensor
+def allreduce(tensor, profile_name="shm_allreduce_kunpeng@qwen_backend"):
+    """SGLANG_KUNPENG_RDMA_ALLREDUCE=1 routes the TP16 allreduce socket swap
+    onto the RoCE NICs (kutacc::shm_rdma_allreduce) instead of the shm path."""
+    return ops.allreduce(tensor, profile_name=profile_name)
 
 
 def zeros_like(x):

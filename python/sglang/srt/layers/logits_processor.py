@@ -958,6 +958,7 @@ class LogitsProcessor(nn.Module):
                         alignment=envs.SGLANG_KUNPENG_MEMORY_ALIGNMENT.get(),
                     ),
                     32,
+                    profile_name="bf16_packed_gemm_kunpeng@lm_head",
                 )
                 logits = logits[:M]
             else:

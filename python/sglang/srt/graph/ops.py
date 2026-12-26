@@ -182,6 +182,24 @@ class _Ops:
             raise AttributeError(f"op '{name}' not registered")
         return op
 
+    def allreduce(self, tensor, profile_name="shm_allreduce_kunpeng"):
+        """Dispatch the TP allreduce between shm and RDMA entries.
+
+        SGLANG_KUNPENG_RDMA_ALLREDUCE=1 selects the RDMA graph op while
+        keeping the caller's @site tag, e.g.
+        ``shm_allreduce_kunpeng@row_parallel_linear`` becomes
+        ``shm_rdma_allreduce_kunpeng@row_parallel_linear`` in profiles.
+        """
+        rdma = os.environ.get("SGLANG_KUNPENG_RDMA_ALLREDUCE") == "1"
+        shm_name = "shm_allreduce_kunpeng"
+        rdma_name = "shm_rdma_allreduce_kunpeng"
+        name = profile_name or shm_name
+        if name.startswith(shm_name):
+            name = (rdma_name if rdma else shm_name) + name[len(shm_name):]
+        op = self.shm_rdma_allreduce_kunpeng if rdma else self.shm_allreduce_kunpeng
+        op(tensor, profile_name=name)
+        return tensor
+
 
 _registry = {}
 

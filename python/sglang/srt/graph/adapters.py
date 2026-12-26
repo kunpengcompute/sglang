@@ -571,6 +571,18 @@ def _setup_shm_allreduce_kunpeng():
                 shm_fn=lambda input: [input])
 
 
+def _setup_shm_rdma_allreduce_kunpeng():
+    def shape_infer(input):
+        return []
+
+    def eager_fn(input):
+        torch.ops.sgl_kernel.shm_rdma_allreduce_kunpeng(input)
+        return None
+
+    register_op('shm_rdma_allreduce_kunpeng', shape_infer, eager_fn,
+                shm_fn=lambda input: [input])
+
+
 def _setup_shm_fence_kunpeng():
     def shape_infer(attn_tp_size):
         return []
@@ -2086,6 +2098,7 @@ def setup():
     _setup_shm_mla_q_alltoall_kunpeng()
     _setup_shm_mla_o_alltoall_kunpeng()
     _setup_shm_allreduce_kunpeng()
+    _setup_shm_rdma_allreduce_kunpeng()
     _setup_shm_fence_kunpeng()
     _setup_shm_index_k_gather_kunpeng()
     _setup_shm_reduce_scatter_kunpeng()
