@@ -166,8 +166,8 @@ def main():
     prefix_cache = base_env.get("QWEN_PREFIX_CACHE") == "1"
     if prefix_cache:
         # Qwen4 shares its index-K groups across 4 ranks. Qwen3.8 only needs the
-        # single-node recipe; its model config places the Mamba state in DDR so
-        # the HBW pool keeps room for the graph arena.
+        # single-node recipe; its Mamba state sits in DDR by default, so the HBW
+        # pool keeps room for the graph arena.
         if args.disaggregation_mode != "null" or args.pp_size != 1 or args.tp_size != 16:
             parser.error("Prefix caching requires single-node TP16")
         if qwen4 and base_env.get("SGLANG_KUNPENG_INDEXER_SHARE_GROUP") != "4":

@@ -27,7 +27,7 @@ Qwen3.8 的 GDN 线性注意力层不能像全注意力 KV 那样按任意前缀
 --max-mamba-cache-size 128             # 必须显式设置，见下文
 ```
 
-使用 Qwen 部署工具时，在模型配置里设置 `QWEN_PREFIX_CACHE=1`（Qwen3.8 的模型配置默认已把主状态放在 DDR），
+使用 Qwen 部署工具时，在模型配置里设置 `QWEN_PREFIX_CACHE=1`（主状态默认在 DDR），
 `run.sh start` 会去掉 `--disable-radix-cache`，并传入 `--mamba-scheduler-strategy extra_buffer`、160 个 slot 和
 32 页（2048 个 token）的 stride。共同前缀较长时这个 stride 足够；共同前缀短于 2048 个 token 时，需要像上面这样
 直接用服务参数把 stride 调小。
@@ -85,17 +85,17 @@ Qwen3.8-27B / TP16 下每个 slot 的主状态（conv + SSM）约 9.18 MiB：
 
    48 个 linear 层 × (conv 640×3×2 B + SSM 3×128×128×4 B) = 9,621,504 B / slot
 
-因此 `--max-mamba-cache-size 128` 的主状态池（含 padding slot，共 129 个）约 1.16 GiB。默认这块连续内存
-从 `KunpengHBWPool` 的 4000 MiB/rank HBW 池里切；同一块池还被常驻权重（W8A8 约 1.6 GiB/rank，实际值见启动日志 `[HBW weights] moved non_expert=`）、
+因此 `--max-mamba-cache-size 128` 的主状态池（含 padding slot，共 129 个）约 1.16 GiB。920F 上这块内存默认放在 DDR
+（`SGLANG_KUNPENG_MAMBA_STATE_DDR=1`，用 `torch.zeros` 分配），其他 HBW 住户不动，`--max-mamba-cache-size` 不受 HBW
+剩余连续块的限制。设为 `0` 可以回到 HBW 池，此时这块连续内存从 `KunpengHBWPool` 的 4000 MiB/rank 池里切，
+同一块池还被常驻权重（W8A8 约 1.6 GiB/rank，实际值见启动日志 `[HBW weights] moved non_expert=`）、
 KV 换入镜像、MTP checkpoint 和图 arena 占用，能放下多少个 slot 取决于这些住户：开启 KV 换入镜像（约 1050 MiB）后，
-连 8 个 slot 的默认配置都给图 arena 剩不下 174 MiB（见下文）；放不下的 slot 数会在分配时报 `HBW pool exhausted`。
+连 8 个 slot 都给图 arena 剩不下 174 MiB（见下文）；放不下的 slot 数会在分配时报 `HBW pool exhausted`。
 总预算 4000 MiB 和每 HBM NUMA 的大页数
 由 `SGLANG_KUNPENG_WEIGHTS_HBW_POOL_SIZE_MB` 与部署工具固定，不能只调 `--mamba-full-memory-ratio` 放大。
 
-`SGLANG_KUNPENG_MAMBA_STATE_DDR=1` 把 **Mamba 的 conv/SSM 主状态**改从 DDR 分配（`torch.zeros`），
-其他 HBW 住户不动，`--max-mamba-cache-size` 不再受 HBW 剩余连续块限制：
-
 ```bash
+# 默认已是 1，设为 0 则回到 HBW 池
 export SGLANG_KUNPENG_MAMBA_STATE_DDR=1
 # MTP checkpoint 仍按它自己的开关摆放；想一起放 DDR 再设：
 export SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=0
@@ -134,8 +134,9 @@ Mamba cache state: max_mamba_cache_size=384 backing=cpu-ddr per-slot=9.18 MiB ma
 `SGLANG_KUNPENG_HBW_RESIDENT_GRAPH=0`（图 arena，约 0.17 GiB）；这些都会以吞吐/时延为代价。
 
 HBW 池还必须给图捕获缓冲区留出连续空间，大小由 `SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB` 决定（混合部署为 174 MiB）。
-留不够时服务可以启动，但第一条请求会报 `Insufficient contiguous Qwen graph capacity`。默认混合配方
-（8 并发、MTP 开启、KV 换入开启、Mamba 8 个 slot）下，常驻权重、KV 换入镜像和 MTP checkpoint 占用之后，
-池内只剩约 147 MiB。两种解决办法都已实测可行：开启 `SGLANG_KUNPENG_MAMBA_STATE_DDR=1`，主状态离开 HBW 后
-池内剩余约 229 MiB；或者在 `config.sh` 里设置 `SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=0`（部署工具默认为 1，
-即留在 HBW），腾出约 330 MiB 后池内剩余约 477 MiB。后者的代价是 MTP 验证时状态的读写改走 DDR。
+留不够时服务可以启动，但第一条请求会报 `Insufficient contiguous Qwen graph capacity`。把主状态设回 HBW
+（`SGLANG_KUNPENG_MAMBA_STATE_DDR=0`）后，默认混合配方（8 并发、MTP 开启、KV 换入开启、Mamba 8 个 slot）下，
+常驻权重、KV 换入镜像、MTP checkpoint 和主状态占用之后，池内只剩约 147 MiB。两种解决办法都已实测可行：
+保持默认的 `SGLANG_KUNPENG_MAMBA_STATE_DDR=1`，主状态留在 DDR，池内剩余约 229 MiB；或者在 `config.sh` 里设置
+`SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=0`（部署工具默认为 1，即留在 HBW），腾出约 330 MiB 后池内剩余约 477 MiB。
+后者的代价是 MTP 验证时状态的读写改走 DDR。

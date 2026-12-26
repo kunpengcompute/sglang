@@ -91,7 +91,7 @@ def get_tensor_size_bytes(t: Union[torch.Tensor, List[torch.Tensor]]):
 
 
 def mamba_state_ddr_enabled() -> bool:
-    """Opt-in: allocate the Mamba conv/SSM state pool in DDR instead of HBW.
+    """Allocate the Mamba conv/SSM state pool in DDR (default) or in HBW.
 
     On Kunpeng 920F the HBW pool is one fixed-size mapping shared with the
     resident weights, KV swap mirrors, MTP checkpoint buffers and the graph
@@ -99,9 +99,10 @@ def mamba_state_ddr_enabled() -> bool:
     that pool and stops fitting once the largest free block is smaller than
     ``(size + 1) * mamba_cache_per_req``. Putting only the long-lived
     conv/SSM state in DDR removes that cap while leaving every other HBW
-    resident unchanged.
+    resident unchanged, so this is the default; set the variable to ``0`` to
+    keep the pool in HBW.
     """
-    return os.environ.get("SGLANG_KUNPENG_MAMBA_STATE_DDR", "0") == "1"
+    return os.environ.get("SGLANG_KUNPENG_MAMBA_STATE_DDR", "1") == "1"
 
 
 # HBW pool category of each Mamba buffer. The label selects the advice given
@@ -329,10 +330,10 @@ class MambaPool:
                                 device, speculative_num_draft_tokens)
         from sglang.srt.utils import is_kunpeng_hbw_pool
 
-        # Default keeps the historical placement (HBW pool on 920F).
-        # SGLANG_KUNPENG_MAMBA_STATE_DDR=1 moves only the long-lived
-        # conv/SSM main state to DDR; the MTP checkpoint buffers keep their
-        # own SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW switch below.
+        # The long-lived conv/SSM main state sits in DDR unless
+        # SGLANG_KUNPENG_MAMBA_STATE_DDR=0 keeps it in the HBW pool on 920F;
+        # the MTP checkpoint buffers keep their own
+        # SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW switch below.
         self.state_in_hbw = (
             not mamba_state_ddr_enabled()
             and str(device) == "cpu"

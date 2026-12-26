@@ -10,7 +10,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Mamba state backing placement: default HBW pool vs SGLANG_KUNPENG_MAMBA_STATE_DDR."""
+"""Mamba state backing placement: DDR by default, HBW pool via SGLANG_KUNPENG_MAMBA_STATE_DDR=0."""
 
 import pytest
 import torch
@@ -43,7 +43,7 @@ def _cache_params() -> Mamba2CacheParams:
 def _build_pool(
     monkeypatch,
     *,
-    ddr=False,
+    state_ddr=None,
     checkpoint_hbw=False,
     draft_tokens=0,
     fail_label=None,
@@ -51,14 +51,16 @@ def _build_pool(
 ):
     """Build a MambaPool over a fake HBW pool and return ``(pool, calls)``.
 
-    ``calls`` records ``(shape, dtype, label)`` for every HBW allocation. An
-    allocation whose label equals ``fail_label`` is rejected with
-    ``fail_message``, or with the allocator's exhaustion wording by default.
+    ``state_ddr`` sets SGLANG_KUNPENG_MAMBA_STATE_DDR to ``"1"`` or ``"0"``;
+    ``None`` leaves it unset, which selects the default (DDR). ``calls``
+    records ``(shape, dtype, label)`` for every HBW allocation. An allocation
+    whose label equals ``fail_label`` is rejected with ``fail_message``, or
+    with the allocator's exhaustion wording by default.
     """
-    if ddr:
-        monkeypatch.setenv("SGLANG_KUNPENG_MAMBA_STATE_DDR", "1")
-    else:
+    if state_ddr is None:
         monkeypatch.delenv("SGLANG_KUNPENG_MAMBA_STATE_DDR", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_KUNPENG_MAMBA_STATE_DDR", state_ddr)
     if checkpoint_hbw:
         monkeypatch.setenv("SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW", "1")
     else:
@@ -104,39 +106,48 @@ def _labels(calls):
     return [label for _, _, label in calls]
 
 
-def test_mamba_state_defaults_to_hbw(monkeypatch):
+def test_mamba_state_defaults_to_ddr(monkeypatch):
     pool, calls = _build_pool(monkeypatch)
-    assert pool.state_in_hbw is True
-    assert pool.state_backing == "hbw"
-    assert _labels(calls) == ["mamba_state", "mamba_state"]
-    assert pool.mamba_cache.temporal.shape == (2, 3, 2, 4, 4)
-
-
-def test_mamba_state_ddr_switch_skips_hbw_pool(monkeypatch):
-    pool, calls = _build_pool(monkeypatch, ddr=True)
     assert pool.state_in_hbw is False
     assert pool.state_backing == "cpu-ddr"
     assert calls == []
     assert pool.mamba_cache.temporal.shape == (2, 3, 2, 4, 4)
 
 
+def test_mamba_state_hbw_switch_uses_the_pool(monkeypatch):
+    pool, calls = _build_pool(monkeypatch, state_ddr="0")
+    assert pool.state_in_hbw is True
+    assert pool.state_backing == "hbw"
+    assert _labels(calls) == ["mamba_state", "mamba_state"]
+    assert pool.mamba_cache.temporal.shape == (2, 3, 2, 4, 4)
+
+
 def test_mtp_checkpoints_follow_their_own_switch(monkeypatch):
     """STATE_DDR moves only the main state; CHECKPOINT_HBW moves the rest."""
     pool, calls = _build_pool(
-        monkeypatch, ddr=True, checkpoint_hbw=True, draft_tokens=2
+        monkeypatch, state_ddr="0", checkpoint_hbw=True, draft_tokens=2
     )
-    assert pool.state_in_hbw is False
-    assert _labels(calls) == ["mamba_checkpoint", "mamba_checkpoint"]
+    assert pool.state_in_hbw is True
+    assert _labels(calls) == [
+        "mamba_state",
+        "mamba_state",
+        "mamba_checkpoint",
+        "mamba_checkpoint",
+    ]
     assert pool.mamba_cache.intermediate_ssm.shape == (2, 5, 2, 2, 4, 4)
 
-    pool, calls = _build_pool(monkeypatch, ddr=True, draft_tokens=2)
-    assert calls == []
+    pool, calls = _build_pool(monkeypatch, state_ddr="0", draft_tokens=2)
+    assert _labels(calls) == ["mamba_state", "mamba_state"]
+    assert pool.mamba_cache.intermediate_ssm.shape == (2, 5, 2, 2, 4, 4)
+
+    pool, calls = _build_pool(monkeypatch, checkpoint_hbw=True, draft_tokens=2)
+    assert _labels(calls) == ["mamba_checkpoint", "mamba_checkpoint"]
     assert pool.mamba_cache.intermediate_ssm.shape == (2, 5, 2, 2, 4, 4)
 
 
 def test_exhausted_hbw_pool_points_at_the_state_switch(monkeypatch):
     with pytest.raises(RuntimeError, match="to allocate the Mamba state pool in DDR"):
-        _build_pool(monkeypatch, fail_label="mamba_state")
+        _build_pool(monkeypatch, state_ddr="0", fail_label="mamba_state")
 
 
 def test_exhausted_hbw_pool_points_at_the_checkpoint_switch(monkeypatch):
@@ -154,6 +165,7 @@ def test_unrelated_hbw_errors_are_not_rewritten(monkeypatch):
     with pytest.raises(RuntimeError, match="^device or resource busy$"):
         _build_pool(
             monkeypatch,
+            state_ddr="0",
             fail_label="mamba_state",
             fail_message="device or resource busy",
         )

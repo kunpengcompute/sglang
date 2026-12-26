@@ -19,7 +19,6 @@ export MAX_RUNNING_REQUESTS=8 # 本版支持 1 至 8
 # 每 rank 的 HBW 与 DDR
 export SGLANG_KUNPENG_GRAPH_HBW_CAP_MIB=0 # 图池按私有池剩余容量分配
 export SGLANG_KUNPENG_MAMBA_CHECKPOINT_HBW=1 # 活动状态与卷积使用 HBW，四步 SSM 存入 DDR
-export SGLANG_KUNPENG_MAMBA_STATE_DDR=0 # Mamba 主状态保持 HBW，与验证快照一致
 export SGLANG_KUNPENG_SWAP_KV_IN=0 # 共享 DDR 直接读取，不建 GQA 换入镜像
 export SGLANG_KUNPENG_KV_SHARE_GROUP=4 # 主 KV 每 4 个 rank 一组
 export SGLANG_KUNPENG_INDEXER_SHARE_GROUP=4 # 索引与主 KV 保持同组
