@@ -103,6 +103,12 @@ int get_intra_node_rank();
 int get_intra_node_size();
 
 /**
+ * Get the intra-node c10d process group that backs the SHM windows, as an
+ * opaque c10d::ProcessGroup* usable as the kurmcl OOB group handle.
+ */
+void *get_intra_node_group_ptr();
+
+/**
  * Check whether the shared memory pool has been initialized.
  */
 bool is_shm_initialized();

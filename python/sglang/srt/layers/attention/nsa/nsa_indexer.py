@@ -1345,11 +1345,11 @@ class Indexer(MultiPlatformOp):
                 x[:, self.k_shard_start : self.k_shard_start + self.k_shard_size]
             )
             weights = _bf16_linear_kunpeng(x_shard, self.weights_proj.weight)
-            kunpeng.shm_allreduce_kunpeng(
+            kunpeng.allreduce(
                 weights, profile_name="shm_allreduce_kunpeng@indexer.weights_proj"
             )
             k_proj = _bf16_linear_kunpeng(x_shard, self.wk.weight)
-            kunpeng.shm_allreduce_kunpeng(
+            kunpeng.allreduce(
                 k_proj, profile_name="shm_allreduce_kunpeng@indexer.wk"
             )
             q_shard, _ = self.wq_b(q_lora)

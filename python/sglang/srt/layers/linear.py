@@ -1618,7 +1618,7 @@ class RowParallelLinear(LinearBase):
                     # fp32 - whose gloo support is guaranteed - and cast back.
                     if _vision_reduce_via_shm(output_parallel):
                         flat = output_parallel.view(-1, output_parallel.shape[-1])
-                        kunpeng.shm_allreduce_kunpeng(
+                        kunpeng.allreduce(
                             flat,
                             profile_name=(
                                 f"shm_allreduce_kunpeng@vision."
@@ -1651,14 +1651,8 @@ class RowParallelLinear(LinearBase):
                         torch.distributed.all_reduce(
                             output_parallel, group=get_tp_group().cpu_group
                         )
-                elif getattr(self, "_kunpeng_qwen_dense", False):
-                    from sglang.srt.hardware_backend.cpu_kunpeng.qwen.backend import (
-                        allreduce,
-                    )
-
-                    allreduce(output_parallel)
                 else:
-                    kunpeng.shm_allreduce_kunpeng(
+                    kunpeng.allreduce(
                         output_parallel,
                         # Role-level tag for profiling, derived from the weight
                         # loading prefix with the layer index stripped, e.g.

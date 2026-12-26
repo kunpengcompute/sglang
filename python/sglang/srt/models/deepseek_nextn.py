@@ -252,6 +252,7 @@ class DeepseekModelNextN(nn.Module):
                             alignment=envs.SGLANG_KUNPENG_MEMORY_ALIGNMENT.get(),
                         ),
                         32,
+                        profile_name="bf16_packed_gemm_kunpeng@nextn.rot_weight",
                     )
                 else:
                     h_cond = torch.matmul(h_cond, self.rot_weight)
@@ -276,6 +277,7 @@ class DeepseekModelNextN(nn.Module):
                         alignment=envs.SGLANG_KUNPENG_MEMORY_ALIGNMENT.get(),
                     ),
                     32,
+                    profile_name="bf16_packed_gemm_kunpeng@nextn.eh_proj",
                 )
                 hidden_states = get_attention_tp_group().batch_all_gather(
                     hidden_states,

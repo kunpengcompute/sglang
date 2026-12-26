@@ -674,16 +674,9 @@ class GroupCoordinator:
             ):
                 if _enable_shm_fence:
                     kunpeng.shm_fence_kunpeng(self.world_size)
-                if os.environ.get("SGLANG_KUNPENG_QWEN") == "1":
-                    from sglang.srt.hardware_backend.cpu_kunpeng.qwen.backend import (
-                        allreduce,
-                    )
-
-                    allreduce(input_)
-                else:
-                    kunpeng.shm_allreduce_kunpeng(
-                        input_, profile_name=f"shm_allreduce_kunpeng@{self.unique_name}"
-                    )
+                kunpeng.allreduce(
+                    input_, profile_name=f"shm_allreduce_kunpeng@{self.unique_name}"
+                )
             else:
                 torch.distributed.all_reduce(
                     input_,

@@ -533,7 +533,7 @@ class VocabParallelEmbedding(torch.nn.Module):
                     if _is_cpu_920f:
                         if _enable_shm_fence:
                             kunpeng.shm_fence_kunpeng(get_attention_tp_size())
-                        kunpeng.shm_allreduce_kunpeng(
+                        kunpeng.allreduce(
                             output_parallel,
                             profile_name="shm_allreduce_kunpeng@vocab_embedding",
                         )

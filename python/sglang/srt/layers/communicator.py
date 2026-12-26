@@ -1106,7 +1106,7 @@ class CommunicateWithAllReduceAndLayerNormFn:
                         if collective is not None:
                             collective(hidden_states)
                         else:
-                            kunpeng.shm_allreduce_kunpeng(
+                            kunpeng.allreduce(
                                 hidden_states,
                                 profile_name="shm_allreduce_kunpeng@attn_allreduce_ln",
                             )
@@ -1193,7 +1193,7 @@ class CommunicateWithAllReduceAndLayerNormFn:
                         if collective is not None:
                             collective(hidden_states)
                         else:
-                            kunpeng.shm_allreduce_kunpeng(
+                            kunpeng.allreduce(
                                 hidden_states,
                                 profile_name="shm_allreduce_kunpeng@gather_allreduce_ln",
                             )

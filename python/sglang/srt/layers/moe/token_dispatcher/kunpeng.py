@@ -1169,7 +1169,7 @@ class KunpengDispatcher(BaseDispatcher):
 
         t_recv_start = time.perf_counter()
         if state.use_local_dis_com:
-            kunpeng.shm_allreduce_kunpeng(
+            kunpeng.allreduce(
                 state.combined_x,
                 profile_name="shm_allreduce_kunpeng@moe_local_combine",
             )
