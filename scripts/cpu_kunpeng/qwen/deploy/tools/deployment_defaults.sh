@@ -105,7 +105,7 @@ qwen_apply_defaults() {
 
   # 线性注意力、TileLang 和 Draft
   export SGLANG_KUNPENG_GDN_VERIFY_FUSED="${SGLANG_KUNPENG_GDN_VERIFY_FUSED:-1}" # 保留已有融合GDN验证路径。
-  export SGLANG_KUNPENG_GDN_VERIFY_TILELANG="${SGLANG_KUNPENG_GDN_VERIFY_TILELANG:-1}" # 允许TileLang GDN验证，实际小批次仍受后面的fallback规则控制。
+  export SGLANG_KUNPENG_GDN_VERIFY_TILELANG="${SGLANG_KUNPENG_GDN_VERIFY_TILELANG:-0}" # 允许TileLang GDN验证，实际小批次仍受后面的fallback规则控制。
   export SGLANG_KUNPENG_GDN_PREFILL_TILELANG="${SGLANG_KUNPENG_GDN_PREFILL_TILELANG:-0}" # 1=GDN prefill 改用TileLang单kernel；默认0保持C++实现。
   export SGLANG_KUNPENG_TL_OP_PRECOMPILE="${SGLANG_KUNPENG_TL_OP_PRECOMPILE:-1}" # 启动时准备所需TileLang算子，减少首请求编译影响。
   export SGLANG_KUNPENG_TL_OP_PRECOMPILE_JOBS="${SGLANG_KUNPENG_TL_OP_PRECOMPILE_JOBS:-}" # 空=各算子默认并发（机器核数，不受调度器亲和mask限制）；正整数=所有TL算子共用。
@@ -114,6 +114,7 @@ qwen_apply_defaults() {
   export SGLANG_KUNPENG_GDN_PREFILL_TILELANG_PRECOMPILE_MAX_SHAPES="${SGLANG_KUNPENG_GDN_PREFILL_TILELANG_PRECOMPILE_MAX_SHAPES:-512}" # 预编译形状数上限，防止误配导致启动过久。
   export SGLANG_KUNPENG_GDN_VERIFY_TILELANG_FALLBACK_BATCH_SIZE="${SGLANG_KUNPENG_GDN_VERIFY_TILELANG_FALLBACK_BATCH_SIZE:-1}" # batch=1沿用已有C++ fallback选择，不强制所有batch走TileLang。
   export TILELANG_CACHE_DIR="${TILELANG_CACHE_DIR:-/tmp/${USER:-qwen}_qwen_tilelang}" # 当前用户的TileLang编译缓存目录，重启服务可复用匹配缓存。
+  export TL_PTO_THREADS="kupl"  # 可选 omp 和 kupl 线程池，其中 kupl 后端需要额外在 config.paths.sh 中配置 TL_KUPL_PREFIX
   export SGLANG_KUNPENG_QWEN_DRAFT_GRAPH_CAPTURE="${SGLANG_KUNPENG_QWEN_DRAFT_GRAPH_CAPTURE:-1}" # 开启已有Draft显式图捕获。
   export SGLANG_KUNPENG_QWEN_DRAFT_EXTEND_PAD="${SGLANG_KUNPENG_QWEN_DRAFT_EXTEND_PAD:-1}" # 保留Draft Extend的既有padding配方。
 
