@@ -8,6 +8,15 @@ import shutil
 import subprocess
 
 
+def python_tag():
+    version = os.environ.get('SGLANG_KUNPENG_PYTHON_VERSION', '312').strip()
+    if version == '311':
+        return '3.11'
+    if version in ('', '312'):
+        return '3.12'
+    raise ValueError('SGLANG_KUNPENG_PYTHON_VERSION 只能为 311 或 312')
+
+
 def mtp_settings(env=None):
     env = os.environ if env is None else env
     enabled = env.get('SGLANG_ENABLE_MTP')
@@ -126,7 +135,7 @@ def environment(dependencies_only=False):
         os.environ.get('TL_ROOT', '') if env.get('SGLANG_KUNPENG_GDN_VERIFY_TILELANG') == '1' else ''] if p)
     env['LD_LIBRARY_PATH'] = ':'.join(p for p in [os.environ['KUTACC_PREFIX'] + '/lib',
         os.environ['KUPL_PREFIX'] + '/lib', str(vendor / 'lib'),
-        str(vendor / 'lib/python3.12/site-packages/torch/lib'),
+        str(vendor / f'lib/python{python_tag()}/site-packages/torch/lib'),
         env.get('TVM_LIBRARY_PATH', '') if env.get('SGLANG_KUNPENG_GDN_VERIFY_TILELANG') == '1' else '',
         os.environ.get('COMPILER_RUNTIME_LIB', ''),
         os.environ.get('EXTRA_LIBRARY_PATH', ''), '/usr/lib64', '/lib64'] if p)
@@ -177,8 +186,11 @@ imports=imports)))'''.replace('LOAD_MODULES', repr(load_modules))
         raise RuntimeError('运行环境探测失败，进程返回 ' + str(result.returncode) + '：\n'
                            + result.stdout[-2000:] + result.stderr[-6000:])
     info = json.loads(result.stdout.splitlines()[-1])
-    if info['machine'] != 'aarch64' or info['python'] != [3, 12]:
-        raise RuntimeError('此部署配方要求 aarch64 / Python 3.12')
+    expected_python = [3, 11] if python_tag() == '3.11' else [3, 12]
+    if info['machine'] != 'aarch64' or info['python'] != expected_python:
+        suffix = '（triton-cpu 扩展为 cpython-311 构建）' if expected_python == [3, 11] else ''
+        raise RuntimeError(
+            f'此部署配方要求 aarch64 / Python {expected_python[0]}.{expected_python[1]}{suffix}')
     expected = Path(env['SGLANG_SOURCE']).resolve() / 'python'
     if expected not in Path(info['imports']['sglang']).resolve().parents:
         raise RuntimeError('实际导入SGLang不是配置的应用')

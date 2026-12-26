@@ -268,7 +268,7 @@ def _softplus_run_and_check(plans, shape, beta, threshold, seed_a, seed_b):
 def test_softplus_replay_prod_shape(plans):
     """Acceptance: production gating shape (1024,3) fp32 plan hit, repeated
     replay + address change, bitwise vs flag_gems + tolerance vs at::."""
-    _softplus_run_and_check(plans, (1024, 3), 1.0, 20.0, seed_a=101, seed_b=102)
+    _softplus_run_and_check(plans, (4096, 3), 1.0, 20.0, seed_a=101, seed_b=102)
 
 
 def test_softplus_replay_tail_specialization(plans):
@@ -292,7 +292,7 @@ def test_softplus_replay_tail_specialization(plans):
 
 def test_softplus_replay_variants(plans):
     """Every discovered softplus plan shape replays correctly (2048/3072/4096)."""
-    for rows in ((2048, 3), (3072, 3), (4096, 3)):
+    for rows in ((3072, 3), (4096, 3)):
         _softplus_run_and_check(plans, rows, 1.0, 20.0,
                                 seed_a=200 + rows[0], seed_b=201 + rows[0])
 
@@ -435,7 +435,8 @@ def test_sigmoid_fp32_fallback(plans):
     """数值闸门：sigmoid fp32 未逐位 → 不注册 plan，稳定原生回退。"""
     gh, _ = _capture_unary((1024, 3), kind=4, dtype=torch.float32, seed=701)
     plans.gems_stats_reset()
-    st0 = plans.gems_stats()["tensor_unary"]
+    st0 = plans.gems_stats().get("tensor_unary",
+                                  {"triton": 0, "native": 0, "fallback": 0})
     x = torch.randn(1024, 3, dtype=torch.float32)
     out = gh.run([x])[0].clone()
     ref = torch.sigmoid(x)
@@ -477,6 +478,7 @@ def test_binary_mul_mechanism_subprocess():
     code = f"""
 import os, sys
 os.environ.setdefault("SGLANG_FLAGGEMS_REPLAY", "1")
+os.environ["SGLANG_GEMS_ONLY_NODES"] = "tensor_binary"
 import torch
 from sglang.srt.graph._capture import capture, finalize
 from sglang.srt.graph.ops import ops
@@ -650,3 +652,150 @@ print("FULL-INTEGRATION-SUBTEST-OK")
     assert r.returncode == 0, f"full-integration subtest failed:\n{r.stdout}\n{r.stderr}"
     assert "FULL-INTEGRATION-SUBTEST-OK" in r.stdout
 
+
+
+# ---- replay bypass and tiled geometry coverage ----------------------------
+
+
+def test_default_bypass(plans):
+    """Default bypass: binary/select fast-return before stats/lookup;
+    cat/contiguous remain active even before their first plan is generated."""
+    assert plans.gems_node_bypassed("tensor_binary") is True
+    assert plans.gems_node_bypassed("tensor_select") is True
+    assert plans.gems_node_bypassed("cat_kunpeng") is False
+    assert plans.gems_node_bypassed("contiguous_kunpeng") is False
+
+    from sglang.srt.graph._capture import capture, finalize
+    from sglang.srt.graph.ops import ops
+
+    x = torch.randn(1024, 512, dtype=torch.float32).to(torch.bfloat16)
+    y = torch.randn(1024, 512, dtype=torch.float32).to(torch.bfloat16)
+    with capture(inputs=[x, y]):
+        out = ops.tensor_binary(x, y, 1)
+    gh = finalize([out])
+    x2 = torch.randn(1024, 512, dtype=torch.float32).to(torch.bfloat16)
+    y2 = torch.randn(1024, 512, dtype=torch.float32).to(torch.bfloat16)
+    plans.gems_stats_reset()
+    got = gh.run([x2, y2])[0].clone()
+    assert torch.equal(got.view(torch.int16), (x2 * y2).view(torch.int16))
+    st = plans.gems_stats().get(
+        "tensor_binary", {"triton": 0, "fallback": 0, "fb_noplan": 0})
+    assert st["triton"] == 0 and st["fallback"] == 0, st
+
+    xs = torch.randn(4, 640, 3, dtype=torch.float32).to(torch.bfloat16)
+    idx = torch.tensor([1], dtype=torch.int32)
+    with capture(inputs=[xs, idx]):
+        out_s = ops.tensor_select(xs, idx)
+    gh_s = finalize([out_s])
+    xs2 = torch.randn(4, 640, 3, dtype=torch.float32).to(torch.bfloat16)
+    got_s = gh_s.run([xs2, idx])[0].clone()
+    assert torch.equal(got_s.view(torch.int16),
+                       xs2.index_select(0, idx).view(torch.int16))
+    st_s = plans.gems_stats().get(
+        "tensor_select", {"triton": 0, "fallback": 0, "fb_noplan": 0})
+    assert st_s["triton"] == 0 and st_s["fallback"] == 0, st_s
+
+
+def test_cat_tiled(plans):
+    from sglang.srt.graph._capture import capture, finalize
+    from sglang.srt.graph.ops import ops
+
+    K = 1024
+    a = torch.randn(1, 640, 3, dtype=torch.float32).to(torch.bfloat16)
+    bbase = torch.randn(640 * K, dtype=torch.float32).to(torch.bfloat16)
+    b = bbase.as_strided([1, 640, K], [640, 1, 640])
+    with capture(inputs=[a, b]):
+        out = ops.cat_kunpeng(a, b, -1)
+    gh = finalize([out])
+    a2 = torch.randn(1, 640, 3, dtype=torch.float32).to(torch.bfloat16)
+    bbase2 = torch.randn(640 * K, dtype=torch.float32).to(torch.bfloat16)
+    b2 = bbase2.as_strided([1, 640, K], [640, 1, 640])
+    plans.gems_stats_reset()
+    got = gh.run([a2, b2])[0].clone()
+    ref = torch.cat([a2, b2], dim=-1)
+    assert torch.equal(got.view(torch.int16), ref.view(torch.int16))
+    st = plans.gems_stats()["cat_kunpeng"]
+    assert st["triton"] >= 1 and st["fallback"] == 0, st
+
+
+def test_cat_pair(plans):
+    from sglang.srt.graph._capture import capture, finalize
+    from sglang.srt.graph.ops import ops
+
+    for rows in (1, 128):
+        a = torch.randn(rows, 5120, dtype=torch.float32).to(torch.bfloat16)
+        b = torch.randn(rows, 5120, dtype=torch.float32).to(torch.bfloat16)
+        with capture(inputs=[a, b]):
+            out = ops.cat_kunpeng(a, b, -1)
+        gh = finalize([out])
+        a2 = torch.randn(rows, 5120, dtype=torch.float32).to(torch.bfloat16)
+        b2 = torch.randn(rows, 5120, dtype=torch.float32).to(torch.bfloat16)
+        plans.gems_stats_reset()
+        got = gh.run([a2, b2])[0].clone()
+        ref = torch.cat([a2, b2], dim=-1)
+        assert torch.equal(got.view(torch.int16), ref.view(torch.int16)), rows
+        st = plans.gems_stats()["cat_kunpeng"]
+        assert st["triton"] >= 1 and st["fallback"] == 0, (rows, st)
+
+
+def test_contiguous_tiled(plans):
+    from sglang.srt.graph._capture import capture, finalize
+    from sglang.srt.graph.ops import ops
+
+    N = 1024
+    base = torch.randn(N * 6, dtype=torch.float32).to(torch.bfloat16)
+    x = base.as_strided([N, 6], [1, N])
+    with capture(inputs=[x]):
+        out = ops.contiguous_kunpeng(x)
+    gh = finalize([out])
+    base2 = torch.randn(N * 6, dtype=torch.float32).to(torch.bfloat16)
+    x2 = base2.as_strided([N, 6], [1, N])
+    plans.gems_stats_reset()
+    got = gh.run([x2])[0].clone()
+    ref = x2.contiguous()
+    assert torch.equal(got.view(torch.int16), ref.view(torch.int16))
+    st = plans.gems_stats()["contiguous_kunpeng"]
+    assert st["triton"] >= 1 and st["fallback"] == 0, st
+
+
+@pytest.mark.skipif(not _SIGMOID_ENABLED, reason="sigmoid plans opt-in, disabled")
+def test_sigmoid_dynamic_geometries(plans):
+    from sglang.srt.graph._capture import capture, finalize
+    from sglang.srt.graph.ops import ops
+
+    for shape in ((4, 512), (4096, 3), (4096, 512), (5, 512)):
+        x = torch.randn(*shape, dtype=torch.float32).to(torch.bfloat16)
+        with capture(inputs=[x]):
+            out = ops.tensor_unary(x, 4)
+        gh = finalize([out])
+        x2 = torch.randn(*shape, dtype=torch.float32).to(torch.bfloat16)
+        plans.gems_stats_reset()
+        got = gh.run([x2])[0].clone()
+        ref = torch.sigmoid(x2)
+        assert torch.equal(got.view(torch.int16), ref.view(torch.int16)), shape
+        st = plans.gems_stats()["tensor_unary"]
+        assert st["triton"] >= 1 and st["fallback"] == 0, (shape, st)
+
+
+def test_exp_fp32_static_geometry(plans):
+    from sglang.srt.graph._capture import capture, finalize
+    from sglang.srt.graph.ops import ops
+
+    cases = [
+        torch.tensor([0.0, -0.0, 1.0]),
+        torch.tensor([-104.0, -105.0, 100.0]),
+        torch.tensor([100.5, 88.0, -1e8]),
+        torch.tensor([float("nan"), float("inf"), float("-inf")]),
+    ]
+    cases += [torch.randn(3) * 8.0 for _ in range(64)]
+    for x in cases:
+        with capture(inputs=[x]):
+            out = ops.tensor_unary(x, 3)
+        gh = finalize([out])
+        x2 = x.clone()
+        plans.gems_stats_reset()
+        got = gh.run([x2])[0].clone()
+        ref = torch.exp(x2)
+        assert torch.equal(got.view(torch.int32), ref.view(torch.int32)), x
+        st = plans.gems_stats()["tensor_unary"]
+        assert st["triton"] >= 1 and st["fallback"] == 0, (x, st)

@@ -1,3 +1,5 @@
+#include <cstdlib>
+
 #include "dense_cpu.h"
 #include "register_graph_kernels.h"
 #include <ATen/ATen.h>
@@ -224,6 +226,22 @@ static void tensor_unary_graph(std::vector<at::Tensor>& tensors,
     static auto& stats = gems_replay::stats_for("tensor_unary");
     const auto* plan =
         gems_replay::GemPlanCache::instance().lookup("tensor_unary", tensors, scalars);
+    // Explicit plans (including small exp/sigmoid geometries) always win.
+    // Only small kind=3/4 shapes without a plan use the native fast path.
+    if (plan == nullptr && !tensors.empty() && scalars.size() >= 1 &&
+        std::holds_alternative<int64_t>(scalars[0])) {
+        static const bool enable_slow_kinds = [] {
+            const char* e = std::getenv("SGLANG_GEMS_ENABLE_UNARY_SLOW");
+            return e != nullptr && e[0] != '\0' && e[0] != '0';
+        }();
+        const int64_t kind = std::get<int64_t>(scalars[0]);
+        if (!enable_slow_kinds && (kind == 3 || kind == 4) &&
+            tensors[0].defined() && tensors[0].numel() < 32768) {
+            stats.fallback.fetch_add(1, std::memory_order_relaxed);
+            stats.fb_noplan.fetch_add(1, std::memory_order_relaxed);
+            return tensor_unary_native(tensors, scalars);
+        }
+    }
     // square/sqrt/reciprocal 产物为手写 11 参无 dead ABI（silu
     // 产物为 14 参带 dead）——按 plan 命中行区分 ABI：无 dead ABI 行（abi=p4
     // 标记）的 kernel 符号不是 silu_forward_kernel，统一走 unary_p4 launcher
@@ -267,6 +285,11 @@ static void tensor_binary_graph(std::vector<at::Tensor>& tensors,
                                 const std::vector<ScalarArg>& scalars)
 {
     if (!gems_replay::gems_replay_enabled()) {
+        return tensor_binary_native(tensors, scalars);
+    }
+    // Default bypass (or explicit disable) returns before stats_for /
+    // lookup, so 0%-hit wrappers pay no PlanKey/hash/memo/counter overhead.
+    if (gems_replay::GemPlanCache::instance().is_bypassed("tensor_binary")) {
         return tensor_binary_native(tensors, scalars);
     }
     static auto& stats = gems_replay::stats_for("tensor_binary");
@@ -341,6 +364,11 @@ static void tensor_select_graph(std::vector<at::Tensor>& tensors,
                                 const std::vector<ScalarArg>& scalars)
 {
     if (!gems_replay::gems_replay_enabled() || tensors.size() < 3) {
+        return tensor_select_native(tensors, scalars);
+    }
+    // tensor_select has plans but 0% hits; bypass before stats_for /
+    // lookup by default (explicit SGLANG_GEMS_ONLY_NODES can re-enable).
+    if (gems_replay::GemPlanCache::instance().is_bypassed("tensor_select")) {
         return tensor_select_native(tensors, scalars);
     }
     static auto& stats = gems_replay::stats_for("tensor_select");

@@ -77,13 +77,35 @@ def stage_ready(service_dir):
     return True
 
 
+def _cpu_list(path):
+    text = path.read_text().strip().replace(' ', '')
+    cpus = set()
+    for part in text.split(','):
+        if not part:
+            continue
+        if '-' in part:
+            start, end = (int(x) for x in part.split('-', 1))
+            if end < start:
+                raise ValueError(f'{path}: invalid CPU range {part}')
+            cpus.update(range(start, end + 1))
+        else:
+            cpus.add(int(part))
+    return cpus
+
+
 def check(env, current, capacity=True):
     assert os.uname().machine == 'aarch64', '此配方用于 920F aarch64'
     mtp_settings()
     topology()
+    recipe = set(range(16 * 38))
     for n in range(16):
         p = Path(f'/sys/devices/system/node/node{n}/cpulist')
-        assert p.read_text().strip() == f'{n*38}-{n*38+37}', 'NUMA/CPU编号与此配方不同，需要适配核表'
+        listed = _cpu_list(p)
+        expected = set(range(n * 38, n * 38 + 38))
+        # The fixed 38-core slice must be complete. Extra cores are allowed only
+        # outside the 16-rank recipe, so no other rank's range can overlap.
+        assert expected <= listed and not ((listed - expected) & recipe), \
+            'NUMA/CPU编号与此配方不同，需要适配核表'
     if os.environ['SGLANG_ENABLE_HBW_POOL'] == '1':
         plan = budget()
         if capacity:

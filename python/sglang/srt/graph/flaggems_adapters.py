@@ -64,8 +64,9 @@ POLICY = {
     # 0 square / 1 sqrt / 2 reciprocal / 4 sigmoid: torch 向量化实现更快
     # 3 exp: fp32 大张量 1.25x；5 silu: 7.3x（GDN 门控主链路）
     "tensor_unary": {0: "torch", 1: "torch", 2: "torch", 3: "gems", 4: "torch", 5: "gems"},
-    # 0 add: torch 0.78x 胜出；1 mul: bf16 下 gems 2.6x
-    "tensor_binary": {0: "torch", 1: "gems_bf16"},
+    # Default replay bypass (gem_plan.cpp): tensor_binary and tensor_select
+    # stay on torch for eager too, matching the replay default.
+    "tensor_binary": {0: "torch", 1: "torch"},
     # 0 add / 2 gt: torch 胜出；1 mul: bf16 下 gems 2.6x
     "tensor_scalar": {0: "torch", 1: "gems_bf16", 2: "torch"},
     "tensor_mean_last": "torch",   # 0.85x，torch 胜出

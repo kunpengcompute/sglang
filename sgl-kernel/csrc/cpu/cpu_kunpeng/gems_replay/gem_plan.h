@@ -237,6 +237,13 @@ public:
     void freeze();
     bool frozen() const { return frozen_.load(std::memory_order_acquire); }
 
+    // Fast path: true when freeze() marked the node inactive (default bypass
+    // for tensor_binary/tensor_select and other no-plan non-exempt nodes) or
+    // the node is explicitly disabled. Wrappers call this before
+    // stats_for/lookup so bypassed nodes pay no PlanKey/hash/memo/counter cost.
+    // cat_kunpeng/contiguous_kunpeng are never auto-inactived.
+    bool is_bypassed(const char* node) const;
+
     // Exact-match lookup. Returns nullptr when the feature is off, plans
     // are not frozen, the node has no table, or no plan matches exactly.
     // On an exact miss, the node's dynamic plans (DYNAMIC_PLAN rows)
@@ -258,6 +265,19 @@ private:
     struct NodeTable {
         std::unordered_map<PlanKey, GemPlan, PlanKeyHash> plans;
         std::vector<DynamicPlan> dynamic_plans;  // tiny (≤ a few entries)
+        // Shape gate / allowlist resolved once in freeze() from env so the
+        // hot path never parses env:
+        //   SGLANG_GEMS_DISABLE_NODES=nodeA,nodeB  -> disabled (native path)
+        //   SGLANG_GEMS_ONLY_NODES=nodeA,nodeB     -> non-listed disabled
+        //   SGLANG_GEMS_MIN_NUMEL=<n>              -> global min numel
+        //   SGLANG_GEMS_MIN_NUMEL_<NODE>=<n>       -> per-node min numel
+        int64_t min_numel = 0;
+        bool disabled = false;
+        // Auto-inactive when freeze() finds no static/dynamic plan and the
+        // node is not an exempt target or explicitly allowlisted. Unlike
+        // disabled (explicit env off), inactive still keeps the manifest row
+        // and census-visible state; wrappers fast-return to native.
+        bool inactive = false;
         // tiny-op fast-path：last-hit memo 存放于 gem_plan.cpp 侧的
         // 静态表（以 NodeTable* 为键；PlanKey 在头文件仅前向声明，不能作
         // 值成员）。freeze 后 plan 集合不可变，memo 恒一致；同一进程的

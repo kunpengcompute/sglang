@@ -18,14 +18,19 @@
 
 #include <ATen/Parallel.h>
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <vector>
 #include <map>
 #include <dlfcn.h>
 #include <fstream>
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <type_traits>
 #include <unordered_map>
+
+#include "kupl.h"
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -487,11 +492,20 @@ std::string GemPlanCache::load_manifest(const std::string& manifest_path)
             }
             if (id.empty() || so_path.empty() || symbol.empty())
                 return "manifest line " + std::to_string(line_no) + ": bad ARTIFACT";
-            void* handle = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+            // A packaged manifest lives outside the build tree and stores each
+            // artifact next to it by basename; resolve relative paths against
+            // the manifest directory so a release stays relocatable.
+            std::string resolved_so = so_path;
+            if (!resolved_so.empty() && resolved_so[0] != '/') {
+                const auto slash = manifest_path.find_last_of('/');
+                resolved_so = (slash == std::string::npos ? std::string("./")
+                                                           : manifest_path.substr(0, slash + 1)) + resolved_so;
+            }
+            void* handle = dlopen(resolved_so.c_str(), RTLD_NOW | RTLD_LOCAL);
             if (!handle) return "manifest line " + std::to_string(line_no) +
-                                 ": dlopen failed for " + so_path + ": " + dlerror();
+                                 ": dlopen failed for " + resolved_so + ": " + dlerror();
             artifacts[id] = Artifact{symbol, handle};
-            loaded_so = so_path;
+            loaded_so = resolved_so;
             continue;
         }
         if (tag == "DYNAMIC_PLAN") {
@@ -763,7 +777,126 @@ std::string GemPlanCache::load_manifest(const std::string& manifest_path)
     return "";
 }
 
-void GemPlanCache::freeze() { frozen_.store(true, std::memory_order_release); }
+namespace {
+
+std::string gate_env_suffix(const std::string& node)
+{
+    std::string out;
+    out.reserve(node.size());
+    for (unsigned char c : node) {
+        if (c >= 'a' && c <= 'z')
+            out.push_back(static_cast<char>(c - 'a' + 'A'));
+        else if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+            out.push_back(static_cast<char>(c));
+        else
+            out.push_back('_');
+    }
+    return out;
+}
+
+// Comma separated node list; whitespace around entries is ignored.
+std::vector<std::string> env_node_list(const char* name)
+{
+    std::vector<std::string> out;
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || raw[0] == '\0') return out;
+    std::string cur;
+    auto flush = [&] {
+        size_t b = cur.find_first_not_of(" \t\r\n");
+        if (b == std::string::npos) { cur.clear(); return; }
+        size_t e = cur.find_last_not_of(" \t\r\n");
+        out.emplace_back(cur.substr(b, e - b + 1));
+        cur.clear();
+    };
+    for (const char* p = raw; *p != '\0'; ++p) {
+        if (*p == ',' || *p == ';') flush();
+        else cur.push_back(*p);
+    }
+    flush();
+    return out;
+}
+
+bool env_has_node(const std::vector<std::string>& list, const std::string& node)
+{
+    return std::find(list.begin(), list.end(), node) != list.end();
+}
+
+bool is_replay_always_active(const std::string& node)
+{
+    return node == "cat_kunpeng" || node == "contiguous_kunpeng";
+}
+
+// Default bypass list: 0%-hit wrappers whose dispatch overhead is pure
+// loss. Explicit SGLANG_GEMS_ONLY_NODES can re-enable them for diagnostics.
+bool default_bypass_node(const std::string& node)
+{
+    return node == "tensor_binary" || node == "tensor_select";
+}
+
+int64_t env_i64(const char* name, int64_t def)
+{
+    const char* raw = std::getenv(name);
+    if (raw == nullptr || raw[0] == '\0') return def;
+    char* end = nullptr;
+    const long long v = std::strtoll(raw, &end, 10);
+    if (end == raw) return def;
+    return static_cast<int64_t>(v);
+}
+
+}  // namespace
+
+void GemPlanCache::freeze()
+{
+    // C: shape-gate / allowlist. Resolved once at freeze so lookup pays no env
+    // parsing; a gated node returns nullptr and the wrapper falls back to
+    // native (same path as an exact miss).
+    const std::vector<std::string> disabled =
+        env_node_list("SGLANG_GEMS_DISABLE_NODES");
+    const std::vector<std::string> only =
+        env_node_list("SGLANG_GEMS_ONLY_NODES");
+    const int64_t global_min = env_i64("SGLANG_GEMS_MIN_NUMEL", 0);
+    // Default-on auto bypass of no-plan / 0%-hit nodes. Set
+    // SGLANG_GEMS_AUTO_INACTIVE=0 to restore the old lookup-but-fallback
+    // behavior; cat/contiguous are always exempt so they keep full
+    // lookup/stats visibility even before their first plan is generated.
+    const char* auto_raw = std::getenv("SGLANG_GEMS_AUTO_INACTIVE");
+    const bool auto_inactive = !(auto_raw != nullptr && auto_raw[0] == '0' &&
+                                 auto_raw[1] == '\0');
+    // Default-bypass nodes may have no manifest row at all (tensor_binary
+    // currently has 0 plans). Synthesize an empty table so is_bypassed() and
+    // the wrapper fast path still see them; entries are only added in freeze.
+    for (const char* name : {"tensor_binary", "tensor_select"}) {
+        if (nodes_.find(name) == nodes_.end()) nodes_.emplace(name, NodeTable{});
+    }
+    for (auto& kv : nodes_) {
+        NodeTable& t = kv.second;
+        const bool explicitly_only = env_has_node(only, kv.first);
+        t.disabled = env_has_node(disabled, kv.first) ||
+                     (!only.empty() && !explicitly_only);
+        const std::string per_node_env =
+            "SGLANG_GEMS_MIN_NUMEL_" + gate_env_suffix(kv.first);
+        t.min_numel = env_i64(per_node_env.c_str(), global_min);
+        // 1K/1K 诊断：softplus 的 SLEEF u10 kernel 在 <=6K 元素的小几何上
+        // 低于 native（1K profile +106.9%，3.07->6.36ms/48 calls），
+        // 而 32K/128K 的 4096x3 (12288) 命中仍有收益。默认给 softplus
+        // 8192 的最小 numel 门，显式 SGLANG_GEMS_MIN_NUMEL_TENSOR_SOFTPLUS
+        // 可覆盖；低于门限走 native，不再进入 kernel。
+        if (t.min_numel == 0 && kv.first == "tensor_softplus") t.min_numel = 8192;
+        const bool no_plan = t.plans.empty() && t.dynamic_plans.empty();
+        t.inactive = auto_inactive && !t.disabled && !explicitly_only &&
+                     !is_replay_always_active(kv.first) &&
+                     (no_plan || default_bypass_node(kv.first));
+    }
+    frozen_.store(true, std::memory_order_release);
+}
+
+bool GemPlanCache::is_bypassed(const char* node) const
+{
+    if (!frozen_.load(std::memory_order_acquire)) return false;
+    auto nit = nodes_.find(node);
+    if (nit == nodes_.end()) return false;
+    return nit->second.disabled || nit->second.inactive;
+}
 
 // last-hit memo 文件级存储。PlanKey 在头文件仅前向
 // 声明，值成员只能放本文件（与原 lookup 内 function-local static 同构，
@@ -785,6 +918,17 @@ const GemPlan* GemPlanCache::lookup(const char* node, const std::vector<at::Tens
     if (!frozen_.load(std::memory_order_acquire)) return nullptr;
     auto nit = nodes_.find(node);
     if (nit == nodes_.end()) return nullptr;
+    // C: shape gate / allowlist (resolved in freeze). Below threshold or
+    // explicitly disabled -> nullptr -> wrapper takes the native path.
+    const NodeTable& gated = nit->second;
+    if (gated.disabled || gated.inactive) return nullptr;
+    if (gated.min_numel > 0) {
+        int64_t n = 0;
+        for (const at::Tensor& t : tensors) {
+            if (t.defined()) n = std::max(n, t.numel());
+        }
+        if (n < gated.min_numel) return nullptr;
+    }
     // NSDMI 聚合初始化不清零 padding 字节（binary 布局 84-87 有 4 字节 hole），
     // 而 PlanKeyHash 对全结构体字节做 FNV —— padding 残留栈垃圾会使哈希
     // 与插入时不一致，语义相等的 key 也会 miss。必须 memset 显式清零。
@@ -798,7 +942,10 @@ const GemPlan* GemPlanCache::lookup(const char* node, const std::vector<at::Tens
     // 在 launch 失败时清除槽位（失败 plan 驻留 memo 会造成
     // memo 命中→launch 失败→fallback 的不可见循环）。
     GemPlanCacheMemoEntry& me = gem_memo()[&nit->second];
-    if (me.valid && me.key.equals(key)) return me.plan;
+    if (me.valid && me.key.equals(key)) {
+        if (me.plan == nullptr && miss_census_enabled()) census_miss(node, key);
+        return me.plan;
+    }
     auto pit = nit->second.plans.find(key);
     const GemPlan* hit = nullptr;
     if (pit != nit->second.plans.end()) hit = &pit->second;
@@ -806,6 +953,13 @@ const GemPlan* GemPlanCache::lookup(const char* node, const std::vector<at::Tens
     if (hit == nullptr) hit = lookup_dynamic(nit->second, tensors, scalars);
     if (hit == nullptr) {
         if (miss_census_enabled()) census_miss(node, key);
+        // Memoize no-plan misses too: 1K/1K 小几何（copy/contiguous/softplus
+        // 未覆盖形状）重复走 native fallback，原先每次都重新 FNV key +
+        // unordered_map + dynamic scan，固定开销约 2-5us/call；同一 geometry
+        // 的 miss 在 freeze 后不可能变成 hit，缓存 nullptr 直接返回。
+        me.key = key;
+        me.plan = nullptr;
+        me.valid = true;
     } else {
         me.key = key;
         me.plan = hit;
@@ -897,6 +1051,56 @@ const GemPlan* GemPlanCache::lookup_dynamic(const NodeTable& table,
 //    兼容）；开 = 上述 kupl 统一路径。
 // manifest 的 nthreads 字段在 kupl 路径生效：>0 表示该 plan
 // 强制并行（绕过串行内联阈值），<=0 行为不变。
+namespace {
+
+// B: FlagGems 32-worker 并行域。threads32 wheel 的 at::parallel_for 走
+// kupl_parallel_for + g_egroup（executors 0..32，33 workers，含调用线程
+// executor 0），而 native kutacc::parallel_for 用 executors 1..32 的
+// 32-worker egroup。SGLANG_GEMS_PARALLEL_DOMAIN=1 时 gem 派发改用与
+// native 相同的 32-worker egroup；否则保持原 at::parallel_for。
+struct KuplWorkerDomain {
+    kupl_egroup_h egroup = nullptr;
+    int nworkers = 0;
+    std::vector<int> ids;
+};
+
+KuplWorkerDomain* kupl_worker_domain()
+{
+    static KuplWorkerDomain* dom = [] {
+        // process lifetime：析构顺序不依赖 kupl fini。
+        auto* d = new KuplWorkerDomain();
+        const int n = kupl_get_num_executors();
+        if (n > 1) {
+            d->nworkers = n - 1;
+            d->ids.resize(static_cast<size_t>(d->nworkers));
+            for (int i = 0; i < d->nworkers; ++i) d->ids[i] = i + 1;
+            d->egroup = kupl_egroup_create(d->ids.data(), d->nworkers);
+            if (d->egroup == nullptr) d->nworkers = 0;
+        }
+        return d;
+    }();
+    return dom;
+}
+
+template <typename Body>
+struct KuplPfArgs {
+    Body* body;
+    int64_t grid;
+};
+
+template <typename Body>
+void kupl_pf_trampoline(kupl_nd_range_t*, void* raw, int tid, int tnum)
+{
+    auto* a = static_cast<KuplPfArgs<Body>*>(raw);
+    if (tnum <= 0) tnum = 1;
+    const int64_t chunk = (a->grid + tnum - 1) / tnum;
+    const int64_t begin = static_cast<int64_t>(tid) * chunk;
+    const int64_t end = std::min(a->grid, begin + chunk);
+    for (int64_t i = begin; i < end; ++i) (*a->body)(i);
+}
+
+}  // namespace
+
 template <typename Body>
 static inline void gem_parallel_for(const GemPlan& p, int32_t n_elements,
                                     int64_t grid, Body&& body)
@@ -905,7 +1109,51 @@ static inline void gem_parallel_for(const GemPlan& p, int32_t n_elements,
         const char* env = std::getenv("SGLANG_GEMS_GRAIN_SERIAL");
         return env != nullptr && env[0] != '\0' && env[0] != '0';
     }();
-    if (!grain_serial || grid <= 1) {
+    static const bool kupl32_domain = [] {
+        const char* env = std::getenv("SGLANG_GEMS_PARALLEL_DOMAIN");
+        return env != nullptr && env[0] != '\0' && env[0] != '0';
+    }();
+    if (grid <= 1) {
+        for (int64_t i = 0; i < grid; ++i) body(i);
+        return;
+    }
+    // nthreads>0 的 plan（manifest 显式标注）绕过串行内联，强制走池并行——
+    // verify 图内 silu (4,5120)=20480 元素落入串行内联时，单 op ~330µs
+    // （native at::silu_out 走 kupl 池仅 ~29µs，10x 回归）；
+    // manifest 行可写 nthreads=32 修复，未标注的 plan 行为不变。
+    // 1K/1K：sigmoid bf16 dynamic plan 的 nthreads=32 曾把 192..12K 元素
+    // 的小张量也强行 32-worker 派发（1K unary +9.4%，verify +0.38ms）；
+    // 小几何并行固定开销大于 kernel。把显式并行 plan 的内联阈值降到
+    // 16384：小于该值走串行，>=16384 仍保持原强制并行（覆盖 20480 verify
+    // silu 的修复场景）；未标 nthreads 的 plan 仍用 32768 阈值。
+    // 另外要求 program 数很少（<=64）：copy 的 4096x3 row kernel 只有
+    // 12288 元素但 grid=4096，按旧 n_elements 阈值会被串行跑 4096 个
+    // program（1K copy +27% 的来源之一）；大 grid 必须并行。
+    const bool few_programs = grid <= 64;
+    const bool serial_inline = few_programs && (p.nthreads > 0
+        ? n_elements < 16384
+        : n_elements < 32768);
+    if (kupl32_domain) {
+        if (serial_inline) {
+            for (int64_t i = 0; i < grid; ++i) body(i);
+            return;
+        }
+        KuplWorkerDomain* dom = kupl_worker_domain();
+        if (dom->egroup != nullptr && dom->nworkers > 0) {
+            using Fn = std::remove_reference_t<Body>;
+            KuplPfArgs<Fn> args{&body, grid};
+            kupl_parallel_for_desc_t desc{};
+            desc.field_mask = KUPL_PARALLEL_FOR_DESC_FIELD_DEFAULT;
+            desc.range = nullptr;
+            desc.egroup = dom->egroup;
+            desc.concurrency = dom->nworkers;
+            desc.policy = KUPL_LOOP_POLICY_STATIC;
+            if (kupl_parallel_for(&desc, &kupl_pf_trampoline<Fn>, &args) == KUPL_OK)
+                return;
+            // kupl launch 失败：回落到原分支（不静默丢工作）。
+        }
+    }
+    if (!grain_serial) {
         const int nthr = p.nthreads > 0
             ? std::min<int>(p.nthreads, static_cast<int>(grid))
             : omp_get_max_threads();
@@ -913,11 +1161,8 @@ static inline void gem_parallel_for(const GemPlan& p, int32_t n_elements,
         for (int64_t i = 0; i < grid; ++i) body(i);
         return;
     }
-    // nthreads>0 的 plan（manifest 显式标注）绕过串行内联，强制走
-    // kupl 池并行——verify 图内 silu (4,5120)=20480 元素落入串行内联时，
-    // 单 op ~330µs（native at::silu_out 走 kupl 池仅 ~29µs，10x 回归）；
-    // manifest 行可写 nthreads=32 修复，未标注的 plan 行为不变。
-    if (n_elements < 32768 && p.nthreads <= 0) {
+    if (serial_inline) {
+        // 小工作量（<32768 元素，与 at:: GRAIN_SIZE 对齐）串行内联，免派发。
         for (int64_t i = 0; i < grid; ++i) body(i);
         return;
     }

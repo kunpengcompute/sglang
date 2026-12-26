@@ -94,7 +94,13 @@ class Resources:
                 args = process.read_bytes().decode(errors='replace').split('\0')
             except OSError:
                 continue
-            if any(Path(arg).name == 'rank_entry.py' or arg == 'sglang.launch_server' for arg in args if arg):
+            args = [arg for arg in args if arg]
+            # Shells, editors, and grep can carry rank_entry.py in argv; only a
+            # Python interpreter process is an actual model service.
+            is_service = any(Path(arg).name == 'rank_entry.py' for arg in args) or \
+                'sglang.launch_server' in args
+            interpreter = Path(args[0]).name if args else ''
+            if is_service and interpreter.startswith('python'):
                 raise RuntimeError('节点上已有模型服务，本TP16部署不修改其机器资源')
         self.lock = open(f'/tmp/qwen920f-resources-{os.getuid()}.lock', 'a')
         fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -127,6 +133,13 @@ class Resources:
         """Use the public non-root startup protocol before any worker starts."""
         if os.environ.get('SGLANG_ENABLE_NOROOT_USER') != '1':
             return
+        proxy = os.environ.get('SGLANG_KUNPENG_NOROOT_PROXY_PATH', '').strip()
+        if not proxy:
+            raise RuntimeError(
+                '已开启非root启动，但未配置 SGLANG_KUNPENG_NOROOT_PROXY_PATH')
+        if not (Path(proxy) / 'root_proxy').is_file():
+            raise RuntimeError(
+                'SGLANG_KUNPENG_NOROOT_PROXY_PATH 指向的目录缺少 root_proxy')
         if os.environ.get('SGLANG_KUNPENG_SDMA_THRESHOLD') != '5':
             raise ValueError('站点sdma_threshold.sh固定使用threshold=5')
         for name in ('sgl_reload_sdma.sh', 'sgl_reload_zcopy.sh',

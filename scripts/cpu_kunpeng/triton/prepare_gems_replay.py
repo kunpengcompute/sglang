@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Gems replay artifact preparation - unified entry.
 
-  ops              full operator builder (census -> plan -> compile -> verify)   (was prepare_gems_replay_artifacts_ops.py)
-  bootstrap        initial three-op chain + manifest bootstrap   (was prepare_gems_replay_artifacts.py)
-  u2-all           全量重编（manifest 驱动，全家族 PLAN→SRC 反解，逐位验证）。   (was prepare_u2_rebuild_all.py)
-  brow-o3          O3 直编重编批次：brow 家族全 N 变体 + cont_b 用 TRITON_SHARED_ENABLE_OPT_O3=1   (was prepare_brow_rebuild_o3.py)
-  brow-pipeline    O3+管线调度+unroll2 重编批次：brow 家族全 N 变体 + cont_b 用   (was prepare_brow_rebuild_pipeline.py)
+  ops              full operator builder (census -> plan -> compile -> verify)
+  bootstrap        initial three-op chain + manifest bootstrap
+  u2-all           全量重编（manifest 驱动，全家族 PLAN→SRC 反解，逐位验证）。
+  brow-o3          O3 直编重编批次：brow 家族全 N 变体 + cont_b 用 TRITON_SHARED_ENABLE_OPT_O3=1
+  brow-pipeline     O3+管线调度+unroll2 重编批次：brow 家族全 N 变体 + cont_b
 """
 
 # ==========================================================================
@@ -41,6 +41,114 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+
+# ---------------------------------------------------------------------------
+# 环境自举：本脚本对 LD_LIBRARY_PATH 顺序（conda libstdc++ 必须先于 IDE/系统
+# lib）与 triton-cpu 工具链变量敏感。首次运行若环境不完整，以修正后的环境
+# re-exec 自身，保证“裸跑即可用”。
+# ---------------------------------------------------------------------------
+
+CONDA_ENV = Path(os.environ.get("SGLANG_KUNPENG_CONDA_ENV", sys.prefix))
+LLVM_INSTALL_DIR = Path(os.environ["SGLANG_KUNPENG_LLVM_DIR"]) \
+    if os.environ.get("SGLANG_KUNPENG_LLVM_DIR") else None
+TRITON_CPU_HOME = Path(os.environ["SGLANG_KUNPENG_TRITON_CPU_HOME"]) \
+    if os.environ.get("SGLANG_KUNPENG_TRITON_CPU_HOME") else None
+TRITON_SRC = TRITON_CPU_HOME / "python" if TRITON_CPU_HOME else None
+TRITON_SHARED_INC = TRITON_SRC.parent / "triton-shared/backend/include" \
+    if TRITON_SRC else None
+
+# Python 版本决定 triton-shared-opt 的 CMake 构建目录后缀（cpython-3.12 / cpython-3.11）。
+# 与部署工具使用同一环境变量：SGLANG_KUNPENG_PYTHON_VERSION=311 切换到 3.11，默认 312（3.12）。
+_PYTHON_VERSION = os.environ.get("SGLANG_KUNPENG_PYTHON_VERSION", "312").strip().replace(".", "")
+if _PYTHON_VERSION not in ("311", "312"):
+    raise SystemExit(
+        "SGLANG_KUNPENG_PYTHON_VERSION 只能为 311 或 312"
+        f"（当前: {os.environ.get('SGLANG_KUNPENG_PYTHON_VERSION')!r}）")
+CPYTHON_TAG = f"{_PYTHON_VERSION[0]}.{_PYTHON_VERSION[1:]}"
+TRITON_SHARED_OPT = (
+    TRITON_SRC / f"build/cmake.linux-aarch64-cpython-{CPYTHON_TAG}/third_party/"
+    "triton_shared/tools/triton-shared-opt/triton-shared-opt"
+) if TRITON_SRC else None
+CLANGXX = LLVM_INSTALL_DIR / "bin/clang++" if LLVM_INSTALL_DIR else None
+
+# 打了 kupl 补丁的 torch 运行期依赖 libkupl.so(.1) / libkutacc.so；未加入
+# LD_LIBRARY_PATH 时 import torch 会报 libkupl.so。与部署 config 命名一致：
+# KUPL_PREFIX / KUTACC_PREFIX（未设置时保持原行为，不追加）。
+KUPL_PREFIX = Path(os.environ["KUPL_PREFIX"]) if os.environ.get("KUPL_PREFIX") else None
+KUTACC_PREFIX = Path(os.environ["KUTACC_PREFIX"]) if os.environ.get("KUTACC_PREFIX") else None
+_LD_LIBRARY_DIRS = [f"{CONDA_ENV}/lib"]
+if KUPL_PREFIX:
+    _LD_LIBRARY_DIRS.append(f"{KUPL_PREFIX}/lib")
+if KUTACC_PREFIX:
+    _LD_LIBRARY_DIRS.append(f"{KUTACC_PREFIX}/lib")
+_LD_LIBRARY_DIRS.extend(["/usr/lib64", "/usr/lib"])
+
+REQUIRED_ENV = {
+    "LD_LIBRARY_PATH": ":".join(_LD_LIBRARY_DIRS),
+    "GEMS_VENDOR": "kunpeng",
+    "TRITON_USE_SHARED_BACKEND": "1",
+    "TRITON_DISABLE_LINE_INFO": "1",
+    "TRITON_ALWAYS_COMPILE": "0",
+}
+if LLVM_INSTALL_DIR:
+    REQUIRED_ENV.update({
+        "LLVM_INSTALL_DIR": str(LLVM_INSTALL_DIR),
+        "LLVM_BINARY_DIR": f"{LLVM_INSTALL_DIR}/bin",
+        "LLVM_SYSPATH": str(LLVM_INSTALL_DIR),
+    })
+if TRITON_SRC:
+    REQUIRED_ENV["TRITON_SHARED_OPT_PATH"] = str(TRITON_SHARED_OPT)
+
+
+def _require_toolchain() -> None:
+    """编译类入口 fail-fast：工具链目录缺失时一次性列出并退出。"""
+    missing = []
+    if not (CONDA_ENV / "lib").is_dir():
+        missing.append(
+            "SGLANG_KUNPENG_CONDA_ENV: conda env（需含 lib/，用于 LD_LIBRARY_PATH "
+            "引导；未设置时按当前 sys.prefix 解析，须在目标 env 内运行）")
+    if LLVM_INSTALL_DIR is None or not LLVM_INSTALL_DIR.is_dir():
+        missing.append(
+            "SGLANG_KUNPENG_LLVM_DIR: llvm-project install 目录"
+            "（需含 bin/clang++ 与 include/，用于链接产物 .so）")
+    if TRITON_SRC is None or not TRITON_SRC.is_dir():
+        missing.append(
+            "SGLANG_KUNPENG_TRITON_CPU_HOME: triton-cpu 源码树"
+            "（需含 python/ 与 triton-shared 后端；TRITON_SHARED_INC/OPT 随其派生）")
+    if missing:
+        raise SystemExit(
+            "缺少编译工具链（env 未设置或目录不存在）:\n  - "
+            + "\n  - ".join(missing)
+            + "\n用法: 在目标 conda env 内运行，并 export SGLANG_KUNPENG_CONDA_ENV / "
+              "SGLANG_KUNPENG_LLVM_DIR / SGLANG_KUNPENG_TRITON_CPU_HOME")
+
+
+def _ensure_env() -> None:
+    need = False
+    for key, val in REQUIRED_ENV.items():
+        cur = os.environ.get(key, "")
+        if key == "LD_LIBRARY_PATH":
+            # conda lib 必须排在最前（libstdc++/libicu 版本需求）；配置了
+            # KUPL_PREFIX/KUTACC_PREFIX 时其 lib 目录也必须在搜索路径中，
+            # 否则 import torch 会报找不到 libkupl.so。
+            parts = cur.split(":")
+            if not cur.startswith(f"{CONDA_ENV}/lib:"):
+                need = True
+            elif KUPL_PREFIX and f"{KUPL_PREFIX}/lib" not in parts:
+                need = True
+            elif KUTACC_PREFIX and f"{KUTACC_PREFIX}/lib" not in parts:
+                need = True
+        elif cur != val:
+            need = True
+    if need:
+        env = dict(os.environ)
+        env.update(REQUIRED_ENV)
+        env["GEMS_REPLAY_ENV_BOOTSTRAPPED"] = "1"
+        os.execve(sys.executable, [sys.executable] + sys.argv, env)
+
+
+if os.environ.get("GEMS_REPLAY_ENV_BOOTSTRAPPED") != "1":
+    _ensure_env()
 
 ARTIFACTS_DIR = Path(__file__).resolve().parents[3] / \
     "sgl-kernel/csrc/cpu/cpu_kunpeng/gems_replay/artifacts"
@@ -345,6 +453,91 @@ assert torch.equal(out, x.contiguous().reshape(-1))
 print("COMPILED conti_b_forward_kernel")
 """
 
+# 2-D tiled transpose for contiguous A1/A2/C families.  All three
+# production geometries are a row-major [R, N] source transposed to a
+# contiguous [N, R] destination (A1: R=128, A2: R=384, C: R=6).  The tile is
+# loaded along the source-contiguous N axis and stored along the
+# destination-contiguous R axis after tl.trans; pid is decomposed into
+# (n-tile, r-tile) so the existing 11-arg ABI (gridX + px) is sufficient.
+SRC_TRANSPOSE2D = """
+import torch, triton
+import triton.language as tl
+
+@triton.jit(do_not_specialize=["n_elements"])
+def transpose2d_kernel(x_ptr, out_ptr, n_elements, N: tl.constexpr,
+                       R: tl.constexpr, BN: tl.constexpr, BR: tl.constexpr):
+    pid = tl.program_id(axis=0)
+    nn = (N + BN - 1) // BN
+    pn = pid % nn
+    pr = pid // nn
+    n = pn * BN + tl.arange(0, BN)
+    r = pr * BR + tl.arange(0, BR)
+    mn = n < N
+    mr = r < R
+    tile = tl.load(x_ptr + r[:, None] * N + n[None, :],
+                   mask=mr[:, None] & mn[None, :], other=0)
+    tl.store(out_ptr + n[:, None] * R + r[None, :], tl.trans(tile),
+             mask=mn[:, None] & mr[None, :])
+
+shape = {shape}
+strides = {strides}
+span = sum((d - 1) * s for d, s in zip(shape, strides)) + 1
+base = torch.randn(span, dtype=torch.float32).to({dtype})
+x = base.as_strided(shape, strides)
+out = torch.empty(x.numel(), dtype={dtype})
+grid = ({grid_n},)
+transpose2d_kernel[grid](base, out, x.numel(), N={n_dim}, R={r_dim},
+                         BN={bn}, BR={br})
+assert torch.equal(out, x.contiguous().reshape(-1))
+print("COMPILED transpose2d_kernel")
+"""
+
+# tiled cat-conv kernel (a=[1,640,3] contiguous + b=[1,640,K]
+# strides=[640,1,640] -> out=[1,640,K+3] contiguous).  b's memory is
+# row-major [K,640], so load a [KT, JT] tile along the contiguous JT axis,
+# transpose, and store along the contiguous KT axis; a's 3-column prefix is
+# written by the kt_id==0 programs.  All target K are multiples of KT and
+# ROWS=640 is a multiple of JT, so no masks are needed in the hot body.
+SRC_CAT_TILE = """
+import torch, triton
+import triton.language as tl
+
+@triton.jit(do_not_specialize=["n_elements"])
+def cat2_forward_kernel(a_ptr, b_ptr, out_ptr, n_elements, K: tl.constexpr,
+                        ROWS: tl.constexpr, JT: tl.constexpr, KT: tl.constexpr):
+    pid = tl.program_id(axis=0)
+    nj = ROWS // JT
+    kt_id = pid // nj
+    jt_id = pid % nj
+    kk = kt_id * KT + tl.arange(0, KT)
+    jj = jt_id * JT + tl.arange(0, JT)
+    tile = tl.load(b_ptr + kk[:, None] * ROWS + jj[None, :])
+    tl.store(out_ptr + jj[:, None] * (K + 3) + 3 + kk[None, :],
+             tl.trans(tile))
+    if kt_id == 0:
+        t3 = tl.arange(0, 4)
+        m3 = t3 < 3
+        aa = tl.load(a_ptr + jj[:, None] * 3 + t3[None, :],
+                     mask=m3[None, :], other=0)
+        tl.store(out_ptr + jj[:, None] * (K + 3) + t3[None, :], aa,
+                 mask=m3[None, :])
+
+K = {kcat}
+KT = {kt}
+JT = {jt}
+ROWS = 640
+a = torch.randn(ROWS * 3, dtype=torch.float32).to({dtype})
+b = torch.randn(ROWS * K, dtype=torch.float32).to({dtype}).as_strided(
+    [1, ROWS, K], [ROWS, 1, ROWS])
+out = torch.empty(ROWS * (K + 3), dtype={dtype})
+grid = ((K + KT - 1) // KT) * (ROWS // JT)
+cat2_forward_kernel[(grid,)](a, b, out, out.numel(), K=K, ROWS=ROWS,
+                             JT=JT, KT=KT)
+assert torch.equal(out.view(1, ROWS, K + 3),
+                   torch.cat([a.view(1, ROWS, 3), b], dim=-1))
+print("COMPILED cat2_forward_kernel")
+"""
+
 SRC_CAT = """
 import torch, triton
 import triton.language as tl
@@ -409,6 +602,40 @@ cat_simple_forward_kernel[grid](a, b, out, out.numel(), ROW=row, INNER=inner,
                                 SEG=seg)
 assert torch.equal(out.view(rows, 2 * row), torch.cat([a.view(rows, row), b.view(rows, row)], dim=-1))
 print("COMPILED cat_simple_forward_kernel")
+"""
+
+
+SRC_CAT_PAIR = """
+import torch, triton
+import triton.language as tl
+
+@triton.jit(do_not_specialize=["n_elements"])
+def cat_pair_forward_kernel(a_ptr, b_ptr, out_ptr, n_elements,
+                            ROW: tl.constexpr, BLOCK: tl.constexpr):
+    # MTP pair cat: a=[M,ROW] + b=[M,ROW] -> out=[M,2*ROW], all contiguous.
+    # Grid = M * (ROW/BLOCK); each program copies one BLOCK for one row from
+    # a into out[row, 0:ROW] and b into out[row, ROW:2*ROW].
+    pid = tl.program_id(axis=0)
+    nb = ROW // BLOCK
+    row = pid // nb
+    blk = pid % nb
+    off = blk * BLOCK + tl.arange(0, BLOCK)
+    av = tl.load(a_ptr + row * ROW + off)
+    bv = tl.load(b_ptr + row * ROW + off)
+    tl.store(out_ptr + row * (2 * ROW) + off, av)
+    tl.store(out_ptr + row * (2 * ROW) + ROW + off, bv)
+
+ROWS = {rows}
+ROW = {row}
+BLOCK = {block}
+a = torch.randn(ROWS * ROW, dtype=torch.float32).to({dtype})
+b = torch.randn(ROWS * ROW, dtype=torch.float32).to({dtype})
+out = torch.empty(ROWS * 2 * ROW, dtype={dtype})
+grid = (ROWS * (ROW // BLOCK),)
+cat_pair_forward_kernel[grid](a, b, out, out.numel(), ROW=ROW, BLOCK=BLOCK)
+assert torch.equal(out.view(ROWS, 2 * ROW),
+                   torch.cat([a.view(ROWS, ROW), b.view(ROWS, ROW)], dim=-1))
+print("COMPILED cat_pair_forward_kernel")
 """
 
 
@@ -529,6 +756,61 @@ print("COMPILED copy_brow_forward_kernel")
 """
 
 
+SRC_EXP = """
+import torch, triton
+import triton.language as tl
+import triton.language.math as tlm
+
+R_LN2F = tl.constexpr(1.442695040888963407359924681001892137426645954152985934135449406931)
+L2UF = tl.constexpr(0.693145751953125)
+L2LF = tl.constexpr(1.428606765330187045e-06)
+
+@triton.jit
+def sleef_u10_expf(d):
+    # Replica of SLEEF u10 expf (third_party/sleef/src/common/misc.h and
+    # sleefsimdsp.c xexpf, aarch64 CONFIG=1 + ENABLE_FMA_SP branch), matching
+    # the ATen CPU vectorized torch.exp kernel bit-for-bit.  Borrowed from
+    # FlagGems/_kunpeng/ops/softplus.py.
+    qf = (d * R_LN2F + 12582912.0) - 12582912.0
+    q = qf.to(tl.int32)
+    s = tlm.fma(qf, -L2UF, d)
+    s = tlm.fma(qf, -L2LF, s)
+    u = 0.000198527617612853646278381
+    u = tlm.fma(u, s, 0.00139304355252534151077271)
+    u = tlm.fma(u, s, 0.00833336077630519866943359)
+    u = tlm.fma(u, s, 0.0416664853692054748535156)
+    u = tlm.fma(u, s, 0.166666671633720397949219)
+    u = tlm.fma(u, s, 0.5)
+    u = 1.0 + tlm.fma(s * s, u, s)
+    q1 = q >> 1
+    p1 = ((q1 + 127) << 23).to(tl.float32, bitcast=True)
+    p2 = ((q - q1 + 127) << 23).to(tl.float32, bitcast=True)
+    u = u * p1 * p2
+    u = tl.where(d < -104.0, 0.0, u)
+    u = tl.where(d > 100.0, float("inf"), u)
+    return u
+
+@triton.jit(do_not_specialize=["n_elements"])
+def exp_forward_kernel(x_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
+    pid = tl.program_id(axis=0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    m = offs < n_elements
+    v = tl.load(x_ptr + offs, mask=m)
+    r = sleef_u10_expf(v)
+    tl.store(out_ptr + offs, r, mask=m)
+
+numel = {numel}
+x = torch.randn(numel, dtype=torch.float32).to({dtype})
+out = torch.empty_like(x)
+grid = (numel + {block} - 1) // {block}
+exp_forward_kernel[(grid,)](x, out, numel, BLOCK={block})
+ref = torch.exp(x)
+assert torch.equal(out.view(torch.int32), ref.view(torch.int32)), \\
+    (out.float() - ref.float()).abs().max()
+print("COMPILED exp_forward_kernel")
+"""
+
+
 SRC_SIGMOID = """
 import torch, triton
 import triton.language as tl
@@ -599,8 +881,13 @@ def _mr(t):
     return ctypes.byref(MemRef(t.data_ptr(), t.data_ptr(), 0))
 
 
-def verify_g0nd(so, kernel, x, ref, n, block, bitwise_required=True, out_dtype=None):
-    """11 参：fn(off, mr_x, off, mr_out, n, grid×3, pid×3) 串行重放。"""
+def verify_g0nd(so, kernel, x, ref, n, block, bitwise_required=True,
+                out_dtype=None, grid=None):
+    """11 参：fn(off, mr_x, off, mr_out, n, grid×3, pid×3) 串行重放。
+
+    grid=None 时保持旧契约 grid=cdiv(n, block)；tile transpose 等显式
+    2-D grid 的内核传 grid=实际 program 数。
+    """
     lib = ctypes.CDLL(str(so))
     fn = getattr(lib, kernel)
     M = ctypes.POINTER(MemRef)
@@ -612,7 +899,7 @@ def verify_g0nd(so, kernel, x, ref, n, block, bitwise_required=True, out_dtype=N
     # 1-D 连续展平）。empty_like(x) 会保留非连续 strides，不能用于 B2。
     out = torch.empty(ref.numel(), dtype=eval(TORCH_DTYPE[out_dtype])) if out_dtype \
         else torch.empty(ref.numel(), dtype=ref.dtype)
-    grid = (n + block - 1) // block
+    grid = (n + block - 1) // block if grid is None else grid
     for i in range(grid):
         fn(0, _mr(x), 0, _mr(out), n, grid, 1, 1, i, 0, 0)
     ok = bool(torch.equal(out.view(torch.uint8).view(-1),
@@ -665,7 +952,7 @@ def verify_fused(so, kernel, x, dst0, alpha, ref, n, block):
     return {"bitwise": ok, "max_absdiff": tol}
 
 
-def verify_tri(so, kernel, a, b, ref, n, block):
+def verify_tri(so, kernel, a, b, ref, n, block, grid=None):
     """13 参：fn(off, mr_a, off, mr_b, off, mr_out, n, grid×3, pid×3)。"""
     lib = ctypes.CDLL(str(so))
     fn = getattr(lib, kernel)
@@ -675,7 +962,7 @@ def verify_tri(so, kernel, a, b, ref, n, block):
                    ctypes.c_int, ctypes.c_int, ctypes.c_int]
     fn.restype = None
     out = torch.full_like(ref, float("nan"))
-    grid = (n + block - 1) // block
+    grid = (n + block - 1) // block if grid is None else grid
     for i in range(grid):
         fn(0, _mr(a), 0, _mr(b), 0, _mr(out), n, grid, 1, 1, i, 0, 0)
     ok = bool(torch.equal(out.view(torch.uint8).view(-1),
@@ -717,10 +1004,27 @@ def default_targets():
         # node, dtype, shape, strides(源), scalars, ins/outs 精确几何
         {"node": "copy_kunpeng", "dtype": 4, "shape": [1], "strides": [1],
          "src_dtype": 3},
+        # remaining copy fallback (census dt=6,15 x=[1,640,4096]).
+        # Flat fp32 -> bf16 copy; also covers the large flat-cast shape.
+        {"node": "copy_kunpeng", "family": "flat", "dtype": 6,
+         "src_dtype": 6, "dst_dtype": 15, "shape": [1, 640, 4096],
+         "strides": [2621440, 4096, 1]},
         {"node": "zero_", "dtype": 15, "shape": [1, 640, 3]},
         {"node": "tensor_unary", "op": "square", "dtype": 15, "shape": [1024]},
         {"node": "tensor_unary", "op": "sqrt", "dtype": 6, "shape": [1024]},
         {"node": "tensor_unary", "op": "reciprocal", "dtype": 15, "shape": [1024]},
+        # residual: fp32 exp [3] (census 34,560 fallback calls).  Use the
+        # SLEEF u10 expf replica (same as FlagGems softplus) instead of tl.exp,
+        # which is 1-ulp off ATen on the vectorized path.
+        {"node": "tensor_unary", "op": "exp", "dtype": 6, "shape": [3],
+         "family": "exp_static"},
+        # sigmoid bf16 dynamic contract covers census top geometry
+        # (kind=4 contiguous, e.g. [4,512], [4096,3], [4096,512], [5,512]).
+        # shape here is only the odd-numel compile probe; DYNAMIC_PLAN has no
+        # static shape restriction.
+        {"node": "tensor_unary", "op": "sigmoid", "dtype": 15,
+         "dynamic": True, "shape": [655361], "strides": [1],
+         "family": "sig_dyn"},
         {"node": "mul_scalar_add_kunpeng", "dtype": 15, "shape": [1024]},
         # ---- per-geometry 特化族（where/select/last_tokens）----
         # where 生产几何：cond=(1,1,1) bool 广播标量 + x/y/out bf16 (1,640,3)
@@ -737,28 +1041,37 @@ def default_targets():
            "strides": [5120, 1], "sel": r}
           for r in (5, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096)),
         # ---- contiguous 4 族 + cat（dim=-1）----
-        # A1 (1,N,1,128) src=[N,1,640,5] → out 连续
+        # A1 (1,N,1,128) source is row-major [128,N] viewed as [N,1,128N,N]
+        # → out contiguous [1,N,1,128]; includes both decode N=5 and the
+        # long-prefill N=1024/4096 production geometries.
         *({"node": "contiguous_kunpeng", "family": "A1", "dtype": 15,
-           "shape": [1, n, 1, 128], "strides": [n, 1, 640, 5]}
-          for n in (5, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096)),
+           "shape": [1, n, 1, 128], "strides": [n, 1, 128 * n, n]}
+          for n in (5, 1024, 4096)),
         # A2 (1,N,3,128) src=[N,1,128N,N] → out 连续
         *({"node": "contiguous_kunpeng", "family": "A2", "dtype": 15,
            "shape": [1, n, 3, 128], "strides": [n, 1, 128 * n, n]}
-          for n in (5, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096)),
+          for n in (5, 1024, 4096)),
         # B (256,N,20) src=[20,5120,1] → out 连续
         *({"node": "contiguous_kunpeng", "family": "B", "dtype": 15,
            "shape": [256, n, 20], "strides": [20, 5120, 1]}
           for n in (4, 5, 128, 256, 384, 512, 768, 1024, 1536, 2048, 3072,
                     4096)),
-        # C (N,6) 转置搬运 src=[1,1024] → out 连续
+        # C (N,6) transpose source [6,N] row-major, strides=[1,N] → out contiguous
         *({"node": "contiguous_kunpeng", "family": "C", "dtype": 15,
-           "shape": [n, 6], "strides": [1, 1024]}
-          for n in (1024, 2048, 3072, 4096)),
+           "shape": [n, 6], "strides": [1, n]}
+          for n in (1024, 4096)),
         # cat dim=-1：b=[1,640,K] 非连续 strides=[640,1,640]
         *({"node": "cat_kunpeng", "dtype": 15, "shape": [1, 640, 3],
            "strides": [1920, 3, 1], "b_shape": [1, 640, k],
            "b_strides": [640, 1, 640], "dim": -1}
           for k in (256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096)),
+        # cat-pair (MTP pre-FC / decode): a=[M,5120]+b=[M,5120] contiguous
+        # -> out=[M,10240].  Observed census M=1 (decode), 4 (MTP step),
+        # 5 (prefill remainder), 128 (ROW_BLOCK prefill blocks).
+        *({"node": "cat_kunpeng", "family": "pair", "dtype": 15,
+           "shape": [m, 5120], "strides": [5120, 1],
+           "rows": m, "row": 5120, "block": 128}
+          for m in (1, 4, 5, 128)),
         # repeat_interleave 暂缓：单独跑触发堆损坏（abort），生产零调用，
         # 待 ABI 排查后恢复。
     ]
@@ -1006,6 +1319,24 @@ def build_one(t: dict, out_dir: Path) -> dict:
                f"grid={grid} artifact=p4_zero_{dt}")
         return {"plan": row, "verify": ver, "so": so}
 
+    if node == "tensor_unary" and t.get("op") == "exp" and not t.get("dynamic"):
+        import torch
+        src = SRC_EXP.format(numel=numel, dtype=TORCH_DTYPE[dt], block=BLOCK)
+        obj = controlled_compile(src, "exp_forward_kernel", cache, tag)
+        so = out_dir / f"libgems_p4_exp_{dt}.so"
+        link_shared_lib(obj, so, "exp_forward_kernel")
+        x = torch.randn(numel, dtype=torch.float32).to(eval(TORCH_DTYPE[dt]))
+        ref = torch.exp(x)
+        ver = verify_g0nd(so, "exp_forward_kernel", x, ref, numel, BLOCK)
+        row = (f"NODE tensor_unary\n"
+               f"ARTIFACT id=p4_exp_{dt} so={so} "
+               f"symbol=exp_forward_kernel\n"
+               f"PLAN node=tensor_unary kind=3 dtype={dt} shape={numel} "
+               f"strides=1 out_shape={numel} out_strides=1 "
+               f"n_elements={numel} grid={(numel + BLOCK - 1) // BLOCK} "
+               f"abi=p4 artifact=p4_exp_{dt}")
+        return {"plan": row, "verify": ver, "so": so}
+
     if node == "tensor_unary" and not t.get("dynamic"):
         expr = {"square": "v * v", "sqrt": "tl.sqrt(v)",
                 "reciprocal": "1.0 / v"}[t["op"]]
@@ -1145,85 +1476,147 @@ def build_one(t: dict, out_dir: Path) -> dict:
                    f"artifact=p4_last_tokens_{dt}_{tag}")
         return {"plan": row_txt, "verify": ver, "so": so}
 
-    if node == "contiguous_kunpeng" and t.get("family") in ("A1", "A2", "B", "C"):
-        # 4 族重排搬运（family: A1/A2/B/C），全部 out 连续。verify 的 block
-        # = 每 program 写入元素数 → cdiv(numel, block) = grid_n ✓。
+    if node == "contiguous_kunpeng" and t.get("family") in ("A1", "A2", "C"):
+        # all production A1/A2/C geometries are [R,N] row-major source
+        # transposed to [N,R] contiguous destination.  One tiled transpose
+        # kernel replaces the per-row strided gather kernels; grid is the
+        # 2-D tile count and pid is decomposed to (n-tile, r-tile) in-kernel.
         import torch
         fam = t["family"]
         shape = t["shape"]
         strides = t["strides"]
-        N = shape[1] if fam in ("A1", "A2", "B") else shape[0]
+        if fam == "A1":
+            N, R = shape[1], 128
+            bn, br = ((32, 128) if N <= 1024 else (64, 64))
+        elif fam == "A2":
+            N, R = shape[1], 384
+            bn, br = ((64, 64) if N <= 1024 else (128, 32))
+        else:  # C
+            N, R = shape[0], 6
+            bn, br = 128, 8
+        grid_n = ((N + bn - 1) // bn) * ((R + br - 1) // br)
         span = sum((d - 1) * s for d, s in zip(shape, strides)) + 1
         base = torch.randn(span, dtype=torch.float32).to(eval(TORCH_DTYPE[dt]))
         x = base.as_strided(shape, strides)
         ref = x.contiguous().reshape(-1)
-        kern = "conti_forward_kernel"
-        if fam in ("A1", "C"):
-            # INNER 取 2 的幂（tl.arange 限制），VALID 为实际行宽
-            inner, valid, src_vs, src_row, dst_row = (
-                (128, 128, 5, 1, 128) if fam == "A1" else (8, 6, 1024, 1, 6))
-            src = SRC_CONTI_ROW.format(shape=shape, strides=strides,
-                                       dtype=TORCH_DTYPE[dt], grid_n=N,
-                                       inner=inner, valid=valid,
-                                       src_vs=src_vs, src_row=src_row,
-                                       dst_row=dst_row)
-            ver_block = dst_row
-        elif fam == "A2":
-            src = SRC_CONTI_A2.format(shape=shape, strides=strides,
-                                      dtype=TORCH_DTYPE[dt], grid_n=N)
-            kern = "conti_a2_forward_kernel"
-            ver_block = 384
-        else:  # B
-            src = SRC_CONTI_B.format(shape=shape, strides=strides,
-                                     dtype=TORCH_DTYPE[dt], grid_n=N)
-            kern = "conti_b_forward_kernel"
-            ver_block = 5120
+        src = SRC_TRANSPOSE2D.format(shape=shape, strides=strides,
+                                     dtype=TORCH_DTYPE[dt], grid_n=grid_n,
+                                     n_dim=N, r_dim=R, bn=bn, br=br)
+        kern = "transpose2d_kernel"
         obj = controlled_compile(src, kern, cache, tag)
-        so = out_dir / f"libgems_p4_cont_{fam.lower()}_{dt}_{tag}.so"
+        so = out_dir / f"libgems_p0_2_t_{fam.lower()}_{dt}_{tag}.so"
         link_shared_lib(obj, so, kern)
-        ver = verify_g0nd(so, kern, x, ref, numel, ver_block)
+        ver = verify_g0nd(so, kern, x, ref, numel, bn * br, grid=grid_n)
         sh = ",".join(map(str, shape))
         st = ",".join(map(str, strides))
         osh = ",".join(map(str, shape))
         ostr = ",".join(map(str, ref.reshape(shape).stride()))
+        aid = f"p0_2_t_{fam.lower()}_{dt}_{tag}"
         row = (f"NODE contiguous_kunpeng\n"
-               f"ARTIFACT id=p4_cont_{fam.lower()}_{dt}_{tag} so={so} "
-               f"symbol={kern}\n"
+               f"ARTIFACT id={aid} so={so} symbol={kern}\n"
                f"PLAN node=contiguous_kunpeng dtype={dt} shape={sh} "
                f"strides={st} out_shape={osh} out_strides={ostr} "
-               f"n_elements={numel} grid={N} "
-               f"artifact=p4_cont_{fam.lower()}_{dt}_{tag}")
+               f"n_elements={numel} grid={grid_n} artifact={aid}")
         return {"plan": row, "verify": ver, "so": so}
 
+    if node == "contiguous_kunpeng" and t.get("family") == "B":
+        # B 族保持原有 per-row 向量化内核（当前生产图未使用，保留兼容）。
+        import torch
+        fam = t["family"]
+        shape = t["shape"]
+        strides = t["strides"]
+        N = shape[1]
+        span = sum((d - 1) * s for d, s in zip(shape, strides)) + 1
+        base = torch.randn(span, dtype=torch.float32).to(eval(TORCH_DTYPE[dt]))
+        x = base.as_strided(shape, strides)
+        ref = x.contiguous().reshape(-1)
+        src = SRC_CONTI_B.format(shape=shape, strides=strides,
+                                 dtype=TORCH_DTYPE[dt], grid_n=N)
+        kern = "conti_b_forward_kernel"
+        obj = controlled_compile(src, kern, cache, tag)
+        so = out_dir / f"libgems_p4_cont_b_{dt}_{tag}.so"
+        link_shared_lib(obj, so, kern)
+        ver = verify_g0nd(so, kern, x, ref, numel, 5120)
+        sh = ",".join(map(str, shape))
+        st = ",".join(map(str, strides))
+        ostr = ",".join(map(str, ref.reshape(shape).stride()))
+        row = (f"NODE contiguous_kunpeng\n"
+               f"ARTIFACT id=p4_cont_b_{dt}_{tag} so={so} symbol={kern}\n"
+               f"PLAN node=contiguous_kunpeng dtype={dt} shape={sh} "
+               f"strides={st} out_shape={sh} out_strides={ostr} "
+               f"n_elements={numel} grid={N} "
+               f"artifact=p4_cont_b_{dt}_{tag}")
+        return {"plan": row, "verify": ver, "so": so}
+
+    if node == "cat_kunpeng" and t.get("family") == "pair":
+        # cat-pair: a=[M,5120] + b=[M,5120] contiguous -> [M,10240].
+        import torch
+        rows = int(t["rows"])
+        row = int(t.get("row", 5120))
+        block = int(t.get("block", 128))
+        if row % block != 0:
+            raise RuntimeError(f"cat pair requires row%block==0, got {row}/{block}")
+        src = SRC_CAT_PAIR.format(rows=rows, row=row, block=block,
+                                  dtype=TORCH_DTYPE[dt])
+        kern = "cat_pair_forward_kernel"
+        obj = controlled_compile(src, kern, cache, tag)
+        so = out_dir / f"libgems_p0_2_catpair_{dt}_m{rows}.so"
+        link_shared_lib(obj, so, kern)
+        a = torch.randn(rows * row, dtype=torch.float32).to(eval(TORCH_DTYPE[dt]))
+        b = torch.randn(rows * row, dtype=torch.float32).to(eval(TORCH_DTYPE[dt]))
+        ref = torch.cat([a.view(rows, row), b.view(rows, row)], dim=-1).reshape(-1)
+        grid = rows * (row // block)
+        ver = verify_tri(so, kern, a, b, ref, rows * 2 * row, block, grid=grid)
+        sh = f"{rows},{row}"
+        osh = f"{rows},{2 * row}"
+        aid = f"p0_2_catpair_{dt}_m{rows}"
+        row_txt = (f"NODE cat_kunpeng\n"
+                   f"ARTIFACT id={aid} so={so} symbol={kern}\n"
+                   f"PLAN node=cat_kunpeng kind=-1 dtype={dt} "
+                   f"shape={sh} strides={row},1 "
+                   f"y_shape={sh} y_strides={row},1 "
+                   f"out_shape={osh} out_strides={2 * row},1 "
+                   f"n_elements={rows * 2 * row} grid={grid} "
+                   f"artifact={aid}")
+        return {"plan": row_txt, "verify": ver, "so": so}
+
     if node == "cat_kunpeng" and "family" not in t:
-        # dim=-1：a=[1,640,3] 连续 + b=[1,640,K] strides=[640,1,640] →
-        # out=[1,640,K+3] 连续。per program r，标量 dim 在 PLAN 行 kind=-1。
+        # dim=-1 conv cat: a=[1,640,3] contiguous + b=[1,640,K]
+        # strides=[640,1,640] → out=[1,640,K+3] contiguous.  Tiled [KT,JT]
+        # transpose load/store; prefix written by kt_id==0 programs.  Scalars
+        # carry dim=-1 (kind=-1), same 13-arg tri-memref ABI as before.
         import torch
         K = t["b_shape"][2]
         k3 = K + 3
-        kpad = 1 << (K - 1).bit_length()  # K 向上取 2 幂（tl.arange 限制）
-        src = SRC_CAT.format(kcat=K, kpad=kpad, dtype=TORCH_DTYPE[dt])
-        obj = controlled_compile(src, "cat_forward_kernel", cache, tag)
-        so = out_dir / f"libgems_p4_cat_{dt}_k{K}.so"
-        link_shared_lib(obj, so, "cat_forward_kernel")
+        kt, jt = 32, 64
+        if K % kt != 0 or 640 % jt != 0:
+            raise RuntimeError(f"cat tiled kernel requires K%{kt}==0 and 640%{jt}==0, got K={K}")
+        grid_n = (K // kt) * (640 // jt)
+        src = SRC_CAT_TILE.format(kcat=K, kt=kt, jt=jt,
+                                  dtype=TORCH_DTYPE[dt])
+        kern = "cat2_forward_kernel"
+        obj = controlled_compile(src, kern, cache, tag)
+        so = out_dir / f"libgems_p0_2_cat_{dt}_k{K}.so"
+        link_shared_lib(obj, so, kern)
         a = torch.randn(640 * 3).to(eval(TORCH_DTYPE[dt]))
         bb = torch.randn(640 * K).to(eval(TORCH_DTYPE[dt])).as_strided(
             [1, 640, K], [640, 1, 640])
         ref = torch.cat([a.view(1, 640, 3), bb], dim=-1).reshape(-1)
-        ver = verify_tri(so, "cat_forward_kernel", a, bb, ref, 640 * k3, k3)
+        ver = verify_tri(so, kern, a, bb, ref, 640 * k3, kt * jt,
+                         grid=grid_n)
         sh = ",".join(map(str, t["shape"]))
         st = ",".join(map(str, t["strides"]))
         osh = f"1,640,{k3}"
         ostr = f"{640 * k3},{k3},1"
+        aid = f"p0_2_cat_{dt}_k{K}"
         row = (f"NODE cat_kunpeng\n"
-               f"ARTIFACT id=p4_cat_{dt}_k{K} so={so} "
-               f"symbol=cat_forward_kernel\n"
+               f"ARTIFACT id={aid} so={so} symbol={kern}\n"
                f"PLAN node=cat_kunpeng kind={t.get('dim', -1)} dtype={dt} "
                f"shape={sh} strides={st} "
                f"y_shape=1,640,{K} y_strides=640,1,640 "
                f"out_shape={osh} out_strides={ostr} "
-               f"n_elements={640 * k3} grid=640 "
-               f"artifact=p4_cat_{dt}_k{K}")
+               f"n_elements={640 * k3} grid={grid_n} "
+               f"artifact={aid}")
         return {"plan": row, "verify": ver, "so": so}
 
     if node == "repeat_interleave_kunpeng":
@@ -1457,6 +1850,8 @@ def run_ops(argv=None) -> int:
     ap.add_argument("--out-dir", default=str(ARTIFACTS_DIR))
     ap.add_argument("--ops", default="",
                     help="逗号分隔 node 过滤（默认全部内置目标）")
+    ap.add_argument("--families", default="",
+                    help="逗号分隔 family 过滤（仅对带 family 的目标生效）")
     ap.add_argument("--census", default="",
                     help="miss 普查 evidence 目录（rank*_latest.json），"
                          "自动生成覆盖目标；与 --ops 互斥")
@@ -1477,8 +1872,13 @@ def run_ops(argv=None) -> int:
         if args.ops:
             keep = set(args.ops.split(","))
             targets = [t for t in targets if t["node"] in keep]
+        if args.families:
+            keep_f = set(args.families.split(","))
+            targets = [t for t in targets if t.get("family") in keep_f]
         out_plan = "gems_replay_phase4.plan"
         out_info = "build_info_phase4.json"
+    if not targets:
+        raise SystemExit("no targets matched --ops/--families; refusing to overwrite plan")
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1546,86 +1946,6 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-
-# ---------------------------------------------------------------------------
-# 环境自举：本脚本对 LD_LIBRARY_PATH 顺序（conda libstdc++ 必须先于 IDE/系统
-# lib）与 triton-cpu 工具链变量敏感。首次运行若环境不完整，以修正后的环境
-# re-exec 自身，保证“裸跑即可用”。
-# ---------------------------------------------------------------------------
-
-CONDA_ENV = Path(os.environ.get("SGLANG_KUNPENG_CONDA_ENV", sys.prefix))
-LLVM_INSTALL_DIR = Path(os.environ["SGLANG_KUNPENG_LLVM_DIR"]) \
-    if os.environ.get("SGLANG_KUNPENG_LLVM_DIR") else None
-TRITON_CPU_HOME = Path(os.environ["SGLANG_KUNPENG_TRITON_CPU_HOME"]) \
-    if os.environ.get("SGLANG_KUNPENG_TRITON_CPU_HOME") else None
-TRITON_SRC = TRITON_CPU_HOME / "python" if TRITON_CPU_HOME else None
-TRITON_SHARED_INC = TRITON_SRC.parent / "triton-shared/backend/include" \
-    if TRITON_SRC else None
-TRITON_SHARED_OPT = (
-    TRITON_SRC / "build/cmake.linux-aarch64-cpython-3.11/third_party/"
-    "triton_shared/tools/triton-shared-opt/triton-shared-opt"
-) if TRITON_SRC else None
-CLANGXX = LLVM_INSTALL_DIR / "bin/clang++" if LLVM_INSTALL_DIR else None
-
-REQUIRED_ENV = {
-    "LD_LIBRARY_PATH": f"{CONDA_ENV}/lib:/usr/lib64:/usr/lib",
-    "GEMS_VENDOR": "kunpeng",
-    "TRITON_USE_SHARED_BACKEND": "1",
-    "TRITON_DISABLE_LINE_INFO": "1",
-    "TRITON_ALWAYS_COMPILE": "0",
-}
-if LLVM_INSTALL_DIR:
-    REQUIRED_ENV.update({
-        "LLVM_INSTALL_DIR": str(LLVM_INSTALL_DIR),
-        "LLVM_BINARY_DIR": f"{LLVM_INSTALL_DIR}/bin",
-        "LLVM_SYSPATH": str(LLVM_INSTALL_DIR),
-    })
-if TRITON_SRC:
-    REQUIRED_ENV["TRITON_SHARED_OPT_PATH"] = str(TRITON_SHARED_OPT)
-
-
-def _require_toolchain() -> None:
-    """编译类入口 fail-fast：工具链目录缺失时一次性列出并退出。"""
-    missing = []
-    if not (CONDA_ENV / "lib").is_dir():
-        missing.append(
-            "SGLANG_KUNPENG_CONDA_ENV: conda env（需含 lib/，用于 LD_LIBRARY_PATH "
-            "引导；未设置时按当前 sys.prefix 解析，须在目标 env 内运行）")
-    if LLVM_INSTALL_DIR is None or not LLVM_INSTALL_DIR.is_dir():
-        missing.append(
-            "SGLANG_KUNPENG_LLVM_DIR: llvm-project install 目录"
-            "（需含 bin/clang++ 与 include/，用于链接产物 .so）")
-    if TRITON_SRC is None or not TRITON_SRC.is_dir():
-        missing.append(
-            "SGLANG_KUNPENG_TRITON_CPU_HOME: triton-cpu 源码树"
-            "（需含 python/ 与 triton-shared 后端；TRITON_SHARED_INC/OPT 随其派生）")
-    if missing:
-        raise SystemExit(
-            "缺少编译工具链（env 未设置或目录不存在）:\n  - "
-            + "\n  - ".join(missing)
-            + "\n用法: 在目标 conda env 内运行，并 export SGLANG_KUNPENG_CONDA_ENV / "
-              "SGLANG_KUNPENG_LLVM_DIR / SGLANG_KUNPENG_TRITON_CPU_HOME")
-
-
-def _ensure_env() -> None:
-    need = False
-    for key, val in REQUIRED_ENV.items():
-        cur = os.environ.get(key, "")
-        if key == "LD_LIBRARY_PATH":
-            # conda lib 必须排在最前（libstdc++/libicu 版本需求）
-            if not cur.startswith(f"{CONDA_ENV}/lib:"):
-                need = True
-        elif cur != val:
-            need = True
-    if need:
-        env = dict(os.environ)
-        env.update(REQUIRED_ENV)
-        env["GEMS_REPLAY_ENV_BOOTSTRAPPED"] = "1"
-        os.execve(sys.executable, [sys.executable] + sys.argv, env)
-
-
-if os.environ.get("GEMS_REPLAY_ENV_BOOTSTRAPPED") != "1":
-    _ensure_env()
 
 WORKSPACE = Path(__file__).resolve().parents[3]
 DEFAULT_OUT_DIR = (
@@ -1988,7 +2308,7 @@ def resolve_targets(args) -> list[dict]:
     """
     if not args.targets_json:
         return [
-            {"node": "tensor_unary", "kind": 5,
+            {"node": "tensor_unary", "op_key": "tensor_unary:silu", "kind": 5,
              "name": spec["name"], "shape": spec["shape"],
              "strides": contiguous_strides(spec["shape"]),
              "dtype": spec["dtype"]}
