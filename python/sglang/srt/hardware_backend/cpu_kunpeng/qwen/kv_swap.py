@@ -209,7 +209,10 @@ class QwenKVSwap:
             and (server_args.max_running_requests == 1 or (
                 os.environ.get("SGLANG_KUNPENG_QWEN_DRAFT_RESIDENCY_V2", "0") == "1"
                 and server_args.max_running_requests <= 32
-                and server_args.disable_radix_cache
+                # Single-node radix caching is fine: running requests lock their
+                # prefix pages, and slot generations plus before_pool_write()
+                # invalidate the residency. PD decode with radix stays excluded
+                # through the unsupported list below.
             ))
             and server_args.speculative_eagle_topk == 1
             and server_args.disable_overlap_schedule
