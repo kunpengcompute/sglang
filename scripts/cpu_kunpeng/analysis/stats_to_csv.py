@@ -190,7 +190,7 @@ def to_csv(
     # non-contiguous segments (e.g. DECODE and DRAFT_EXTEND alternate); the
     # old per-segment implementation keyed op_stats/op_order by (mode, bs),
     # so later segments silently overwrote earlier ones with the same key.
-    # merge_stats also drops each group's first (warmup) run.
+    # merge_stats also drops each graph's first (warmup) run.
     group_order, groups = load_stage_file(input_path, split_shapes)
     filter_log = []
     results = merge_stats(
@@ -263,6 +263,20 @@ def load_stage_file(path, split_shapes=False):
                 cur_run.append((norm(obj["name"]), obj["dur_ns"] / 1000.0))
     close_run()
     return group_order, groups
+
+
+def _run_graph_signature(run):
+    """Op-name sequence identifying the captured graph a run came from.
+
+    ``(forward_mode, batch_size)`` does not identify a graph.  With MTP the
+    target prefill and the attached draft prefill-extend are both ordinary
+    ``EXTEND`` batches with the same batch size, but they are different
+    captured graphs (the draft has one full-attention layer; the target has
+    the GDN layers and ``qwen_gdn_prefill``).  Warmup must be dropped per
+    graph, otherwise the first target prefill can be discarded as the
+    draft prefill-extend's warmup run.
+    """
+    return tuple(name for name, _ in run)
 
 
 def _run_totals(stage_runs):
@@ -499,7 +513,9 @@ def merge_stats(
 
     stages: list of (group_order, groups) in stage (pp) order. Runs of the
     same (mode, bs) group are paired by appearance order across stages;
-    the first run of each stage per group is warmup and dropped.
+    the first run of each captured graph per stage is warmup and dropped.
+    A (mode, bs) group can hold several graphs (e.g. MTP target prefill and
+    draft prefill-extend are both EXTEND with the same batch size).
 
     filter_enabled: master switch. When False nothing is dropped (groups
     report "off"); when True each group filters with the adaptive MAD rule
@@ -536,8 +552,26 @@ def merge_stats(
     results = []
     last_disp_bs = None
     for key in key_order:
-        # Drop the first (warmup) run of each stage in this group.
-        trimmed = [runs[1:] if len(runs) > 1 else runs for runs in key_stages[key]]
+        # Drop the first (warmup) run of each graph in this group per stage.
+        # A single group can contain several captured graphs (e.g. MTP's
+        # target prefill and draft prefill-extend are both EXTEND/bs1); a
+        # run that is the only occurrence of its graph is real data, not
+        # another graph's warmup.
+        trimmed = []
+        for runs in key_stages[key]:
+            sigs = [_run_graph_signature(run) for run in runs]
+            counts = {}
+            for sig in sigs:
+                counts[sig] = counts.get(sig, 0) + 1
+            seen = set()
+            kept = []
+            for run, sig in zip(runs, sigs):
+                if sig not in seen:
+                    seen.add(sig)
+                    if counts[sig] > 1:
+                        continue
+                kept.append(run)
+            trimmed.append(kept)
         n_runs = max((len(runs) for runs in trimmed), default=0)
         ratio = _resolve_filter(
             key, filter_enabled, run_outlier_ratio, run_filters
