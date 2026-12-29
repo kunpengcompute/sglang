@@ -1,40 +1,23 @@
 """TileLang (kunpeng_pto) implementation of ``qwen_gdn_prefill``.
 
-Experimental replacement for the C++ SVE segmented prefill kernel behind
-``SGLANG_KUNPENG_GDN_PREFILL_TILELANG=1``. The kernel is copied from
-``3rdparty/cpp_op_bench/kernels/gdn_prefill/tilelang_impl.py`` (single-kernel
-form): the token-sequential recurrence is independent across
-``(sequence, v_head, value-column slab)``, so one launch does the whole op. A
-task IS one ``column_grain`` column slab (the same 32-column split the C++
-kernel uses) and walks its segment's tokens serially inside the task -- no
-workspace, no prep/scan/cvt staging.
+FLA chunked delta rule (one launch, three phases) behind
+``SGLANG_KUNPENG_GDN_PREFILL_TILELANG=1``.  The kernel is copied from
+``3rdparty/cpp_op_bench/kernels/gdn_prefill/tilelang_impl.py`` and adapted to
+the sglang graph ABI: it takes the raw gate ``G`` (expanded inside the local
+phase), maps padded rows back to live rows through ``TOKMAP``, and keeps the
+FLA workspaces as graph outputs so the common prefill graph plans them.
 
-Per task: state slab load -> per token { q/k RMS via BFDOT (scales folded to
-the use sites), mem read, delta, state update, output projection } -> state
-write-back (in-place, matching the C++ kernel contract).
+One launch owns all tasks.  Its local phase is striped over
+``q_heads * maxblk`` chunk/head units; the global phase is striped over
+``(sequence, v_head, grain slab)`` tasks and walks each sequence's C=32
+chunks; the final phase converts the fp32 output tile to bf16.  Because the
+two blocking barriers require every task to be resident, this path is only
+selected when the launch's task count fits the KuPL worker pool; larger
+batches fall back to the native C++ path.
 
-The kernel is compiled per concrete shape, because tilelang bakes every tensor
-shape into the generated code. Its ``extern "C" void call(uint8_t* ...)`` entry
-is registered into ``common_ops`` by shape so ``qwen_gdn_prefill_tilelang`` can
-be replayed by the common graph through
-``qwen_graph_gdn_prefill_tilelang_dispatch``
-(``sgl-kernel/csrc/cpu/cpu_kunpeng/qwen/qwen_tilelang_gdn_prefill.cpp``).
-
-``qsl`` (``query_start_loc``) is live at both entries: the kernel walks
-``[qsl[seq], qsl[seq + 1])``, so bucket-padded rows are never touched and the
-padding tail of the output is zeroed by the Python eager wrapper here and by
-the C++ replay dispatch, which recomputes the live boundary from ``qsl`` on
-every execution (a Python-side slice would freeze the capture batch's boundary
-into the graph).
-
-Startup precompilation (``SGLANG_KUNPENG_TL_OP_PRECOMPILE=1``) builds the
-deployment's ``(tokens, seqs)`` set ahead of the first request.  With EXTEND
-power-of-two padding (the deployment default) every live row count is rounded
-to a bucket, so the buckets are exactly the reachable compile shapes;
-``precompile_gdn_prefill`` enumerates them (capped by ``max_running_requests``)
-and compiles/registers every kernel.  PP is deliberately not adapted: a PP
-launch raises ``NotImplementedError`` instead of silently leaving the first
-request to compile.
+The kernel's ``qsl``/``TOKMAP`` are live at graph replay: the C++ dispatch
+re-packs the C=32 layout and recomputes the output tail from the replayed
+``qsl`` on every execution, rather than freezing a capture-time boundary.
 """
 
 # NOTE: no `from __future__ import annotations` in this file (tilelang reads
@@ -59,7 +42,32 @@ import tilelang.language as T
 _PASS_CONFIGS = {
     tilelang.PassConfigKey.TL_ASCEND_AUTO_SYNC: False,
     tilelang.PassConfigKey.TL_ASCEND_MEMORY_PLANNING: False,
+    # tile_mapping takes its TileMat stride from the buffer's logic shape.
+    # AscendStorageRewrite's default free-list reuse can merge task-local
+    # buffers across phases and leave tile_mapping with a host buffer whose
+    # last dim (hence stride) is wrong, which makes the matmuls write past
+    # their local allocations (heap corruption).  The pass does not read
+    # TL_DISABLE_STORAGE_REWRITE; setting tir.merge_static_smem disables its
+    # reuse path (enable_reuse=false).
+    tilelang.PassConfigKey.TIR_MERGE_STATIC_SMEM: True,
 }
+
+# FLA chunk size (BT); per-sequence padded blocks are C tokens wide.
+_C = 32
+
+def _padded_capacity(rows, sequences) -> int:
+    """Compile-time upper bound on the per-sequence C-aligned token rows."""
+    return ((int(rows) + (_C - 1) * int(sequences) + _C - 1) // _C) * _C
+
+
+def grain_for(value_dim) -> int:
+    """Value-column slab width the FLA kernel uses (16 if possible, else 32)."""
+    value_dim = int(value_dim)
+    if value_dim % 16 == 0:
+        return 16
+    if value_dim % 32 == 0:
+        return 32
+    return 0
 
 _bridge = None
 _register_call = None
@@ -80,12 +88,15 @@ def enabled() -> bool:
     return os.environ.get("SGLANG_KUNPENG_GDN_PREFILL_TILELANG", "0") == "1"
 
 
-def _gdn_prefill_kernel(tokens, seqs, q_heads, v_heads, key_dim, value_dim,
-                        grain):
+def _gdn_prefill_kernel(tokens, rows, seqs, q_heads, v_heads, key_dim,
+                        value_dim, grain):
+    C = _C
     group = v_heads // q_heads
     query_scale = 1.0 / math.sqrt(key_dim)
-    ncol = value_dim // grain
-    num_tasks = seqs * v_heads * ncol
+    num_blocks = value_dim // grain
+    num_tasks = seqs * v_heads * num_blocks
+    maxblk = tokens // C
+    num_prep = q_heads * maxblk
 
     @T.prim_func
     def main(
@@ -94,122 +105,249 @@ def _gdn_prefill_kernel(tokens, seqs, q_heads, v_heads, key_dim, value_dim,
         V: T.Tensor((tokens, v_heads, value_dim), 'bfloat16'),
         G: T.Tensor((tokens, v_heads), 'float'),
         Beta: T.Tensor((tokens, v_heads), 'float'),
+        KcT: T.Tensor((maxblk, q_heads, key_dim, C), 'float'),
+        QcT: T.Tensor((maxblk, q_heads, key_dim, C), 'float'),
+        TINV: T.Tensor((maxblk, v_heads, C, C), 'float'),
+        W: T.Tensor((maxblk, v_heads, C, C), 'float'),
+        NBEG: T.Tensor((maxblk, v_heads, C), 'float'),
+        ES: T.Tensor((maxblk, v_heads, C), 'float'),
+        LAM: T.Tensor((maxblk, v_heads, C), 'float'),
+        DBLK: T.Tensor((maxblk, v_heads), 'float'),
+        BV: T.Tensor((tokens, v_heads, value_dim), 'float'),
         State: T.Tensor((seqs, v_heads, key_dim, value_dim), 'float'),
-        CuS: T.Tensor((seqs + 1,), 'int32'),
-        O: T.Tensor((tokens, v_heads, value_dim), 'bfloat16'),
+        QSL: T.Tensor((seqs + 1,), 'int32'),
+        # OF is flattened across heads: T.tile_mapping takes its row stride
+        # from the buffer's last dim, so a [tokens, v_heads, value_dim]
+        # view with a fixed head would stride by value_dim instead of
+        # v_heads*value_dim whenever v_heads > 1.
+        OF: T.Tensor((tokens, v_heads * value_dim), 'float'),
+        TOKMAP: T.Tensor((tokens,), 'int32'),
+        O: T.Tensor((rows, v_heads, value_dim), 'bfloat16'),
+        Sync: T.Tensor((2 + num_tasks,), 'int32'),
     ):
         with T.Kernel(num_tasks, is_cpu=True) as tid:
-            seq = tid // (v_heads * ncol)
-            rem = tid % (v_heads * ncol)
-            vh = rem // ncol
-            c = rem % ncol
-            kh = vh // group
-            col = c * grain
+            seq = tid // (v_heads * num_blocks)
+            h = (tid // num_blocks) % v_heads
+            cb = tid % num_blocks
+            qh = h // group
+            v0 = cb * grain
 
+            KK = T.alloc_buffer([C, C], dtype='float', scope='shared')
+            QK = T.alloc_buffer([C, C], dtype='float', scope='shared')
+            R = T.alloc_buffer([C, C], dtype='float', scope='shared')
+            Ab = T.alloc_buffer([C, C], dtype='float', scope='shared')
+            Khb = T.alloc_buffer([C, key_dim], dtype='float', scope='shared')
+            Qhb = T.alloc_buffer([C, key_dim], dtype='float', scope='shared')
+            Dbh = T.alloc_buffer([group, C], dtype='float', scope='shared')
+            ESacc = T.alloc_buffer([1], dtype='float', scope='shared')
             S = T.alloc_buffer([key_dim, grain], dtype='float',
                                scope='shared')
-            Qb = T.alloc_buffer([key_dim], dtype='bfloat16', scope='shared')
-            Kb = T.alloc_buffer([key_dim], dtype='bfloat16', scope='shared')
-            Db = T.alloc_buffer([grain], dtype='float', scope='shared')
+            KS = T.alloc_buffer([C, grain], dtype='float', scope='shared')
+            Db = T.alloc_buffer([C, grain], dtype='float', scope='shared')
 
-            begin = CuS[seq].astype('int32')
-            stop = CuS[seq + 1].astype('int32')
+            # ---- Phase L: local (striped prep) ----
+            prep_cnt = (num_prep + num_tasks - 1) // num_tasks
+            for p in T.serial(prep_cnt):
+                unit = tid + p * num_tasks
+                if unit < num_prep:
+                    pqh = unit // maxblk
+                    pblk = unit % maxblk
+                    pbase = pblk * C
 
-            # ---- slab of the persistent state (read at task start) ----
+                    # norms staged to contiguous (C, key) rows
+                    for pt in T.serial(C):
+                        ptoken = pbase + pt
+                        k_raw = T.sve.load(K[ptoken, pqh, 0], key_dim,
+                                           dtype='bfloat16')
+                        ssq_k = T.sve.dot(k_raw, k_raw)
+                        k_s = 1.0 / T.sqrt(ssq_k + 1e-6)
+                        k_v = T.sve.convert(k_raw, 'float')
+                        T.sve.mul(k_v, k_s)
+                        T.sve.store(k_v, Khb[pt, 0])
+
+                        q_raw = T.sve.load(Q[ptoken, pqh, 0], key_dim,
+                                           dtype='bfloat16')
+                        ssq_q = T.sve.dot(q_raw, q_raw)
+                        q_s = query_scale / T.sqrt(ssq_q + 1e-6)
+                        q_v = T.sve.convert(q_raw, 'float')
+                        T.sve.mul(q_v, q_s)
+                        T.sve.store(q_v, Qhb[pt, 0])
+
+                        for phi in T.serial(group):
+                            pvh = pqh * group + phi
+                            Dbh[phi, pt] = T.exp(G[ptoken, pvh])
+                            beta_val = Beta[ptoken, pvh]
+                            v_raw = T.sve.load(V[ptoken, pvh, 0], value_dim,
+                                               dtype='bfloat16')
+                            v_v = T.sve.convert(v_raw, 'float')
+                            T.sve.mul(v_v, beta_val)
+                            T.sve.store(v_v, BV[ptoken, pvh, 0])
+
+                    # per-chunk transposed blocks (key_dim x C, contiguous)
+                    for pd in T.serial(key_dim):
+                        for pt2 in T.serial(C):
+                            KcT[pblk, pqh, pd, pt2] = Khb[pt2, pd]
+                            QcT[pblk, pqh, pd, pt2] = Qhb[pt2, pd]
+
+                    # KK = k. k^T and QK = q. k^T as matmuls
+                    tile_kct = T.tile_mapping(KcT[pblk, pqh, 0, 0],
+                                              key_dim, C)
+                    tile_qct = T.tile_mapping(QcT[pblk, pqh, 0, 0],
+                                              key_dim, C)
+                    tile_kk = T.tile_mapping(KK[0, 0], C, C)
+                    tile_qk = T.tile_mapping(QK[0, 0], C, C)
+                    T.matmul(True, False, tile_kct, tile_kct, tile_kk,
+                             init=True)
+                    T.matmul(True, False, tile_qct, tile_kct, tile_qk,
+                             init=True)
+
+                    # per head: R, LAM, ES, DBLK, NBEG, A/W fills, T
+                    for phi in T.serial(group):
+                        pvh = pqh * group + phi
+                        R[0, 0] = 1.0
+                        for pt in T.serial(C - 1):
+                            rrow = T.sve.load(R[pt, 0], C, dtype='float')
+                            T.sve.mul(rrow, Dbh[phi, pt + 1])
+                            T.sve.store(rrow, R[pt + 1, 0])
+                            R[pt + 1, pt + 1] = 1.0
+                        lrow = T.sve.load(R[C - 1, 0], C, dtype='float')
+                        T.sve.store(lrow, LAM[pblk, pvh, 0])
+                        ESacc[0] = 1.0
+                        for pt in T.serial(C):
+                            ESacc[0] = ESacc[0] * Dbh[phi, pt]
+                            ES[pblk, pvh, pt] = ESacc[0]
+                            NBEG[pblk, pvh, pt] = (
+                                0.0 - Beta[pbase + pt, pvh] * ESacc[0])
+                        DBLK[pblk, pvh] = ESacc[0]
+                        for pt in T.serial(C):
+                            bt = Beta[pbase + pt, pvh]
+                            for ps in T.serial(pt + 1):
+                                Ab[pt, ps] = 0.0 - bt * R[pt, ps] * KK[pt, ps]
+                                W[pblk, pvh, pt, ps] = R[pt, ps] * QK[pt, ps]
+                            for pz in T.serial(C - 1 - pt):
+                                W[pblk, pvh, pt, pt + 1 + pz] = 0.0
+
+                        # T = (I - A)^-1 via row recurrence
+                        TINV[pblk, pvh, 0, 0] = 1.0
+                        for pz in T.serial(C - 1):
+                            TINV[pblk, pvh, 0, 1 + pz] = 0.0
+                        for pt in T.serial(C - 1):
+                            ta0 = T.sve.load(BV[pbase + pt, 0, 0], 16,
+                                             dtype='float')
+                            T.sve.mul(ta0, 0.0)
+                            ta1 = T.sve.load(BV[pbase + pt, 0, 0], 16,
+                                             dtype='float')
+                            T.sve.mul(ta1, 0.0)
+                            for pm in T.serial(pt + 1):
+                                tv0 = T.sve.load(TINV[pblk, pvh, pm, 0], 16,
+                                                 dtype='float')
+                                T.sve.mul(tv0, Ab[pt + 1, pm])
+                                T.sve.add(ta0, tv0)
+                                tv1 = T.sve.load(TINV[pblk, pvh, pm, 16], 16,
+                                                 dtype='float')
+                                T.sve.mul(tv1, Ab[pt + 1, pm])
+                                T.sve.add(ta1, tv1)
+                            T.sve.store(ta0, TINV[pblk, pvh, pt + 1, 0])
+                            T.sve.store(ta1, TINV[pblk, pvh, pt + 1, 16])
+                            TINV[pblk, pvh, pt + 1, pt + 1] = 1.0
+                            for pz in T.serial(C - 2 - pt):
+                                TINV[pblk, pvh, pt + 1, pt + 2 + pz] = 0.0
+
+            # ---- barrier 1: local results visible to all tasks ----
+            T.sve.barrier_wait(Sync[0], num_tasks)
+
+            # ---- Phase G: global + output (sequential, five matmuls) ----
+            begin = QSL[seq].astype('int32')
+            end = QSL[seq + 1].astype('int32')
+            nblk = (end - begin + C - 1) // C  # ceil: tail is zero-padded
+
             for i in T.serial(key_dim):
-                srow = T.sve.load(State[seq, vh, i, col], grain,
+                srow = T.sve.load(State[seq, h, i, v0], grain,
                                   dtype='float')
                 T.sve.store(srow, S[i, 0])
 
-            for t in T.serial(stop - begin):
-                token = begin + t
+            for blk in T.serial(nblk):
+                base = begin + blk * C
+                gblk = begin // C + blk
+                dblk = DBLK[gblk, h]
 
-                # ---- q/k RMS via BFDOT; scales fold to the use sites ----
-                q_raw = T.sve.load(Q[token, kh, 0], key_dim,
-                                   dtype='bfloat16')
-                T.sve.store(q_raw, Qb[0])
-                q_sq = T.sve.dot(q_raw, q_raw)
-                q_s = query_scale / T.sqrt(q_sq + 1e-6)
+                # ---- kS = K @ S (state readout GEMM) ----
+                tile_kct = T.tile_mapping(KcT[gblk, qh, 0, 0], key_dim, C)
+                tile_s = T.tile_mapping(S[0, 0], key_dim, grain)
+                tile_ks = T.tile_mapping(KS[0, 0], C, grain)
+                T.matmul(True, False, tile_kct, tile_s, tile_ks, init=True)
 
-                k_raw = T.sve.load(K[token, kh, 0], key_dim,
-                                   dtype='bfloat16')
-                T.sve.store(k_raw, Kb[0])
-                k_sq = T.sve.dot(k_raw, k_raw)
-                k_s = 1.0 / T.sqrt(k_sq + 1e-6)
+                # ---- b = BV + NBEG * kS ----
+                for bj in T.serial(C):
+                    bvv = T.sve.load(BV[base + bj, h, v0], grain,
+                                     dtype='float')
+                    ksv = T.sve.load(KS[bj, 0], grain, dtype='float')
+                    T.sve.mul(ksv, NBEG[gblk, h, bj])
+                    T.sve.add(bvv, ksv)
+                    T.sve.store(bvv, Db[bj, 0])
 
-                decay = T.exp(G[token, vh])
-                beta = Beta[token, vh]
-                s_d = beta * k_s
+                # ---- u = T @ b (the substitution as a matmul) ----
+                tile_tinv = T.tile_mapping(TINV[gblk, h, 0, 0], C, C)
+                tile_db = T.tile_mapping(Db[0, 0], C, grain)
+                T.matmul(False, False, tile_tinv, tile_db, tile_ks,
+                         init=True)
 
-                # ---- mem = (sum_i k[i] * S[i,:]) * (decay * k_s),
-                #      two accumulators halve the add chain ----
-                m0 = T.sve.load(S[0, 0], grain, dtype='float')
-                T.sve.mul(m0, 0.0)
-                m1 = T.sve.load(S[0, 0], grain, dtype='float')
-                T.sve.mul(m1, 0.0)
-                for i in T.serial(key_dim // 2):
-                    r0 = T.sve.load(S[2 * i, 0], grain, dtype='float')
-                    T.sve.mul(r0, Kb[2 * i] * 1.0)
-                    T.sve.add(m0, r0)
-                    r1 = T.sve.load(S[2 * i + 1, 0], grain, dtype='float')
-                    T.sve.mul(r1, Kb[2 * i + 1] * 1.0)
-                    T.sve.add(m1, r1)
-                T.sve.add(m0, m1)
-                T.sve.mul(m0, decay * k_s)
-                T.sve.store(m0, Db[0])
+                # ---- E1: OF = Q @ S_in ----
+                tile_qct = T.tile_mapping(QcT[gblk, qh, 0, 0], key_dim, C)
+                tile_of = T.tile_mapping(OF[base, h * value_dim + v0], C, grain)
+                T.matmul(True, False, tile_qct, tile_s, tile_of, init=True)
 
-                # ---- delta = (v - mem) * (beta * k_s): bf16 fma form ----
-                v_raw = T.sve.load(V[token, vh, col], grain,
-                                   dtype='bfloat16')
-                zv = T.sve.load(Db[0], grain, dtype='float')
-                T.sve.mul(zv, 0.0)
-                T.sve.fma(v_raw, zv, s_d)
-                dvec = T.sve.load(Db[0], grain, dtype='float')
-                T.sve.mul(dvec, -s_d)
-                T.sve.add(dvec, zv)
-                T.sve.store(dvec, Db[0])
+                # ---- E2a: OF *= ES (row-wise decay) ----
+                for r in T.serial(C):
+                    osv = T.sve.load(OF[base + r, h * value_dim + v0], grain,
+                                     dtype='float')
+                    T.sve.mul(osv, ES[gblk, h, r])
+                    T.sve.store(osv, OF[base + r, h * value_dim + v0])
 
-                # ---- S = S * decay + k (outer) delta, two rows/iter ----
-                for i in T.serial(key_dim // 2):
-                    r0 = T.sve.load(S[2 * i, 0], grain, dtype='float')
-                    T.sve.mul(r0, decay)
-                    d0 = T.sve.load(Db[0], grain, dtype='float')
-                    T.sve.mul(d0, Kb[2 * i] * 1.0)
-                    T.sve.add(r0, d0)
-                    T.sve.store(r0, S[2 * i, 0])
-                    r1 = T.sve.load(S[2 * i + 1, 0], grain, dtype='float')
-                    T.sve.mul(r1, decay)
-                    d1 = T.sve.load(Db[0], grain, dtype='float')
-                    T.sve.mul(d1, Kb[2 * i + 1] * 1.0)
-                    T.sve.add(r1, d1)
-                    T.sve.store(r1, S[2 * i + 1, 0])
+                # ---- E2b: OF += W @ u ----
+                tile_w = T.tile_mapping(W[gblk, h, 0, 0], C, C)
+                tile_u = T.tile_mapping(KS[0, 0], C, grain)
+                T.matmul(False, False, tile_w, tile_u, tile_of, init=False)
 
-                # ---- out = (sum_i q[i] * S_new[i,:]) * q_s ----
-                o0 = T.sve.load(Db[0], grain, dtype='float')
-                T.sve.mul(o0, 0.0)
-                o1 = T.sve.load(Db[0], grain, dtype='float')
-                T.sve.mul(o1, 0.0)
-                for i in T.serial(key_dim // 2):
-                    r0 = T.sve.load(S[2 * i, 0], grain, dtype='float')
-                    T.sve.mul(r0, Qb[2 * i] * 1.0)
-                    T.sve.add(o0, r0)
-                    r1 = T.sve.load(S[2 * i + 1, 0], grain, dtype='float')
-                    T.sve.mul(r1, Qb[2 * i + 1] * 1.0)
-                    T.sve.add(o1, r1)
-                T.sve.add(o0, o1)
-                T.sve.mul(o0, q_s)
-                o16 = T.sve.convert(o0, 'bfloat16')
-                T.sve.store(o16, O[token, vh, col])
+                # ---- Lu = LAM * u (b buffer reused) ----
+                for r in T.serial(C):
+                    usv = T.sve.load(KS[r, 0], grain, dtype='float')
+                    T.sve.mul(usv, LAM[gblk, h, r])
+                    T.sve.store(usv, Db[r, 0])
 
-            # ---- write the final slab back (in-place state contract) ----
+                # ---- D: S = DBLK * S + K^T (LAM*u) ----
+                for i in T.serial(key_dim):
+                    srow = T.sve.load(S[i, 0], grain, dtype='float')
+                    T.sve.mul(srow, dblk)
+                    T.sve.store(srow, S[i, 0])
+                tile_lu = T.tile_mapping(Db[0, 0], C, grain)
+                T.matmul(False, False, tile_kct, tile_lu, tile_s, init=False)
+
             for i in T.serial(key_dim):
                 srow = T.sve.load(S[i, 0], grain, dtype='float')
-                T.sve.store(srow, State[seq, vh, i, col])
+                T.sve.store(srow, State[seq, h, i, v0])
+
+            # ---- barrier 2: OF complete before the bf16 conversion ----
+            T.sve.barrier_wait(Sync[0], num_tasks)
+
+            # ---- Phase V: striped fp32 -> bf16 (padded row -> live row) ----
+            cvt_cnt = (tokens + num_tasks - 1) // num_tasks
+            for p2 in T.serial(cvt_cnt):
+                vtok = tid + p2 * num_tasks
+                if vtok < tokens:
+                    tok = TOKMAP[vtok]
+                    if tok >= 0:
+                        for vhh in T.serial(v_heads):
+                            o_v = T.sve.load(
+                                OF[vtok, vhh * value_dim], value_dim,
+                                dtype='float')
+                            o16 = T.sve.convert(o_v, 'bfloat16')
+                            T.sve.store(o16, O[tok, vhh, 0])
 
     return main
 
 
-def _disk_cache_has_entry(prim):
+def _disk_cache_has_entry(prim, out_idx):
     """Whether the disk cache already holds this PrimFunc's built kernel."""
     try:
         from tilelang.cache.kernel_cache import (
@@ -226,7 +364,7 @@ def _disk_cache_has_entry(prim):
         cache = KernelCache()
         key = cache._generate_key(
             func=prim,
-            out_idx=[7],
+            out_idx=[out_idx],
             workspace_idx=None,
             execution_backend="cython",
             args=(),
@@ -270,29 +408,33 @@ def _key_compile_lock(key):
 
 
 @lru_cache(maxsize=None)
-def _compiled(tokens, seqs, q_heads, v_heads, key_dim, value_dim, grain):
-    key = (tokens, seqs, q_heads, v_heads, key_dim, value_dim, grain)
-    prim = _gdn_prefill_kernel(tokens, seqs, q_heads, v_heads, key_dim,
-                               value_dim, grain)
+def _compiled(rows, seqs, q_heads, v_heads, key_dim, value_dim, grain):
+    key = (rows, seqs, q_heads, v_heads, key_dim, value_dim, grain)
+    tokens = _padded_capacity(rows, seqs)
+    prim = _gdn_prefill_kernel(
+        tokens, rows, seqs, q_heads, v_heads, key_dim, value_dim, grain
+    )
     with _key_compile_lock(key):
-        cache_hit = _disk_cache_has_entry(prim)
+        cache_hit = _disk_cache_has_entry(prim, 18)
         t0 = time.perf_counter()
-        kernel = tilelang.compile(prim, out_idx=[7], target='pto',
+        kernel = tilelang.compile(prim, out_idx=[18], target='pto',
                                   pass_configs=_PASS_CONFIGS)
         elapsed_ms = (time.perf_counter() - t0) * 1e3
-        # Keep the ctypes handle alive next to the kernel; replay calls its raw
-        # `call` entry directly, without the cython wrapper.
+        # Keep the ctypes handle alive next to the kernel; replay calls its
+        # raw `call` entry directly, without the cython wrapper.
         lib = getattr(kernel.adapter, "lib", None)
         if lib is None:
             lib = ctypes.CDLL(kernel.adapter.lib_generator.libpath)
         if not hasattr(lib, "call"):
-            raise RuntimeError("TileLang GDN prefill library has no 'call' entry")
+            raise RuntimeError(
+                "TileLang GDN prefill library has no 'call' entry"
+            )
     if not cache_hit and not _precompiling:
         print(
             "[QwenPrefill] TL gdn_prefill tokens=%d seqs=%d hq=%d hv=%d "
-            "dk=%d dv=%d grain=%d compiled in %.0f ms"
-            % (tokens, seqs, q_heads, v_heads, key_dim, value_dim, grain,
-               elapsed_ms),
+            "dk=%d dv=%d grain=%d padded=%d compiled in %.0f ms"
+            % (rows, seqs, q_heads, v_heads, key_dim, value_dim, grain,
+               tokens, elapsed_ms),
             flush=True,
         )
     return kernel, lib, cache_hit, elapsed_ms
@@ -328,11 +470,10 @@ def supported(q, k, v, g, beta, state, qsl, grain) -> bool:
         return False
     if tuple(k.shape) != tuple(q.shape) or int(v.shape[0]) != tokens:
         return False
-    # The slab ops are whole 32-element SVE chunks, so the grain must be a
-    # multiple of 32 and divide the value width (the C++ kernel tolerates a
-    # partial last slab; this kernel does not).
+    # FLA loads float rows ``grain`` at a time: the slab is a 16- or 32-element
+    # SVE vector and must divide the value width.
     grain = int(grain)
-    if grain <= 0 or grain % 32 or value_dim % grain:
+    if grain not in (16, 32) or value_dim % grain:
         return False
     if qsl.ndim != 1 or qsl.numel() < 2 or qsl.dtype != torch.int32:
         return False
@@ -407,10 +548,52 @@ def prepare(q, k, v, g, beta, state, qsl, grain):
     return kernel, cache_hit, elapsed_ms
 
 
+def _pack_padded(q, k, v, g, beta, qsl):
+    """Build the C-aligned zero-padded inputs, ``QSLp`` and ``TOKMAP``."""
+    rows, q_heads, key_dim = (int(s) for s in q.shape)
+    v_heads, value_dim = int(v.shape[1]), int(v.shape[2])
+    sequences = int(qsl.numel()) - 1
+    tokens = _padded_capacity(rows, sequences)
+    qp = torch.zeros((tokens, q_heads, key_dim), dtype=torch.bfloat16)
+    kp = torch.zeros_like(qp)
+    vp = torch.zeros((tokens, v_heads, value_dim), dtype=torch.bfloat16)
+    gp = torch.zeros((tokens, v_heads), dtype=torch.float32)
+    betap = torch.zeros_like(gp)
+    qslp = torch.zeros((sequences + 1,), dtype=torch.int32)
+    tokmap = torch.full((tokens,), -1, dtype=torch.int32)
+
+    bounds = [int(value) for value in qsl.tolist()]
+    dst = 0
+    for seq in range(sequences):
+        lo, hi = bounds[seq], bounds[seq + 1]
+        if lo < 0 or hi < lo or hi > rows:
+            raise RuntimeError(
+                "TileLang GDN prefill invalid qsl segment: "
+                "qsl[%d]=%d qsl[%d]=%d rows=%d"
+                % (seq, lo, seq + 1, hi, rows)
+            )
+        seg = hi - lo
+        if seg:
+            qp[dst:dst + seg] = q[lo:hi]
+            kp[dst:dst + seg] = k[lo:hi]
+            vp[dst:dst + seg] = v[lo:hi]
+            gp[dst:dst + seg] = g[lo:hi]
+            betap[dst:dst + seg] = beta[lo:hi]
+            tokmap[dst:dst + seg] = torch.arange(
+                lo, hi, dtype=torch.int32
+            )
+        dst += ((seg + _C - 1) // _C) * _C
+        qslp[seq + 1] = dst
+    if dst > tokens:
+        raise RuntimeError(
+            "TileLang GDN prefill padded rows %d exceed compiled capacity %d"
+            % (dst, tokens)
+        )
+    return qp, kp, vp, gp, betap, qslp, tokmap
+
+
 def gdn_prefill(q, k, v, g, beta, state, qsl, grain):
-    """Eager entry: compile/register this shape and run the TileLang kernel."""
-    # The kernel trusts qsl; the graph replay dispatch re-checks it too. Keep
-    # the eager entry from walking outside the rows it was compiled for.
+    """Eager entry: compile/register this shape and run the FLA kernel."""
     first, live = int(qsl[0]), int(qsl[-1])
     if first != 0 or live < 0 or live > q.shape[0]:
         raise RuntimeError(
@@ -418,14 +601,29 @@ def gdn_prefill(q, k, v, g, beta, state, qsl, grain):
             "rows=%d" % (first, live, q.shape[0])
         )
     kernel, _, _ = prepare(q, k, v, g, beta, state, qsl, grain)
+    qp, kp, vp, gp, betap, qslp, tokmap = _pack_padded(q, k, v, g, beta, qsl)
+    rows, q_heads, key_dim = (int(s) for s in q.shape)
+    v_heads, value_dim = int(v.shape[1]), int(v.shape[2])
+    sequences = int(qsl.numel()) - 1
+    capacity = _padded_capacity(rows, sequences)
+    maxblk = capacity // _C
+    kct = torch.empty((maxblk, q_heads, key_dim, _C), dtype=torch.float32)
+    qct = torch.empty_like(kct)
+    tinv = torch.empty((maxblk, v_heads, _C, _C), dtype=torch.float32)
+    w = torch.empty_like(tinv)
+    nbeg = torch.empty((maxblk, v_heads, _C), dtype=torch.float32)
+    es = torch.empty_like(nbeg)
+    lam = torch.empty_like(nbeg)
+    dblk = torch.empty((maxblk, v_heads), dtype=torch.float32)
+    bv = torch.empty((capacity, v_heads, value_dim), dtype=torch.float32)
+    of = torch.empty((capacity, v_heads * value_dim), dtype=torch.float32)
+    num_tasks = sequences * v_heads * (value_dim // grain)
+    sync = torch.zeros((2 + num_tasks,), dtype=torch.int32)
     output = kernel(
-        q.contiguous(), k.contiguous(), v.contiguous(),
-        g.contiguous(), beta.contiguous(), state.contiguous(),
-        qsl.contiguous(),
+        qp, kp, vp, gp, betap,
+        kct, qct, tinv, w, nbeg, es, lam, dblk, bv,
+        state, qslp, of, tokmap, sync,
     )
-    # Only the live rows are produced; zero the bucket-padding tail so stale
-    # bytes never reach the finiteness-checked norm/quant kernels downstream.
-    # During graph replay the C++ dispatch does the same from the live qsl.
     if live < output.shape[0]:
         output[live:].zero_()
     return output
@@ -434,7 +632,33 @@ def gdn_prefill(q, k, v, g, beta, state, qsl, grain):
 def _shape(q, k, v, g, beta, state, qsl, grain):
     if not supported(q, k, v, g, beta, state, qsl, grain):
         raise ValueError("unsupported TileLang GDN prefill geometry")
-    return [(tuple(v.shape), v.dtype)]
+    rows, q_heads, key_dim = (int(s) for s in q.shape)
+    v_heads, value_dim = int(v.shape[1]), int(v.shape[2])
+    sequences = int(qsl.numel()) - 1
+    tokens = _padded_capacity(rows, sequences)
+    maxblk = tokens // _C
+    C = _C
+    # Order matches the replay dispatch: O, padded inputs, then workspaces.
+    return [
+        ((rows, v_heads, value_dim), torch.bfloat16),        # O
+        ((tokens, q_heads, key_dim), torch.bfloat16),        # Qp
+        ((tokens, q_heads, key_dim), torch.bfloat16),        # Kp
+        ((tokens, v_heads, value_dim), torch.bfloat16),      # Vp
+        ((tokens, v_heads), torch.float32),                  # Gp
+        ((tokens, v_heads), torch.float32),                  # Betap
+        ((sequences + 1,), torch.int32),                     # QSLp
+        ((tokens,), torch.int32),                            # TOKMAP
+        ((maxblk, q_heads, key_dim, C), torch.float32),      # KcT
+        ((maxblk, q_heads, key_dim, C), torch.float32),      # QcT
+        ((maxblk, v_heads, C, C), torch.float32),            # TINV
+        ((maxblk, v_heads, C, C), torch.float32),            # W
+        ((maxblk, v_heads, C), torch.float32),               # NBEG
+        ((maxblk, v_heads, C), torch.float32),               # ES
+        ((maxblk, v_heads, C), torch.float32),               # LAM
+        ((maxblk, v_heads), torch.float32),                  # DBLK
+        ((tokens, v_heads, value_dim), torch.float32),       # BV
+        ((tokens, v_heads * value_dim), torch.float32),      # OF (flat tile)
+    ]
 
 
 def register_tilelang_prefill(bridge, register_dispatch):
@@ -503,12 +727,12 @@ def _explicit_tokens(raw: str) -> list:
 
 
 def prefill_shapes(chunk: int, max_seqs: int, explicit_tokens=()) -> list:
-    """``(tokens, seqs)`` compile keys reachable with this deployment.
+    """``(rows, seqs)`` compile keys reachable with this deployment.
 
-    ``tokens`` is the padded row count (the kernel is compiled for the tensor
-    rows and walks the live interval from ``qsl``) and ``seqs`` is the EXTEND
-    batch size.  A bucket narrower than ``max_seqs`` can only carry that many
-    requests, hence the triangular prune.
+    ``rows`` is the padded tensor row count (the FLA kernel is compiled for the
+    C=32 per-sequence capacity derived from these rows and ``seqs``) and
+    ``seqs`` is the EXTEND batch size.  A bucket narrower than ``max_seqs`` can
+    only carry that many requests, hence the triangular prune.
     """
     chunk = int(chunk)
     max_seqs = max(1, int(max_seqs))
@@ -698,8 +922,8 @@ def precompile_gdn_prefill(runner) -> None:
     dk = int(state.shape[2])
     dv = int(state.shape[3])
     hq = int(gdn.num_q_heads)
-    grain = 32
-    if hq <= 0 or hv % hq or dv % grain:
+    grain = grain_for(dv)
+    if hq <= 0 or hv % hq or grain <= 0 or dv % grain:
         print(
             "[QwenPrefill] precompile skipped: unsupported geometry "
             "hq=%d hv=%d dk=%d dv=%d grain=%d" % (hq, hv, dk, dv, grain),
@@ -727,6 +951,15 @@ def precompile_gdn_prefill(runner) -> None:
                 "SGLANG_KUNPENG_GDN_PREFILL_TILELANG_PRECOMPILE_SEQS must be a "
                 "positive integer, got %r" % (raw_seqs,)
             )
+    # The single-kernel FLA path has blocking barriers: only launches whose
+    # task grid fits the KuPL worker pool are selected (the rest fall back to
+    # C++ in the backend).  Do not precompile unreachable seq counts.
+    workers = int(os.environ.get("KUPL_EXECUTOR_COUNT", "32"))
+    if os.environ.get("TL_KUPL_ASYNC_LAUNCH", "0").lower() in ("1", "true"):
+        workers -= 1
+    max_seqs = min(
+        max_seqs, max(1, workers // (hv * (dv // grain)))
+    )
     explicit = _explicit_tokens(
         os.environ.get(
             "SGLANG_KUNPENG_GDN_PREFILL_TILELANG_PRECOMPILE_TOKENS", ""

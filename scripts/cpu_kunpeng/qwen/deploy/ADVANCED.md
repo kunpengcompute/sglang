@@ -61,21 +61,24 @@ config/
 
 所有路径建议用绝对路径。源码和输出分开，运行时保留原始解释器、SDK 及模型目录。`$HOME` 和 `id -un` 在运行账号下求值。
 
-| 参数 | 核对方法和用途 |
-|---|---|
-| `QWEN4_35A3B_MODEL_PATH` | 目录内应有 `config.json`、分词器、目标与 Draft 权重、配套 chat_template.jinja 和 ModelSlim 的 quant_model_description.json。默认在 `/data-hdd/eapp/<用户名>/models/` 下 |
-| `QWEN38_27B_MODEL_PATH` | 默认位于 `$HOME/workspaces_inference/data/models/`，覆盖主模型和默认 Draft |
-| `DEPLOYMENTS_BASE` | 同一模型在此保留构建缓存，单机和 PD 的发布、实例、日志分别存放。PD 各节点须看见相同绝对路径 |
-| `SGLANG_SOURCE` | 从源码入口位置推导。运行时再指向选中版本内的 `release/app/sglang` |
-| `PYTHON` | 服务解释器。检查 `"$PYTHON" -c 'import torch; print(torch.__version__)'`，并备好当前 SGLang 的依赖 |
-| `CLIENT_PYTHON` | 部署、状态和压测脚本使用标准库。PD 控制器默认沿用此值 |
-| `BISHENG_ROOT`、`CC`、`CXX` | 包含 `bin/clang`、`bin/clang++` 的目录。`BUILD_JOBS=16` 仅控制编译并行度 |
-| `COMPILER_RUNTIME_LIB` | 通常为 `$BISHENG_ROOT/lib`，应能找到所需的 `libomp.so`。换机先核对符号链接目标 |
-| `KUTACC_PREFIX` | 同一构建的 `include/kutacc.h` 和 `lib/libkutacc.so`。Qwen4 需要 `KUTACC_FEATURE_SPARSE_QK_16X256` 及配套的 GDN SME、稀疏 PV、共享专家、HC、MoE 合并和卷积验证接口。缺失时先核对 [check_qwen4_sdk](tools/runtime_contract.py)，同步更新头文件和动态库 |
-| `KUPL_PREFIX` | 包含通信和线程库头文件及 `lib/libkupl.so`。需配合站点 SLS 和驱动环境 |
-| `TL_ROOT` | Qwen3.8 默认在验证阶段加载 `build/libtilelang_module.so`、`build/tvm/libtvm.so` 及 TVM Python 包。Qwen4 默认关闭该路径 |
-| `EXTRA_LIBRARY_PATH` | 追加站点运行库搜索路径，多项用冒号分隔。优先查清缺失的具体依赖 |
-| `PERF_TUNE` | 含 `root_proxy` 和大页、调频、驱动辅助脚本。`SGLANG_KUNPENG_NOROOT_PROXY_PATH` 由该路径派生 |
+| 参数                        | 核对方法和用途                                                                                                                                                                                           |
+|---------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `QWEN4_35A3B_MODEL_PATH`  | 目录内应有 `config.json`、分词器、目标与 Draft 权重、配套 chat_template.jinja 和 ModelSlim 的 quant_model_description.json。默认在 `/data-hdd/eapp/<用户名>/models/` 下                                                       |
+| `QWEN38_27B_MODEL_PATH`   | 默认位于 `$HOME/workspaces_inference/data/models/`，覆盖主模型和默认 Draft                                                                                                                                     |
+| `DEPLOYMENTS_BASE`        | 同一模型在此保留构建缓存，单机和 PD 的发布、实例、日志分别存放。PD 各节点须看见相同绝对路径                                                                                                                                                 |
+| `SGLANG_SOURCE`           | 从源码入口位置推导。运行时再指向选中版本内的 `release/app/sglang`                                                                                                                                                       |
+| `PYTHON`                  | 服务解释器。检查 `"$PYTHON" -c 'import torch; print(torch.__version__)'`，并备好当前 SGLang 的依赖                                                                                                                 |
+| `CLIENT_PYTHON`           | 部署、状态和压测脚本使用标准库。PD 控制器默认沿用此值                                                                                                                                                                      |
+| `BISHENG_ROOT`、`CC`、`CXX` | 包含 `bin/clang`、`bin/clang++` 的目录。`BUILD_JOBS=16` 仅控制编译并行度                                                                                                                                         |
+| `COMPILER_RUNTIME_LIB`    | 通常为 `$BISHENG_ROOT/lib`，应能找到所需的 `libomp.so`。换机先核对符号链接目标                                                                                                                                           |
+| `KUTACC_PREFIX`           | 同一构建的 `include/kutacc.h` 和 `lib/libkutacc.so`。Qwen4 需要 `KUTACC_FEATURE_SPARSE_QK_16X256` 及配套的 GDN SME、稀疏 PV、共享专家、HC、MoE 合并和卷积验证接口。缺失时先核对 [check_qwen4_sdk](tools/runtime_contract.py)，同步更新头文件和动态库 |
+| `KUPL_PREFIX`             | 包含通信和线程库头文件及 `lib/libkupl.so`。需配合站点 SLS 和驱动环境                                                                                                                                                     |
+| `TL_ROOT`                 | Qwen3.8 默认在验证阶段加载 `build/libtilelang_module.so`、`build/tvm/libtvm.so` 及 TVM Python 包。Qwen4 默认关闭该路径                                                                                                |
+| `TL_UNIGEMM_PREFIX`       | 指向unigemm包路径`<prefilx>`，要求路径符合`<prefix>/include/unigemm_920f.h + <prefix>/lib/libunigemm.so`，配置后用来提高tl算子性能，若不配置则运行Debug路径                                                                         |
+| `TL_PTO_THREADS`          | 可配置为`omp`或者`kupl`，用来指定线程后端                                                                                                                                                                        |
+| `TL_KUPL_PREFIX`          | 如果TL使用`kupl`线程后端，需要配置`TL_KUPL_PREFIX=<hpckit>/kupl/bisheng/release`进行使能                                                                                                                           |
+| `EXTRA_LIBRARY_PATH`      | 追加站点运行库搜索路径，多项用冒号分隔。优先查清缺失的具体依赖                                                                                                                                                                   |
+| `PERF_TUNE`               | 含 `root_proxy` 和大页、调频、驱动辅助脚本。`SGLANG_KUNPENG_NOROOT_PROXY_PATH` 由该路径派生                                                                                                                            |
 
 首次发布前的 `check` 检查主要路径、CMake 可用性和 Qwen4 头文件标记。它不会读遍权重分片。打包后可单独检查单机运行库。
 
@@ -125,7 +128,7 @@ bash run.sh check "$CFG"
 
 - [KuPL](https://atomgit.com/kunpengcompute/kupl) 使用 `sglang_830` 分支的 `07c66678448819faae8c06a8eaf66d32145d8926`（1.26.2.0）。毕昇环境为 HPCKit 26.0.RC1。
 - Qwen3.8 默认启用 KV-major，KuTACC 需提供 `kutacc_prefill_kv_major_workspace_bytes` 和 `kutacc_prefill_kv_major_bf16`。若仅用 Qwen3.8 配合旧版 SDK，可在模型配置中设置 `SGLANG_KUNPENG_QWEN_PREFILL_KV_MAJOR=0` 和 `KUTACC_FLASH_QUERY_ROWS=128` 后重新构建验证。Qwen4 仍需配套稀疏 QK 实现。
-- [Kunpeng TileLang](https://gitcode.com/gfdskl/tilelang-kunpeng) 使用 `sve_instruction` 分支的 `8535e4c0d1f0e38e05488a6a78937bda75455ec3`。旧版 `sve_instruction_1116` 缺少 `gdn_prefill` 需要的 `T.sve.dot` 和 `T.sve.fma`。Python 环境需含 Cython、ml_dtypes 和 tornado。
+- [Kunpeng TileLang](https://gitcode.com/gfdskl/tilelang-kunpeng) 使用 `sve_instruction` 分支的 `3f7d1f030d78df8d1fc15ae29ecf654dd316aba2`。Python 环境需含 Cython、ml_dtypes 和 tornado。需要按照上文表格中描述来配置`TL_ROOT`、`TL_UNIGEMM_PREFIX`、`TL_PTO_THREADS`和`TL_KUPL_PREFIX`完成TL使能。
 - `run.sh build` 只编译 sgl_kernel。Qwen4 默认关闭 TileLang，可跳过下面步骤。Qwen3.8 已有匹配环境也可跳过。
 
 以下示例假定已在部署目录选好 `CFG`，使用新的 `TL_ROOT` 和可登记 SDK 的专用 Python 环境。单独 `source` 默认配置脚本只定义函数，手动准备依赖时还要调用 `qwen_load_config`。离线集群先在联网环境准备含子模块的对应源码，再到获分配的计算节点加载配置，从 `mkdir` 开始编译。

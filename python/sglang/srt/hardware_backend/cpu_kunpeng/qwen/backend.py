@@ -188,10 +188,9 @@ if _TILELANG_PREFILL:
         flush=True,
     )
 
-# Granularity of the value-column slab a TileLang task owns. It must match the
-# 32-column split the C++ parallel prefill kernel uses (and the only grain the
-# prefill graph registers).
-_TILELANG_PREFILL_GRAIN = 32
+# Granularity of the value-column slab a TileLang task owns.  The FLA kernel
+# uses 16-column slabs for value_dim=128 (the standalone benchmark's grain).
+_TILELANG_PREFILL_GRAIN = 16
 
 
 def _tilelang_gdn_prefill(q, k, v, g, beta, state, qsl, grain, profile_name):
@@ -213,6 +212,15 @@ def _tilelang_gdn_prefill(q, k, v, g, beta, state, qsl, grain, profile_name):
     initialize()
     if not tlp.usable(q3, k3, v3, g2, beta2, state, qsl, grain):
         return None
+    # The FLA single kernel has blocking cross-task barriers: every task must be
+    # resident.  Keep the native C++ path for batches whose task grid exceeds
+    # the KuPL worker pool (the split-kernel version can support them).
+    num_tasks = (int(qsl.numel()) - 1) * v_heads * (value_dim // grain)
+    workers = int(os.environ.get("KUPL_EXECUTOR_COUNT", "32"))
+    if os.environ.get("TL_KUPL_ASYNC_LAUNCH", "0").lower() in ("1", "true"):
+        workers -= 1
+    if num_tasks > workers:
+        return None
     try:
         # Compiling must not leak its own torch calls into the captured graph.
         with torch._C._DisableTorchDispatch():
@@ -224,6 +232,10 @@ def _tilelang_gdn_prefill(q, k, v, g, beta, state, qsl, grain, profile_name):
     output = ops.qwen_gdn_prefill_tilelang(
         q3, k3, v3, g2, beta2, state, qsl, grain, profile_name=profile_name
     )
+    # The graph path returns O plus the FLA scratch outputs; eager calls return
+    # only O.
+    if isinstance(output, tuple):
+        output = output[0]
     return output.reshape(1, rows, v_heads, value_dim)
 
 

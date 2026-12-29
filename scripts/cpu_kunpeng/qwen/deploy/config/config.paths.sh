@@ -9,6 +9,8 @@ export BISHENG_ROOT=/work_ssd/software/HPCKit/26.0.RC1/compiler/bisheng # 包含
 export KUTACC_PREFIX="$HOME/opt/kutacc_y100" # 本次 KuTACC 的安装目录，头文件和库须配套
 export KUPL_PREFIX="$HOME/workspaces_inference/inference_work/kupl/kupl_20261125_sglang830_07c6667" # 线程与 SLS 通信
 export TL_ROOT="$HOME/opt/tilelang-kunpeng" # Qwen3.8 使用带 T.sve.dot/fma 的 sve_instruction 8535e4c0 或兼容版本
+export TL_KUPL_PREFIX="<hpckit>/kupl/bisheng/release"  # kupl线程池需要配置
+export TL_UNIGEMM_PREFIX="/path/to/unigemm"  # TL算子配套unigemm发行包路径，包含include和lib目录
 export PERF_TUNE=/work_ssd/software/performance_tune # 已授权的 root_proxy 及大页、驱动、调频脚本
 export EXTRA_LIBRARY_PATH=/usr/lib64/libibverbs # 附加动态库目录，多个目录用冒号隔开
 
