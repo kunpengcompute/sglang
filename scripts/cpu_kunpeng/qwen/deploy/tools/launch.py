@@ -174,8 +174,15 @@ def main():
             parser.error("Qwen4 prefix caching requires 4-rank index groups")
         cli.remove("--disable-radix-cache")
         context = int(cli[cli.index("--context-length") + 1])
-        cli += ["--max-mamba-cache-size", "544" if context > 270336 else "160",
-                "--mamba-checkpoint-stride-pages", "32"]
+        # The Mamba state sits in DDR for every model, so the slot count is no
+        # longer bounded by the HBW pool. 640 slots cover 2 x 128k/1k or 4 x
+        # 64k/1k distinct requests with ~20% headroom. Below ~256k context a
+        # 512-token stride keeps short shared prefixes cacheable; the 1M
+        # configuration uses the coarse stride so one request (512 checkpoints)
+        # fits in the same pool instead of needing 2048 slots.
+        long_context = context > 270336
+        cli += ["--max-mamba-cache-size", "640",
+                "--mamba-checkpoint-stride-pages", "32" if long_context else "8"]
     # Each worker inherits this same validated profile. Do not mix fence
     # layouts across ranks or carry over the Qwen4 CPU mask on a restart.
     if not qwen4:

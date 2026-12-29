@@ -28,9 +28,10 @@ Qwen3.8 的 GDN 线性注意力层不能像全注意力 KV 那样按任意前缀
 ```
 
 使用 Qwen 部署工具时，在模型配置里设置 `QWEN_PREFIX_CACHE=1`（主状态默认在 DDR），
-`run.sh start` 会去掉 `--disable-radix-cache`，并传入 `--mamba-scheduler-strategy extra_buffer`、160 个 slot 和
-32 页（2048 个 token）的 stride。共同前缀较长时这个 stride 足够；共同前缀短于 2048 个 token 时，需要像上面这样
-直接用服务参数把 stride 调小。
+`run.sh start` 会去掉 `--disable-radix-cache`，并传入 `--mamba-scheduler-strategy extra_buffer`、640 个 slot 和
+8 页（512 个 token）的 stride；`CONTEXT_LENGTH` 大于 270336 时 stride 改为 32 页，slot 数不变。
+640 个 slot 可覆盖 2 并发 128k/1k 或 4 并发 64k/1k 的互不相同请求。
+共同前缀短于 512 个 token 时，需要像上面这样直接用服务参数把 stride 调小。
 
 ```bash
 # 环境变量
