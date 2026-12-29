@@ -263,7 +263,7 @@ Qwen4 的容量按实际 token 计算，包含聊天模板、输入、思考和�
 
 #### 前缀保存间隔与预热长度分开设置
 
-[launch.py](tools/launch.py) 将 `--chunked-prefill-size` 和 `--max-prefill-tokens` 设为 4096，`--page-size` 设为 64。启用前缀树后还会传 `--mamba-checkpoint-stride-pages 32`，即每 32 × 64 = 2048 个 token 一个保存边界。当 `CONTEXT_LENGTH` 大于 270336 时，启动器将 `--max-mamba-cache-size` 设为 544（默认 1M 配置），其余情况设为 160。这些由启动器设置。修改预热列表不会改变分块大小或状态保存间隔。
+[launch.py](tools/launch.py) 将 `--chunked-prefill-size` 和 `--max-prefill-tokens` 设为 4096，`--page-size` 设为 64。启用前缀树后，启动器传 `--max-mamba-cache-size 640`，可覆盖 2 并发 128k/1k 或 4 并发 64k/1k 的互不相同请求并留约 20% 余量。`CONTEXT_LENGTH` 不大于 270336 时传 `--mamba-checkpoint-stride-pages 8`（每 512 个 token 一个保存边界），让较短的共同前缀也能命中；大于 270336 时（默认 1M 配置）传 `--mamba-checkpoint-stride-pages 32`（每 2048 个 token 一个保存边界），一条 1M 请求产生 512 个 checkpoint，仍能放进同一个状态池。Mamba 主状态默认在 DDR，slot 数量按 DDR 预算规划。这些由启动器设置。修改预热列表不会改变分块大小或状态保存间隔。
 
 [Qwen4 状态池](../../../../python/sglang/srt/hardware_backend/cpu_kunpeng/qwen4/state_pool.py) 区分活动行、历史快照和 MTP 验证快照。遇到命中率异常时，先查输入 ID 是否真的共享前缀，再查是否存在可恢复的状态边界和缓存空间。命中的 token 数可从 `/generate` 响应的 `meta_info.cached_tokens` 查看。
 
