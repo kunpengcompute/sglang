@@ -1076,6 +1076,120 @@ def gdn_prefill_multi_checkpoint(q, k, v, g, beta, state, qsl, track_states,
     return output
 
 
+def _flatten_prefill_operands(q, k, v, g, beta):
+    rows = int(q.shape[1])
+    v_heads = int(v.shape[2])
+    value_dim = int(v.shape[3])
+    q3 = q.reshape(rows, q.shape[2], q.shape[3])
+    k3 = k.reshape(rows, k.shape[2], k.shape[3])
+    v3 = v.reshape(rows, v_heads, value_dim)
+    g2 = g.reshape(rows, v_heads)
+    beta2 = beta.reshape(rows, v_heads)
+    return q3, k3, v3, g2, beta2, rows, v_heads, value_dim
+
+
+def run_graph_prefill(q, k, v, g, beta, state, qsl, profile_name=""):
+    """Graph-op entry for the normal FLA prefill; ``None`` means native C++."""
+    grain = grain_for(v.shape[3])
+    if grain <= 0:
+        return None
+    q3, k3, v3, g2, beta2, rows, v_heads, value_dim = (
+        _flatten_prefill_operands(q, k, v, g, beta)
+    )
+    if not supported(q3, k3, v3, g2, beta2, state, qsl, grain):
+        return None
+    if not usable(q3, k3, v3, g2, beta2, state, qsl, grain):
+        return None
+    if not task_grid_fits(
+        int(qsl.numel()) - 1, v_heads, value_dim, grain
+    ):
+        return None
+    try:
+        # Compiling must not leak its own torch calls into the captured graph.
+        with torch._C._DisableTorchDispatch():
+            prepare(q3, k3, v3, g2, beta2, state, qsl, grain)
+    except Exception as exc:
+        mark_failed(q3, k3, v3, g2, beta2, state, qsl, grain, exc)
+        return None
+    from sglang.srt.graph import ops
+
+    output = ops.qwen_gdn_prefill_tilelang(
+        q3, k3, v3, g2, beta2, state, qsl, grain,
+        profile_name=profile_name,
+    )
+    if isinstance(output, tuple):
+        output = output[0]
+    return output.reshape(1, rows, v_heads, value_dim)
+
+
+def _multi_checkpoint_ready(q3, k3, v3, g2, beta2, state, qsl,
+                            track_states, grain):
+    if not supported(q3, k3, v3, g2, beta2, state, qsl, grain):
+        return False
+    if track_states.shape[0] > TRACK_CAP:
+        return False
+    if not task_grid_fits(
+        int(qsl.numel()) - 1, int(v3.shape[1]), int(v3.shape[2]), grain
+    ):
+        return False
+    if not multi_track_available():
+        return False
+    if not multi_usable(q3, k3, v3, g2, beta2, state, qsl, grain):
+        return False
+    try:
+        with torch._C._DisableTorchDispatch():
+            prepare_multi_track(
+                q3, k3, v3, g2, beta2, state, qsl, grain
+            )
+    except Exception as exc:
+        mark_multi_failed(q3, k3, v3, g2, beta2, state, qsl, grain, exc)
+        return False
+    return True
+
+
+def prepare_graph_multi_checkpoint(q, k, v, g, beta, state, qsl, track_states):
+    """Prepare the tracking kernel used by the graph multi-checkpoint op."""
+    grain = grain_for(v.shape[3])
+    if grain <= 0:
+        return False
+    q3, k3, v3, g2, beta2, _, _, _ = _flatten_prefill_operands(
+        q, k, v, g, beta
+    )
+    return _multi_checkpoint_ready(
+        q3, k3, v3, g2, beta2, state, qsl, track_states, grain
+    )
+
+
+def run_eager_multi_checkpoint(
+    q, k, v, g, beta, state, qsl, track_states, track_offsets,
+    track_tokens,
+):
+    """Eager TL multi-checkpoint recurrence; ``None`` means native fallback."""
+    grain = grain_for(v.shape[3])
+    if grain <= 0:
+        return None
+    q3, k3, v3, g2, beta2, rows, v_heads, value_dim = (
+        _flatten_prefill_operands(q, k, v, g, beta)
+    )
+    if not supported(q3, k3, v3, g2, beta2, state, qsl, grain):
+        return None
+    if track_states.shape[0] > TRACK_CAP:
+        return None
+    if not tracking_supported(
+        qsl, track_states, track_offsets, track_tokens
+    ):
+        return None
+    if not _multi_checkpoint_ready(
+        q3, k3, v3, g2, beta2, state, qsl, track_states, grain
+    ):
+        return None
+    output = gdn_prefill_multi_checkpoint(
+        q3, k3, v3, g2, beta2, state, qsl,
+        track_states, track_offsets, track_tokens, grain,
+    )
+    return output.reshape(1, rows, v_heads, value_dim)
+
+
 def _pack_padded(q, k, v, g, beta, qsl):
     """Build the C-aligned zero-padded inputs, ``QSLp`` and ``TOKMAP``."""
     rows, q_heads, key_dim = (int(s) for s in q.shape)

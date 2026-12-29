@@ -10,8 +10,6 @@ from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
 from sglang.srt.hardware_backend.cpu_kunpeng.qwen.backend import (
     QwenAttention, QwenGDNKernel, cast, contiguous, conv_decode, conv_prefill, gating,
     scatter, select, native_rope_cache, gqa_swap_manager,
-    _TILELANG_PREFILL_GRAIN, _tilelang_gdn_prefill_multi_checkpoint_prepare,
-    _tilelang_gdn_prefill_multi_checkpoint_eager,
 )
 from sglang.srt.hardware_backend.cpu_kunpeng.qwen import prefill_graph
 from sglang.srt.hardware_backend.cpu_kunpeng.qwen.capabilities import get_capabilities
@@ -244,23 +242,37 @@ class KunpengGDNBackend(GDNAttnBackend):
                 cast(beta, torch.float32)
             )
             state_rows = select(state, indices)
-            if os.environ.get("SGLANG_KUNPENG_GDN_PREFILL_TILELANG") == "1":
-                if is_capturing():
-                    _tilelang_gdn_prefill_multi_checkpoint_prepare(
-                        q, k, v, g, beta, state_rows, qsl,
-                        plan.track_states, _TILELANG_PREFILL_GRAIN,
-                    )
-                else:
-                    output = _tilelang_gdn_prefill_multi_checkpoint_eager(
-                        q, k, v, g, beta, state_rows, qsl,
-                        plan.track_states, plan.offsets, plan.tokens,
-                        mixed_qkv, conv, plan.dst, plan.conv_start,
-                        _TILELANG_PREFILL_GRAIN,
-                    )
-                    if output is not None:
-                        scatter(state, indices, state_rows)
-                        scatter(state, plan.dst, plan.track_states)
-                        return output
+            # QwenGDNKernel owns TL-vs-native selection for both normal and
+            # multi-checkpoint extend; this layer supplies the plan and state.
+            kernel = self.kernel_dispatcher.extend_kernel
+            if is_capturing():
+                kernel.prepare_multi_checkpoint(
+                    q, k, v, g, beta, state_rows, qsl, plan.track_states,
+                )
+            else:
+                output = kernel.extend_multi_checkpoint(
+                    q, k, v, g, beta, state_rows, qsl, plan.track_states,
+                    plan.offsets, plan.tokens,
+                )
+                if output is not None:
+                    # Conv snapshots are graph-plan/model integration, not
+                    # part of the TileLang recurrence.
+                    width = int(conv.shape[-1])
+                    valid = plan.conv_start >= 0
+                    if bool(valid.any()):
+                        positions = (
+                            plan.conv_start[valid].to(torch.int64).unsqueeze(1)
+                            + torch.arange(
+                                width, device=plan.conv_start.device,
+                                dtype=torch.int64,
+                            )
+                        )
+                        conv[plan.dst[valid].to(torch.int64)] = (
+                            mixed_qkv[positions].transpose(1, 2)
+                        )
+                    scatter(state, indices, state_rows)
+                    scatter(state, plan.dst, plan.track_states)
+                    return output
             workspace = ops.alloc_buffer(
                 prefill_graph.multi_checkpoint_workspace_numel(
                     q.shape[1], qsl.numel() - 1
