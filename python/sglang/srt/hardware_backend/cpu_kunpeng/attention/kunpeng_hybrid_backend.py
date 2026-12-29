@@ -245,10 +245,11 @@ class KunpengGDNBackend(GDNAttnBackend):
             # QwenGDNKernel owns TL-vs-native selection for both normal and
             # multi-checkpoint extend; this layer supplies the plan and state.
             kernel = self.kernel_dispatcher.extend_kernel
+            tilelang_multi = False
             if is_capturing():
-                kernel.prepare_multi_checkpoint(
+                tilelang_multi = bool(kernel.prepare_multi_checkpoint(
                     q, k, v, g, beta, state_rows, qsl, plan.track_states,
-                )
+                ))
             else:
                 output = kernel.extend_multi_checkpoint(
                     q, k, v, g, beta, state_rows, qsl, plan.track_states,
@@ -283,13 +284,21 @@ class KunpengGDNBackend(GDNAttnBackend):
                 q, k, v, g, beta, state_rows, qsl, workspace,
                 mixed_qkv, conv, plan.dst, plan.conv_start, plan.track_states,
                 plan.offsets, plan.tokens, prefill_graph.CHECKPOINT_GRAPH_GRAIN,
+                # Keep the public graph-op name; tag the trace with the inner
+                # implementation so profiles can separate TL from native.
                 profile_name=(
-                    f"qwen_gdn_prefill_multi_checkpoint@M{q.shape[1]}"
+                    "qwen_gdn_prefill_multi_checkpoint"
+                    f"{'_tilelang' if tilelang_multi else ''}"
+                    f"@M{q.shape[1]}"
                     f"xS{qsl.numel() - 1}"
                     f"xHQ{q.shape[2]}xHV{v.shape[2]}"
                     f"xDK{q.shape[3]}xDV{v.shape[3]}"
                 ),
             )
+            # Capture returns O plus the TileLang scratch outputs; eager
+            # returns only O.  The caller needs the fresh output tensor.
+            if isinstance(output, tuple):
+                output = output[0]
             scatter(state, indices, state_rows)
             # Padding rows land in the reserved dummy slot.
             scatter(state, plan.dst, plan.track_states)
