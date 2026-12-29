@@ -239,6 +239,99 @@ def _tilelang_gdn_prefill(q, k, v, g, beta, state, qsl, grain, profile_name):
     return output.reshape(1, rows, v_heads, value_dim)
 
 
+def _tilelang_gdn_prefill_multi_checkpoint_prepare(
+    q, k, v, g, beta, state, qsl, track_states, grain
+):
+    """Prepare the tracking kernel for the graph multi-checkpoint path."""
+    from . import tilelang_gdn_prefill as tlp
+
+    rows, v_heads, value_dim = int(q.shape[1]), int(v.shape[2]), int(v.shape[3])
+    q3 = q.reshape(rows, q.shape[2], q.shape[3])
+    k3 = k.reshape(rows, q.shape[2], q.shape[3])
+    v3 = v.reshape(rows, v_heads, value_dim)
+    g2 = g.reshape(rows, v_heads)
+    beta2 = beta.reshape(rows, v_heads)
+    if not tlp.supported(q3, k3, v3, g2, beta2, state, qsl, grain):
+        return False
+    if track_states.shape[0] > tlp.TRACK_CAP:
+        return False
+    if not tlp.task_grid_fits(
+        int(qsl.numel()) - 1, v_heads, value_dim, grain
+    ):
+        return False
+    initialize()
+    if not tlp.multi_track_available():
+        return False
+    if not tlp.multi_usable(q3, k3, v3, g2, beta2, state, qsl, grain):
+        return False
+    try:
+        with torch._C._DisableTorchDispatch():
+            tlp.prepare_multi_track(q3, k3, v3, g2, beta2, state, qsl, grain)
+    except Exception as exc:
+        tlp.mark_multi_failed(
+            q3, k3, v3, g2, beta2, state, qsl, grain, exc
+        )
+        return False
+    return True
+
+
+def _tilelang_gdn_prefill_multi_checkpoint_eager(
+    q, k, v, g, beta, state, qsl, track_states, track_offsets, track_tokens,
+    mixed_qkv, conv, conv_dst, conv_start, grain,
+):
+    """Eager multi-checkpoint recurrence plus its conv snapshots via TL."""
+    from . import tilelang_gdn_prefill as tlp
+
+    rows, v_heads, value_dim = int(q.shape[1]), int(v.shape[2]), int(v.shape[3])
+    q3 = q.reshape(rows, q.shape[2], q.shape[3])
+    k3 = k.reshape(rows, q.shape[2], q.shape[3])
+    v3 = v.reshape(rows, v_heads, value_dim)
+    g2 = g.reshape(rows, v_heads)
+    beta2 = beta.reshape(rows, v_heads)
+    if not tlp.supported(q3, k3, v3, g2, beta2, state, qsl, grain):
+        return None
+    if track_states.shape[0] > tlp.TRACK_CAP:
+        return None
+    if not tlp.tracking_supported(
+        qsl, track_states, track_offsets, track_tokens
+    ):
+        return None
+    if not tlp.task_grid_fits(
+        int(qsl.numel()) - 1, v_heads, value_dim, grain
+    ):
+        return None
+    initialize()
+    if not tlp.multi_track_available():
+        return None
+    if not tlp.multi_usable(q3, k3, v3, g2, beta2, state, qsl, grain):
+        return None
+    try:
+        with torch._C._DisableTorchDispatch():
+            tlp.prepare_multi_track(q3, k3, v3, g2, beta2, state, qsl, grain)
+    except Exception as exc:
+        tlp.mark_multi_failed(
+            q3, k3, v3, g2, beta2, state, qsl, grain, exc
+        )
+        return None
+
+    # Same conv snapshot contract as the graph wrapper's C++ loop.
+    width = int(conv.shape[-1])
+    valid = conv_start >= 0
+    if bool(valid.any()):
+        positions = (
+            conv_start[valid].to(torch.int64).unsqueeze(1)
+            + torch.arange(width, device=conv_start.device, dtype=torch.int64)
+        )
+        conv[conv_dst[valid].to(torch.int64)] = (
+            mixed_qkv[positions].transpose(1, 2)
+        )
+    output = tlp.gdn_prefill_multi_checkpoint(
+        q3, k3, v3, g2, beta2, state, qsl,
+        track_states, track_offsets, track_tokens, grain,
+    )
+    return output.reshape(1, rows, v_heads, value_dim)
+
+
 class QwenGDNKernel(LinearAttnKernelBase):
     _kunpeng_validate_extend_metadata = True
     _kunpeng_accepts_postconv_base = True

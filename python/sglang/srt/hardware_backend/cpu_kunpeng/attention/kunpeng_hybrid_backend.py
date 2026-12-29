@@ -4,12 +4,14 @@ import os
 import time
 
 import torch
-from sglang.srt.graph import ops
+from sglang.srt.graph import is_capturing, ops
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import HybridLinearAttnBackend
 from sglang.srt.layers.attention.linear.gdn_backend import GDNAttnBackend
 from sglang.srt.hardware_backend.cpu_kunpeng.qwen.backend import (
     QwenAttention, QwenGDNKernel, cast, contiguous, conv_decode, conv_prefill, gating,
     scatter, select, native_rope_cache, gqa_swap_manager,
+    _TILELANG_PREFILL_GRAIN, _tilelang_gdn_prefill_multi_checkpoint_prepare,
+    _tilelang_gdn_prefill_multi_checkpoint_eager,
 )
 from sglang.srt.hardware_backend.cpu_kunpeng.qwen import prefill_graph
 from sglang.srt.hardware_backend.cpu_kunpeng.qwen.capabilities import get_capabilities
@@ -242,6 +244,23 @@ class KunpengGDNBackend(GDNAttnBackend):
                 cast(beta, torch.float32)
             )
             state_rows = select(state, indices)
+            if os.environ.get("SGLANG_KUNPENG_GDN_PREFILL_TILELANG") == "1":
+                if is_capturing():
+                    _tilelang_gdn_prefill_multi_checkpoint_prepare(
+                        q, k, v, g, beta, state_rows, qsl,
+                        plan.track_states, _TILELANG_PREFILL_GRAIN,
+                    )
+                else:
+                    output = _tilelang_gdn_prefill_multi_checkpoint_eager(
+                        q, k, v, g, beta, state_rows, qsl,
+                        plan.track_states, plan.offsets, plan.tokens,
+                        mixed_qkv, conv, plan.dst, plan.conv_start,
+                        _TILELANG_PREFILL_GRAIN,
+                    )
+                    if output is not None:
+                        scatter(state, indices, state_rows)
+                        scatter(state, plan.dst, plan.track_states)
+                        return output
             workspace = ops.alloc_buffer(
                 prefill_graph.multi_checkpoint_workspace_numel(
                     q.shape[1], qsl.numel() - 1

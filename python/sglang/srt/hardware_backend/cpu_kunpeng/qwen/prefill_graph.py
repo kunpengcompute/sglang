@@ -180,7 +180,42 @@ def register():
                 for t in (conv_dst, conv_start, track_offsets, track_tokens)
             )
         ), "GDN multi-checkpoint static tracking contract"
-        return [(tuple(v.shape), v.dtype)]
+        outputs = [(tuple(v.shape), v.dtype)]
+        if (
+            os.environ.get("SGLANG_KUNPENG_GDN_PREFILL_TILELANG", "0") == "1"
+            and q.is_contiguous()
+            and k.is_contiguous()
+            and v.is_contiguous()
+            and g.is_contiguous()
+            and beta.is_contiguous()
+            and state.is_contiguous()
+            and g.dtype == beta.dtype == state.dtype == torch.float32
+            and track_states.is_contiguous()
+            and track_offsets.is_contiguous()
+            and track_tokens.is_contiguous()
+        ):
+            from . import tilelang_gdn_prefill as tlp
+
+            grain_tl = tlp.grain_for(v.shape[3])
+            q_rows = int(q.shape[1])
+            q_heads = int(q.shape[2])
+            key_dim = int(q.shape[3])
+            v_heads = int(v.shape[2])
+            value_dim = int(v.shape[3])
+            if (
+                grain_tl > 0
+                and tlp.multi_track_available()
+                and track_states.shape[0] <= tlp.TRACK_CAP
+                and tlp.task_grid_fits(sequences, v_heads, value_dim, grain_tl)
+                and tlp.multi_shape_usable(
+                    q_rows, sequences, q_heads, v_heads, key_dim,
+                    value_dim, grain_tl,
+                )
+            ):
+                outputs += tlp.scratch_shapes(
+                    q_rows, sequences, q_heads, v_heads, key_dim, value_dim
+                )
+        return outputs
 
     register_op(
         "qwen_gdn_prefill_multi_checkpoint",
