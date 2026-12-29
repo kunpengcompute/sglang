@@ -167,7 +167,8 @@ void index_k_shard_write_locs_kunpeng(const at::Tensor &loc, int64_t group_size,
 // memory/index_k_shard_tables.cpp. Metadata-time op (outside the capture).
 std::tuple<at::Tensor, at::Tensor> index_k_shard_tables_kunpeng(const at::Tensor &block_table,
                                                                 const at::Tensor &seq_lens, int64_t group_size,
-                                                                int64_t page_size, int64_t rank);
+                                                                int64_t page_size, int64_t rank,
+                                                                int64_t max_local_pages);
 
 // DSA indexer scoring kernel (kutacc adapter, bf16): see attention/indexer.cpp.
 void paged_mqa_logits_topk_kunpeng(at::Tensor q, at::Tensor cur_kv_cache,
@@ -943,7 +944,7 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m)
     // build_block_table_kunpeng); the two outputs are graph inputs.
     m.def(
         "index_k_shard_tables_kunpeng(Tensor block_table, Tensor seq_lens, int group_size, "
-        "int page_size, int rank) -> (Tensor, Tensor)");
+        "int page_size, int rank, int max_local_pages) -> (Tensor, Tensor)");
     m.impl("index_k_shard_tables_kunpeng", index_k_shard_tables_kunpeng);
 
     // DSA indexer store-side fp8 quantization: bf16 rows [T, D] -> e4m3

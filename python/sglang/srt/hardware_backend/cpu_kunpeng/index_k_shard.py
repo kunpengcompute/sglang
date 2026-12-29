@@ -193,6 +193,18 @@ def shard_num_slots(num_slots: int, group_size: int, page_size: int) -> int:
     return ((num_pages + int(group_size) - 1) // int(group_size)) * page_size
 
 
+def shard_local_pages(pool_size: int, group_size: int, page_size: int) -> int:
+    """Pages ONE rank's shard holds (``shard_num_slots`` of the pool, in pages).
+
+    Also the provable ceiling on how many of a sequence's physical pages can
+    carry one residue ``mod N``: the pages are distinct and below the pool's
+    page count, so ``build_shard_tables`` sizes the local table as
+    ``min(block table width, this)``.
+    """
+    page_size = int(page_size)
+    return shard_num_slots(int(pool_size) + page_size, group_size, page_size) // page_size
+
+
 def assert_shard_bijection(
     num_slots: int, group_size: int, page_size: int
 ) -> Tuple[int, List[int]]:
@@ -259,6 +271,7 @@ def build_shard_tables(
     group_size: int,
     page_size: int,
     rank: int,
+    max_local_pages: int,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Local block table + global page table for the sharded index-K scan.
 
@@ -268,8 +281,9 @@ def build_shard_tables(
     ``phys % N == rank`` and keeps them at local page ``phys // N`` (see
     :func:`owner_of_slots` / :func:`local_rows_of_slots`).
 
-    Returns ``(local_block_table, pos_pages)``, both int32 ``[B, P]`` with
-    ``P = ceil(block_table.shape[1] / N)``:
+    Returns ``(local_block_table, pos_pages)``, both int32 ``[B, L]`` with
+    ``L = min(W, max_local_pages)`` (``W`` = ``block_table.shape[1]``,
+    ``max_local_pages`` = :func:`shard_local_pages` of the pool):
 
     * column ``l`` is the ``l``-th OWNED logical page in ascending global order:
       ``local_block_table[b, l]`` addresses this rank's shard pool and
@@ -279,11 +293,17 @@ def build_shard_tables(
       contribute nothing to the causal window, and the local page is 0 (never
       read).
 
-    The table width is ``ceil(W / N)``, not the global ``W``: a sequence's
-    physical pages are distinct, so at most ``ceil(pages / N)`` of them satisfy
-    ``phys % N == rank``. The 7/8 of the columns that were padding before would
-    otherwise also size the local score vector of the distributed radix
-    selection (``[T, P * page_size]`` fp32 per layer).
+    ``L`` is deliberately NOT ``ceil(W / N)``. The paged allocator hands out
+    the lowest free pages, so once the free list fragments a sequence's
+    physical pages -- distinct, but not consecutive -- can share one residue
+    class ``mod N`` ({1, 9, ..., 73} is 10 distinct pages, all rank 1's). A
+    ``ceil(W / N)`` table then overflows on that rank (the old crash "a row
+    owns 10 pages, more than the local table width 9"). The two provable
+    bounds are the block table width and the number of residue-``rank`` pages
+    in the whole pool (= the shard's local page capacity), hence the ``min``.
+    The padded tail costs only two int32 entries per column; the dense score
+    vector of the distributed radix selection (``[T, C]`` fp32 per layer) is
+    sized by the shard capacity, not by ``L``.
 
     The ordering is the contract: a strictly ascending ``pos_pages`` makes the
     local selection order (larger score first, smaller id on a tie) a
@@ -315,7 +335,10 @@ def build_shard_tables(
         raise IndexKShardError(
             f"block_table width {width} collides with the padding sentinel {_SHARD_PAD_PAGE}"
         )
-    local_width = (width + group_size - 1) // group_size
+    max_local_pages = int(max_local_pages)
+    if max_local_pages < 1:
+        raise IndexKShardError(f"max_local_pages must be positive, got {max_local_pages}")
+    local_width = min(width, max_local_pages)
     device = block_table.device
 
     # Preferred path: the kutacc op. Its contract is narrower than the numpy
@@ -341,6 +364,7 @@ def build_shard_tables(
                     group_size,
                     page_size,
                     rank,
+                    max_local_pages,
                 )
             except RuntimeError as exc:
                 raise IndexKShardError(str(exc)) from exc
@@ -380,9 +404,14 @@ def build_shard_tables(
     if nnz:
         owned_max = int(np.bincount(row, minlength=batch).max())
         if owned_max > local_width:
+            # Unreachable for a correct req_to_token: a row's pages are
+            # distinct and below the pool's page count, so at most
+            # local_width of them can carry this rank's residue.
             raise IndexKShardError(
                 f"a row owns {owned_max} pages, more than the local table "
-                f"width {local_width} (block table width {width}, N={group_size})"
+                f"width {local_width} (block table width {width}, N={group_size}, "
+                f"max_local_pages={max_local_pages}): req_to_token has duplicate "
+                "or out-of-pool pages"
             )
         if power_of_two:
             local = phys[row, col] >> (group_size.bit_length() - 1)

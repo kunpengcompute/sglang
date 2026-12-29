@@ -1514,6 +1514,8 @@ class Indexer(MultiPlatformOp):
             else:
                 _cap = int(pool.get_index_k_buffer(layer_id).shape[0])
             _local_cap = int(page_shard_pos_pages.shape[1]) * page_size
+            # Holds by construction: build_shard_tables caps the local table
+            # width at the shard's local page capacity (num_rows // page_size).
             assert _local_cap <= _cap, (
                 "the local page table is wider than the shard pool: "
                 f"{_local_cap} > {_cap} slots"
