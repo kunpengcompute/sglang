@@ -13,6 +13,8 @@
 #include <variant>
 #include <vector>
 
+#include "qwen_tilelang_gdn_prefill.h"
+
 using ScalarArg = std::variant<bool, int64_t, double, std::string>;
 void qwen_conv_w4_segments(const uint16_t *input, const float *weight, uint16_t *state,
                            const bool *initial, const int32_t *qsl, const int64_t *slots,
@@ -276,7 +278,10 @@ void gdn(std::vector<at::Tensor> &t, int64_t grain) {
 void gdn_multi_checkpoint(std::vector<at::Tensor> &t, int64_t grain) {
     // Replay hands over inputs first and the fresh output last, so the output
     // must sit at the end of the ABI rather than next to q/k/v.
-    TORCH_CHECK(t.size() == 16 && grain == 32, "GDN multi-checkpoint prefill graph ABI");
+    TORCH_CHECK((t.size() == 16 ||
+                 t.size() == 16 + QWEN_TL_GDN_PREFILL_SCRATCH_COUNT) &&
+                    grain == 32,
+                "GDN multi-checkpoint prefill graph ABI");
     for (int i : {0, 1, 2, 8, 9, 15}) check(t[i], at::kBFloat16);
     for (int i : {3, 4, 5, 7, 12}) check(t[i], at::kFloat);
     for (int i : {6, 10, 11, 13, 14}) check(t[i], at::kInt);
@@ -339,15 +344,24 @@ void gdn_multi_checkpoint(std::vector<at::Tensor> &t, int64_t grain) {
             for (int64_t j = 0; j < width; ++j)
                 snapshot[c * width + j] = src[(start+j)*channels+c];
     }
-    const auto rc = qwen36_gdn_prefill_parallel_with_multi_track_workspace(
-        reinterpret_cast<const uint16_t *>(t[0].data_ptr()),
-        reinterpret_cast<const uint16_t *>(t[1].data_ptr()),
-        reinterpret_cast<const uint16_t *>(t[2].data_ptr()), t[3].data_ptr<float>(),
-        t[4].data_ptr<float>(), t[5].data_ptr<float>(), t[6].data_ptr<int32_t>(),
-        reinterpret_cast<uint16_t *>(t[15].data_ptr()), sequences, m, hk, hv, dk, dv, grain,
-        t[12].data_ptr<float>(), t[13].data_ptr<int32_t>(), t[14].data_ptr<int32_t>(),
-        t[7].data_ptr<float>(), t[7].numel());
-    TORCH_CHECK(rc == 0, "GDN multi-checkpoint prefill graph kernel error ", rc);
+    bool tilelang_done = false;
+    if (t.size() == 16 + QWEN_TL_GDN_PREFILL_SCRATCH_COUNT) {
+        tilelang_done = qwen_tilelang_gdn_prefill_multi_track_run(
+            t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[15],
+            t[12], t[13], t[14], t.data() + 16,
+            QWEN_TL_GDN_PREFILL_SCRATCH_COUNT);
+    }
+    if (!tilelang_done) {
+        const auto rc = qwen36_gdn_prefill_parallel_with_multi_track_workspace(
+            reinterpret_cast<const uint16_t *>(t[0].data_ptr()),
+            reinterpret_cast<const uint16_t *>(t[1].data_ptr()),
+            reinterpret_cast<const uint16_t *>(t[2].data_ptr()), t[3].data_ptr<float>(),
+            t[4].data_ptr<float>(), t[5].data_ptr<float>(), t[6].data_ptr<int32_t>(),
+            reinterpret_cast<uint16_t *>(t[15].data_ptr()), sequences, m, hk, hv, dk, dv,
+            grain, t[12].data_ptr<float>(), t[13].data_ptr<int32_t>(),
+            t[14].data_ptr<int32_t>(), t[7].data_ptr<float>(), t[7].numel());
+        TORCH_CHECK(rc == 0, "GDN multi-checkpoint prefill graph kernel error ", rc);
+    }
     // Padding tail: the kernel only produces the live rows; zero the rest so
     // uninitialized pool bytes (possibly NaN/Inf) never reach the residual
     // stream and the finiteness-checked rmsnorm/quant kernels downstream.

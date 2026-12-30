@@ -188,57 +188,6 @@ if _TILELANG_PREFILL:
         flush=True,
     )
 
-# Granularity of the value-column slab a TileLang task owns.  The FLA kernel
-# uses 16-column slabs for value_dim=128 (the standalone benchmark's grain).
-_TILELANG_PREFILL_GRAIN = 16
-
-
-def _tilelang_gdn_prefill(q, k, v, g, beta, state, qsl, grain, profile_name):
-    """Run the TileLang GDN prefill kernel; ``None`` means use the C++ path."""
-    from . import tilelang_gdn_prefill as tlp
-
-    rows, v_heads, value_dim = int(q.shape[1]), int(v.shape[2]), int(v.shape[3])
-    # The kernel ABI is the flat/graph form: q/k/v drop the leading batch dim
-    # and g/beta are [tokens, v_heads]. All of these are metadata views.
-    q3 = q.reshape(rows, q.shape[2], q.shape[3])
-    k3 = k.reshape(rows, k.shape[2], k.shape[3])
-    v3 = v.reshape(rows, v_heads, value_dim)
-    g2 = g.reshape(rows, v_heads)
-    beta2 = beta.reshape(rows, v_heads)
-    if not tlp.supported(q3, k3, v3, g2, beta2, state, qsl, grain):
-        return None
-    # The op and its replay dispatch are published by register_primitives();
-    # model setup already ran it, so this is the lru_cache hit.
-    initialize()
-    if not tlp.usable(q3, k3, v3, g2, beta2, state, qsl, grain):
-        return None
-    # The FLA single kernel has blocking cross-task barriers: every task must be
-    # resident.  Keep the native C++ path for batches whose task grid exceeds
-    # the KuPL worker pool (the split-kernel version can support them).
-    num_tasks = (int(qsl.numel()) - 1) * v_heads * (value_dim // grain)
-    workers = int(os.environ.get("KUPL_EXECUTOR_COUNT", "32"))
-    if os.environ.get("TL_KUPL_ASYNC_LAUNCH", "0").lower() in ("1", "true"):
-        workers -= 1
-    if num_tasks > workers:
-        return None
-    try:
-        # Compiling must not leak its own torch calls into the captured graph.
-        with torch._C._DisableTorchDispatch():
-            tlp.prepare(q3, k3, v3, g2, beta2, state, qsl, grain)
-    except Exception as exc:
-        # Keep serving: this shape degrades to the C++ prefill path below.
-        tlp.mark_failed(q3, k3, v3, g2, beta2, state, qsl, grain, exc)
-        return None
-    output = ops.qwen_gdn_prefill_tilelang(
-        q3, k3, v3, g2, beta2, state, qsl, grain, profile_name=profile_name
-    )
-    # The graph path returns O plus the FLA scratch outputs; eager calls return
-    # only O.
-    if isinstance(output, tuple):
-        output = output[0]
-    return output.reshape(1, rows, v_heads, value_dim)
-
-
 class QwenGDNKernel(LinearAttnKernelBase):
     _kunpeng_validate_extend_metadata = True
     _kunpeng_accepts_postconv_base = True
@@ -341,12 +290,14 @@ class QwenGDNKernel(LinearAttnKernelBase):
             and track_state is None
             and track_offsets is None
         ):
-            # The TileLang kernel has no state-tracking entry, so tracking
-            # batches keep the C++ recurrence; everything else runs as one
-            # task-per-(sequence, v_head, slab) launch without a workspace.
-            output = _tilelang_gdn_prefill(
+            # Selection and graph-op invocation live here; the TileLang
+            # operator's flattening, eligibility, compile/cache and dispatch
+            # logic live in tilelang_gdn_prefill.
+            from . import tilelang_gdn_prefill as tlp
+
+            initialize()
+            output = tlp.run_graph_prefill(
                 q, k, v, g, beta, state, query_start_loc,
-                _TILELANG_PREFILL_GRAIN,
                 profile_name=(
                     f"qwen_gdn_prefill_tilelang@M{q.shape[1]}"
                     f"xS{query_start_loc.numel() - 1}"
@@ -511,6 +462,34 @@ class QwenGDNKernel(LinearAttnKernelBase):
         if m < output.shape[1]:
             output[:, m:].zero_()
         return output, state, None
+
+    def prepare_multi_checkpoint(
+        self, q, k, v, g, beta, state, query_start_loc, track_states
+    ):
+        """Prepare the multi-checkpoint TileLang path for graph capture."""
+        if not _TILELANG_PREFILL:
+            return False
+        from . import tilelang_gdn_prefill as tlp
+
+        initialize()
+        return tlp.prepare_graph_multi_checkpoint(
+            q, k, v, g, beta, state, query_start_loc, track_states
+        )
+
+    def extend_multi_checkpoint(
+        self, q, k, v, g, beta, state, query_start_loc, track_states,
+        track_offsets, track_tokens,
+    ):
+        """Run the multi-checkpoint TileLang recurrence; None means fallback."""
+        if not _TILELANG_PREFILL:
+            return None
+        from . import tilelang_gdn_prefill as tlp
+
+        initialize()
+        return tlp.run_eager_multi_checkpoint(
+            q, k, v, g, beta, state, query_start_loc, track_states,
+            track_offsets, track_tokens,
+        )
 
     def target_verify(
         self,
