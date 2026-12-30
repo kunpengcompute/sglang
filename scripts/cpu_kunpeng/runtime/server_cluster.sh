@@ -345,6 +345,49 @@ IB_DEVICE_ALL="roceroh0,roceroh1,roceroh2,roceroh3,roceroh4,roceroh5,roceroh6,ro
     env | sort
 } > "$LOG_ENV_PATH/env_node${NODE_RANK}_$IP.log"
 
+# Optional LD_PRELOAD for the rank server processes only (e.g. kqmalloc).
+# Anything already in LD_PRELOAD is kept after it.
+# Enable by setting either SGLANG_KUNPENG_RANK_LD_PRELOAD (explicit .so path,
+# takes precedence) or KQMALLOC_PATH (install prefix or .so file).  If neither
+# is set, ranks start exactly as before with no LD_PRELOAD injection.
+# Under NUMA duplication each rank prefers its own NUMA-local copy inside
+# dist/sglang_server_tp<N>/_internal/ (the same convention update.sh uses for
+# libkutacc/libkupl), falling back to the resolved shared library path.
+_rank_preload_src=""
+if [[ -n "${SGLANG_KUNPENG_RANK_LD_PRELOAD:-}" ]]; then
+    if [[ -f "$SGLANG_KUNPENG_RANK_LD_PRELOAD" ]]; then
+        _rank_preload_src="$SGLANG_KUNPENG_RANK_LD_PRELOAD"
+    else
+        echo "[$(date +%T)] WARNING: SGLANG_KUNPENG_RANK_LD_PRELOAD=$SGLANG_KUNPENG_RANK_LD_PRELOAD not found; rank LD_PRELOAD disabled" >&2
+    fi
+elif [[ -n "${KQMALLOC_PATH:-}" ]]; then
+    if [[ -f "$KQMALLOC_PATH" ]]; then
+        _rank_preload_src="$KQMALLOC_PATH"
+    else
+        for _cand in \
+            "$KQMALLOC_PATH/lib/libkqmalloc.so" \
+            "$KQMALLOC_PATH/libkqmalloc.so" \
+            "$KQMALLOC_PATH/HIP11/lib/libkqmalloc.so"; do
+            if [[ -f "$_cand" ]]; then
+                _rank_preload_src="$_cand"
+                break
+            fi
+        done
+    fi
+    if [[ -z "$_rank_preload_src" ]]; then
+        echo "[$(date +%T)] WARNING: no libkqmalloc.so found under KQMALLOC_PATH=$KQMALLOC_PATH; rank LD_PRELOAD disabled" >&2
+    fi
+fi
+RANK_PRELOAD_ENV=()
+if [[ -n "$_rank_preload_src" ]]; then
+    _rank_preload="$_rank_preload_src"
+    if [[ -n "${LD_PRELOAD:-}" ]]; then
+        _rank_preload="$_rank_preload:$LD_PRELOAD"
+    fi
+    RANK_PRELOAD_ENV=(env "LD_PRELOAD=$_rank_preload")
+fi
+BASE_RANK_PRELOAD_ENV=("${RANK_PRELOAD_ENV[@]}")
+
 if [[ "$SGLANG_ENABLE_BINARY_LAUNCH" == "1" ]]; then
     # ── Log naming: translate (node index, rank-in-node) into the true
     # (dp, pp, attn-tp) identity so every log file is named after its real rank.
@@ -368,6 +411,18 @@ if [[ "$SGLANG_ENABLE_BINARY_LAUNCH" == "1" ]]; then
     _PP_INTERLEAVE=0
     if [[ "${SGLANG_KUNPENG_PP_LAYOUT:-0}" == "1" || "${SGLANG_KUNPENG_PP_LAYOUT:-0}" == "interleave" ]]; then _PP_INTERLEAVE=1; fi
     for ((RANK_IN_NODE=0; RANK_IN_NODE < (TP_SIZE * PP_SIZE / WORLD_SIZE); RANK_IN_NODE++)); do
+        # Per-rank NUMA-local copy of the rank LD_PRELOAD library (if present).
+        RANK_PRELOAD_ENV=("${BASE_RANK_PRELOAD_ENV[@]}")
+        if [[ "${SGLANG_ENABLE_NUMA_DUPLICATION:-0}" == "1" && -n "$_rank_preload_src" ]]; then
+            _numa_preload="$PYINSTALL_PATH/dist/sglang_server_tp${RANK_IN_NODE}/_internal/$(basename "$_rank_preload_src")"
+            if [[ -f "$_numa_preload" ]]; then
+                _rank_preload="$_numa_preload"
+                if [[ -n "${LD_PRELOAD:-}" ]]; then
+                    _rank_preload="$_rank_preload:$LD_PRELOAD"
+                fi
+                RANK_PRELOAD_ENV=(env "LD_PRELOAD=$_rank_preload")
+            fi
+        fi
         if [[ "$SGLANG_ENABLE_NUMA_DUPLICATION" == "1" ]]; then
             SERVER_BIN="$PYINSTALL_PATH/dist/sglang_server_tp${RANK_IN_NODE}/sglang_server"
             # Point kuccl runtime plugin paths to this rank's NUMA-local copy.
@@ -439,7 +494,8 @@ if [[ "$SGLANG_ENABLE_BINARY_LAUNCH" == "1" ]]; then
 
         _rank_log="${LOG_RUNTIME_PATH}/pp${PP_RANK}_dp${DP_RANK_ACTUAL}_tp${TP_RANK_ACTUAL}_$IP.log"
         export SGLANG_KUNPENG_HICACHE_CPU_OFFSET=$((RANK_IN_NODE * 38 + 17))
-        echo "[$(date +%T)] command: taskset -c $((RANK_IN_NODE * 38 + 20)) $SERVER_BIN ${BASE_ARGS[*]} ${SPECIFIC_ARGS[*]} ${IB_ARGS[*]} --tp-rank-in-node ${RANK_IN_NODE} --port $((30000 + RANK_IN_NODE))" > "$_rank_log"
+        echo "[$(date +%T)] command: ${RANK_PRELOAD_ENV[*]}${RANK_PRELOAD_ENV:+ }taskset -c $((RANK_IN_NODE * 38 + 20)) $SERVER_BIN ${BASE_ARGS[*]} ${SPECIFIC_ARGS[*]} ${IB_ARGS[*]} --tp-rank-in-node ${RANK_IN_NODE} --port $((30000 + RANK_IN_NODE))" > "$_rank_log"
+        "${RANK_PRELOAD_ENV[@]}" \
         taskset -c $((RANK_IN_NODE * 38 + 20)) \
         $SERVER_BIN "${BASE_ARGS[@]}" "${SPECIFIC_ARGS[@]}" "${IB_ARGS[@]}" \
           --tp-rank-in-node ${RANK_IN_NODE} \
@@ -459,7 +515,8 @@ else
         export PYTHONPATH="$KUCCL_PATH:${PYTHONPATH}"
     fi
     _node_log="$LOG_RUNTIME_PATH/${NODE_RANK}_$IP.log"
-    echo "[$(date +%T)] command: python -m sglang.launch_server ${BASE_ARGS[*]} ${SPECIFIC_ARGS[*]} ${IB_ARGS[*]} --port 30000" > "$_node_log"
+    echo "[$(date +%T)] command: ${RANK_PRELOAD_ENV[*]}${RANK_PRELOAD_ENV:+ }python -m sglang.launch_server ${BASE_ARGS[*]} ${SPECIFIC_ARGS[*]} ${IB_ARGS[*]} --port 30000" > "$_node_log"
+    "${RANK_PRELOAD_ENV[@]}" \
     python -m sglang.launch_server "${BASE_ARGS[@]}" "${SPECIFIC_ARGS[@]}" "${IB_ARGS[@]}" \
       --port 30000 \
       >> "$_node_log" 2>&1 &
