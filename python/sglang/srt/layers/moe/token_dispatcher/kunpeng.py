@@ -175,6 +175,22 @@ class _KunpengDispatcherState:
         self.etp_experts_offset: Optional[torch.Tensor] = None
         self.etp_total: Optional[torch.Tensor] = None
         self.etp_seq: Optional[torch.Tensor] = None
+        # ETP down 4K x 2N hybrid split
+        # (SGLANG_KUNPENG_ETP_DOWN_HYBRID_SPLIT, on by default).
+        self.etp_down_hybrid_split: bool = False
+        self.moe_intermediate_size_per_partition: int = 0
+        # [etp_dense_max, 2*inter_shard] int8: pair of gateup shards
+        # (SHM-symmetric so each rank's down GEMM sees its pair's row).
+        self.etp_silu_buf: Optional[torch.Tensor] = None
+        # [etp_dense_max] float: this rank's per-row absmax over its own shard
+        # (SHM-symmetric, read by the partner to derive the shared row scale).
+        self.etp_peak_buf: Optional[torch.Tensor] = None
+        # [etp_dense_max] float: the pair-wide row scale handed to down.
+        self.etp_silu_scale: Optional[torch.Tensor] = None
+        # [etp_dense_max, hidden/2] bf16 SHM: hybrid-split K-partial of this
+        # rank's output half; the fused reduce-scatter reads the K-partials of
+        # a half from their peers' copies.
+        self.etp_down_partial_buf: Optional[torch.Tensor] = None
         # Expert count that parameterizes the C++ slot space (each rank
         # covers num_local_experts experts x comm_size source ranks);
         # C++ derives num_local_experts = num_experts / comm_size from it.
@@ -203,6 +219,7 @@ def _ensure_rdma_initialized(
     max_tokens_per_mb: int,
     num_max_dispatch_tokens_per_rank: int,
     use_static_route: bool,
+    moe_intermediate_size_per_partition: Optional[int] = None,
 ) -> _KunpengDispatcherState:
     """Initialize the process-level RDMA state exactly once.
 
@@ -305,6 +322,37 @@ def _ensure_rdma_initialized(
             state.etp_dense_max = int(
                 os.environ.get("SGLANG_KUNPENG_ETP_DENSE_MAX", str(dense_default))
             )
+            state.etp_down_hybrid_split = (
+                envs.SGLANG_KUNPENG_ETP_DOWN_HYBRID_SPLIT.get()
+            )
+            if state.etp_down_hybrid_split:
+                if state.moe_tp_size % 2 != 0:
+                    raise ValueError(
+                        f"ETP down hybrid split requires an even moe_tp_size "
+                        f"(got {state.moe_tp_size})"
+                    )
+                if not moe_intermediate_size_per_partition:
+                    raise ValueError(
+                        "SGLANG_KUNPENG_ETP_DOWN_HYBRID_SPLIT requires the MoE "
+                        "intermediate size per partition to size the published "
+                        "silu buffer"
+                    )
+                if state.hidden_size % 2 != 0:
+                    raise ValueError(
+                        f"ETP down hybrid split requires an even hidden_size "
+                        f"(got {state.hidden_size})"
+                    )
+                state.moe_intermediate_size_per_partition = int(
+                    moe_intermediate_size_per_partition
+                )
+                logger.info(
+                    "[KunpengMoE] ETP down hybrid split enabled: inter_shard=%d "
+                    "pair_k=%d down_n=%d k_groups=%d",
+                    state.moe_intermediate_size_per_partition,
+                    state.moe_intermediate_size_per_partition * 2,
+                    state.hidden_size // 2,
+                    state.moe_tp_size // 2,
+                )
         state.slot_space_num_experts = (
             state.num_local_experts * state.comm_size
             if state.etp_enabled
@@ -742,13 +790,39 @@ def _init_buffers(state: _KunpengDispatcherState):
             torch.int32, [state.num_local_experts + 1]
         )
         state.etp_total = kernel.create_shm_tensor_kunpeng(torch.int32, [1])
-        # [0] = broadcast sequence (leader writes), [1] = down-GEMM-done
-        # sequence (each rank writes its own), [2] = row-segment reduce-done
-        # sequence (each rank writes its own); monotonic int64 counters.
-        state.etp_seq = kernel.create_shm_tensor_kunpeng(torch.int64, [3])
+        # [0] = broadcast sequence (leader writes).  K-split path:
+        # [1] = down-GEMM-done sequence (each rank writes its own), [2] =
+        # row-segment reduce-done sequence (each rank writes its own), [3] =
+        # whole-reduce-done sequence (leader writes after seeing all segments;
+        # peers wait on it before combine_send reads the leader's moe_down).
+        # Hybrid split: publish reuses [1]/[2] pairwise, the fused
+        # reduce-scatter uses [4] = partial-done, [5] = segment-done,
+        # [6] = all-done.  Monotonic int64, only one path is active per
+        # process.
+        state.etp_seq = kernel.create_shm_tensor_kunpeng(torch.int64, [8])
         # Identity gather index: after the leader's compaction, dense row i is
         # consumed directly as IGEMM input row i.
         state.etp_token_ids_buf = torch.arange(state.etp_dense_max, dtype=torch.int32)
+        if state.etp_down_hybrid_split:
+            # Hybrid down-split buffers.  silu_buf / peak_buf / partial must be
+            # SHM-symmetric (peers write into them); scale is rank-local but
+            # still allocated once here so its address stays stable for graph
+            # capture.
+            inter_shard = state.moe_intermediate_size_per_partition
+            silu_width = inter_shard * 2
+            down_width = state.hidden_size // 2
+            state.etp_silu_buf = kernel.create_shm_tensor_kunpeng(
+                torch.int8, [state.etp_dense_max, silu_width]
+            )
+            state.etp_peak_buf = kernel.create_shm_tensor_kunpeng(
+                torch.float32, [state.etp_dense_max]
+            )
+            state.etp_silu_scale = torch.zeros(
+                state.etp_dense_max, dtype=torch.float32
+            )
+            state.etp_down_partial_buf = kernel.create_shm_tensor_kunpeng(
+                torch.bfloat16, [state.etp_dense_max, down_width]
+            )
 
     logger.info(
         f"[KunpengMoE rank={state.ep_rank}] _init_buffers: "
@@ -811,6 +885,7 @@ class KunpengDispatcher(BaseDispatcher):
         params_dtype: torch.dtype,
         num_max_dispatch_tokens_per_rank: Optional[int] = None,
         use_static_route: Optional[bool] = False,
+        moe_intermediate_size_per_partition: Optional[int] = None,
     ):
         super().__init__()
         self.group = group
@@ -876,6 +951,7 @@ class KunpengDispatcher(BaseDispatcher):
             max_tokens_per_mb=self.max_tokens_per_mb,
             num_max_dispatch_tokens_per_rank=self.num_max_dispatch_tokens_per_rank,
             use_static_route=self.use_static_route,
+            moe_intermediate_size_per_partition=moe_intermediate_size_per_partition,
         )
 
     @KunpengProfiler(depth=2)
