@@ -39,6 +39,7 @@ from sglang.srt.hardware_backend.cpu_kunpeng.index_k_shard import (
     build_shard_tables,
     get_slice_group,
     is_slice_enabled,
+    shard_local_pages,
     slice_group_rank,
 )
 from sglang.srt.hardware_backend.cpu_kunpeng.swap_manager import KunpengSwapManager
@@ -1217,6 +1218,13 @@ class KunpengCpuBackend(AttentionBackend):
                         get_slice_group(),
                         metadata.page_size,
                         slice_group_rank(self.model_runner),
+                        # The shard's local page capacity bounds how many of a
+                        # sequence's pages one rank can own (see build_shard_tables).
+                        shard_local_pages(
+                            forward_batch.token_to_kv_pool.size,
+                            get_slice_group(),
+                            metadata.page_size,
+                        ),
                     )
                     # The scores / merge staging buffers of T4 are allocated
                     # inside the captured forward (nsa_indexer.forward_cpu), so

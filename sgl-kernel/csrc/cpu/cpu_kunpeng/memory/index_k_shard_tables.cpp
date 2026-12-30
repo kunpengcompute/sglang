@@ -42,18 +42,25 @@ constexpr int64_t kShardPadPage = int64_t{1} << 30;
  * This rank owns the logical pages whose physical page satisfies
  * `phys % N == rank` and keeps them at local page `phys / N`.
  *
- * Returns two int32 [batch, ceil(width / N)] tensors:
+ * Returns two int32 [batch, L] tensors, L = min(width, max_local_pages):
  *   local[b, l]  local page of the l-th owned logical page (0 in the padded tail)
  *   pos[b, l]    its GLOBAL logical page index; the padded tail holds
  *                (1 << 30) + l, strictly ascending and above every real page
  * so the local selection order is a restriction of the global one.
+ *
+ * L is NOT ceil(width / N): the paged allocator hands out the lowest free
+ * pages, so under fragmentation a sequence's (distinct) physical pages can
+ * share one residue class mod N -- {1, 9, ..., 73} is 10 distinct pages all
+ * owned by rank 1. The provable bounds are the block table width and the
+ * number of residue-rank pages in the whole pool, which is exactly the
+ * shard's local page capacity max_local_pages (= shard rows / page_size).
  *
  * NOT a graph op: this runs once per decode step in init_forward_metadata,
  * outside the capture, and its outputs are registered as graph INPUTS (same
  * pattern as build_block_table_kunpeng). One pass per row, parallel over rows.
  */
 std::tuple<at::Tensor, at::Tensor> index_k_shard_tables_kunpeng(const at::Tensor &block_table,
-    const at::Tensor &seq_lens, int64_t group_size, int64_t page_size, int64_t rank)
+    const at::Tensor &seq_lens, int64_t group_size, int64_t page_size, int64_t rank, int64_t max_local_pages)
 {
     TORCH_CHECK(block_table.dim() == 2, "index_k_shard_tables_kunpeng: block_table must be 2D [batch, pages], got dim ",
         block_table.dim());
@@ -70,12 +77,14 @@ std::tuple<at::Tensor, at::Tensor> index_k_shard_tables_kunpeng(const at::Tensor
     TORCH_CHECK(page_size > 0, "index_k_shard_tables_kunpeng: page_size must be positive, got ", page_size);
     TORCH_CHECK(rank >= 0 && rank < group_size, "index_k_shard_tables_kunpeng: rank ", rank, " outside [0, ",
         group_size, ")");
+    TORCH_CHECK(max_local_pages >= 1, "index_k_shard_tables_kunpeng: max_local_pages must be positive, got ",
+        max_local_pages);
 
     const int64_t batch = block_table.size(0);
     const int64_t width = block_table.size(1);
     TORCH_CHECK(width < kShardPadPage, "index_k_shard_tables_kunpeng: block_table width ", width,
         " collides with the padding sentinel ", kShardPadPage);
-    const int64_t local_width = (width + group_size - 1) / group_size;
+    const int64_t local_width = std::min(width, max_local_pages);
 
     // local page 0 in the padded tail (never read), pad sentinel in pos_pages
     at::Tensor local = at::zeros({batch, local_width}, block_table.options());
@@ -138,8 +147,11 @@ std::tuple<at::Tensor, at::Tensor> index_k_shard_tables_kunpeng(const at::Tensor
     for (int64_t b = 0; b < batch; ++b) {
         owned_max = std::max(owned_max, owned[static_cast<size_t>(b)]);
     }
+    // Unreachable for a correct req_to_token: a row's pages are distinct and
+    // below the pool's page count, so at most local_width of them can carry
+    // this rank's residue. Tripping it means duplicate / out-of-pool pages.
     TORCH_CHECK(owned_max <= local_width, "index_k_shard_tables_kunpeng: a row owns ", owned_max,
         " pages, more than the local table width ", local_width, " (block table width ", width, ", N=", group_size,
-        ")");
+        ", max_local_pages=", max_local_pages, "): req_to_token has duplicate or out-of-pool pages");
     return {local, pos};
 }
