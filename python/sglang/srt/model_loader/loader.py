@@ -1781,7 +1781,22 @@ class KunpengStateLoader(BaseModelLoader):
                     "the expert-location mapping is non-trivial; load and shard "
                     "the original experts instead."
                 )
-            if moe_tp_size > 1 and trivial_expert_location:
+            # experts_etp{N} holds the K-split w2 layout; under the hybrid
+            # split switch the whole experts are loaded and sliced at runtime
+            # instead, so a stale pre-sharded directory can never be read into
+            # the reshaped params.
+            etp_down_hybrid = envs.SGLANG_KUNPENG_ETP_DOWN_HYBRID_SPLIT.get()
+            if moe_tp_size > 1 and etp_down_hybrid:
+                logger.info(
+                    "KunpengStateLoader: skip ETP pre-sharded weights because "
+                    "SGLANG_KUNPENG_ETP_DOWN_HYBRID_SPLIT is on; load and shard "
+                    "the original experts instead."
+                )
+            if (
+                moe_tp_size > 1
+                and trivial_expert_location
+                and not etp_down_hybrid
+            ):
                 etp_preshard_dir = os.path.join(
                     model_config.model_path, f"experts_etp{moe_tp_size}"
                 )
@@ -1966,6 +1981,10 @@ class KunpengStateLoader(BaseModelLoader):
 
         moe_tp_rank = getattr(moe, "moe_tp_rank", 0)
         moe_tp_size = getattr(moe, "moe_tp_size", 1)
+        # ETP down 4K x 2N hybrid split (default): rank r owns output block
+        # ngroup = r % 2 (hidden/2 rows) and input block kgroup = r // 2
+        # (2*inter_shard cols); see _reshape_w2_for_etp_down_hybrid_split.
+        down_hybrid = envs.SGLANG_KUNPENG_ETP_DOWN_HYBRID_SPLIT.get()
 
         def _etp_shard(short: str, flat: torch.Tensor) -> torch.Tensor:
             """Narrow a full-expert file tensor to this rank's ETP shard."""
@@ -1983,11 +2002,30 @@ class KunpengStateLoader(BaseModelLoader):
                 up = flat[half + start : half + start + ipp]
                 return torch.cat([gate, up], dim=0)
             if short == "w2_weight":
+                if down_hybrid:
+                    # flat: [hidden, inter]; narrow the hidden dim to the
+                    # ngroup half, then the inter dim to the kgroup block.
+                    n_groups = 2
+                    k_groups = moe_tp_size // 2
+                    ngroup = moe_tp_rank % n_groups
+                    kgroup = moe_tp_rank // n_groups
+                    npp = flat.shape[0] // n_groups
+                    kpp = flat.shape[1] // k_groups
+                    return (
+                        flat.narrow(0, ngroup * npp, npp)
+                        .narrow(1, kgroup * kpp, kpp)
+                        .contiguous()
+                    )
                 # flat: [hidden, inter]; narrow the intermediate (input) dim.
                 ipp = flat.shape[1] // moe_tp_size
                 start = moe_tp_rank * ipp
                 return flat.narrow(1, start, ipp)
-            # w2_weight_scale is per hidden output row: not sharded.
+            if short == "w2_weight_scale" and down_hybrid:
+                # per hidden output row: narrowed to the ngroup half.
+                npp = flat.shape[0] // 2
+                ngroup = moe_tp_rank % 2
+                return flat.narrow(0, ngroup * npp, npp)
+            # w2_weight_scale is per hidden output row: not sharded (K split).
             return flat
 
         for file_key, full_tensor in data.items():

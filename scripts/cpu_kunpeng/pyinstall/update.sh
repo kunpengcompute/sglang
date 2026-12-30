@@ -69,6 +69,40 @@ fi
 KUTACC_SO="$KUTACC_PATH/lib/libkutacc.so.25.1.RC1"
 KUPL_SO="$KUPL_PATH/lib/libkupl.so.1"
 
+# Optional kqmalloc .so: sync only when explicitly enabled by either
+# SGLANG_KUNPENG_RANK_LD_PRELOAD or KQMALLOC_PATH.  If neither is set, the
+# existing per-rank copies are left untouched.
+UPDATE_KQMALLOC=false
+KQMALLOC_SO=""
+_rank_preload_src="${SGLANG_KUNPENG_RANK_LD_PRELOAD:-}"
+if [ -n "$_rank_preload_src" ]; then
+    if [ -f "$_rank_preload_src" ]; then
+        KQMALLOC_SO="$_rank_preload_src"
+    else
+        echo "[update] WARNING: SGLANG_KUNPENG_RANK_LD_PRELOAD=$_rank_preload_src not found; kqmalloc update will be skipped"
+    fi
+elif [ -n "${KQMALLOC_PATH:-}" ]; then
+    if [ -f "$KQMALLOC_PATH" ]; then
+        KQMALLOC_SO="$KQMALLOC_PATH"
+    else
+        for _cand in \
+            "$KQMALLOC_PATH/lib/libkqmalloc.so" \
+            "$KQMALLOC_PATH/libkqmalloc.so" \
+            "$KQMALLOC_PATH/HIP11/lib/libkqmalloc.so"; do
+            if [ -f "$_cand" ]; then
+                KQMALLOC_SO="$_cand"
+                break
+            fi
+        done
+    fi
+    if [ -z "$KQMALLOC_SO" ]; then
+        echo "[update] WARNING: no libkqmalloc.so found under KQMALLOC_PATH=$KQMALLOC_PATH; kqmalloc update will be skipped"
+    fi
+fi
+if [ -n "$KQMALLOC_SO" ]; then
+    UPDATE_KQMALLOC=true
+fi
+
 # Returns 0 if update is needed, 1 otherwise. Sets the N*_DIRTY flags so the
 # copy loop below only copies components that were actually changed.
 NSGLANG=false
@@ -77,6 +111,7 @@ NKUTACC=false
 NKUPL=false
 NKUCCL=false
 NTORCH=false
+NKQMALLOC=false
 
 check_if_update_needed() {
     if [ ! -f "$MARKER_FILE" ]; then
@@ -87,6 +122,7 @@ check_if_update_needed() {
         NKUPL="${UPDATE_KUPL}"
         NKUCCL="${UPDATE_KUCCL}"
         NTORCH="${UPDATE_TORCH}"
+        NKQMALLOC="${UPDATE_KQMALLOC}"
         return 0
     fi
     local needed=1
@@ -103,6 +139,10 @@ check_if_update_needed() {
     if [ "${UPDATE_KUPL}" = "true" ] && [ -f "$KUPL_SO" ] && \
        ! cmp -s "$KUPL_SO" "$PYINSTALL_PATH/dist/sglang_server_tp0/_internal/libkupl.so.1"; then
         NKUPL=true; needed=0
+    fi
+    if [ "${UPDATE_KQMALLOC}" = "true" ] && [ -n "$KQMALLOC_SO" ] && [ -f "$KQMALLOC_SO" ] && \
+       ! cmp -s "$KQMALLOC_SO" "$PYINSTALL_PATH/dist/sglang_server_tp0/_internal/$(basename "$KQMALLOC_SO")"; then
+        NKQMALLOC=true; needed=0
     fi
     if [ "${UPDATE_KUCCL}" = "true" ] && [ -n "$KUCCL_SO" ]; then
         NKUCCL=true; needed=0
@@ -171,6 +211,9 @@ for i in $(seq 0 15); do
         fi
         if [ "${NKUPL}" = "true" ]; then
             swap_file "$KUPL_SO" "$PYINSTALL_PATH/dist/sglang_server_tp$i/_internal/libkupl.so.1"
+        fi
+        if [ "${NKQMALLOC}" = "true" ]; then
+            swap_file "$KQMALLOC_SO" "$PYINSTALL_PATH/dist/sglang_server_tp$i/_internal/$(basename "$KQMALLOC_SO")"
         fi
         if [ "${NKUCCL}" = "true" ]; then
             mkdir -p "$PYINSTALL_PATH/dist/sglang_server_tp$i/_internal/kuccl"

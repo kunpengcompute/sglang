@@ -663,6 +663,14 @@ class KunpengMoE(FusedMoE):
             **kwargs,
         )
         self.is_prefill = os.environ.get("IS_PREFILL", "1") == "1"
+        # ETP down 4K x 2N hybrid split (default): reshaped w2 /
+        # w2_weight_scale before the loader fills them.  Rank r owns output
+        # columns [ngroup*hidden/2, ... + hidden/2) and input columns
+        # [kgroup*2*inter_shard, ...] with kgroup = r // 2, ngroup = r % 2
+        # -> [hidden/2, 2*inter_shard].  Set
+        # SGLANG_KUNPENG_ETP_DOWN_HYBRID_SPLIT=0 for the original K split.
+        if self.moe_tp_size > 1 and envs.SGLANG_KUNPENG_ETP_DOWN_HYBRID_SPLIT.get():
+            self._reshape_w2_for_etp_down_hybrid_split()
         # Shared-experts output produced during the dispatch send/recv gap
         # when a shared_experts_fn callback is supplied to forward().
         self._shared_output: Optional[torch.Tensor] = None
@@ -688,6 +696,36 @@ class KunpengMoE(FusedMoE):
             for s in range(self.num_fused_shared_experts)
         ]
         set_layer_deployment(self.layer_id, routed_ids + shared_ids)
+
+    def _reshape_w2_for_etp_down_hybrid_split(self) -> None:
+        """Re-shape the down-proj params for the 4K x 2N hybrid ETP split.
+
+        Rank r = (kgroup = r // 2, ngroup = r % 2) owns down output columns
+        [ngroup * hidden/2, ... + hidden/2) and down input columns
+        [kgroup * 2*inter_shard, ... + 2*inter_shard).  K split layout is w2
+        [num_local, hidden, inter/moe_tp], scale [num_local, hidden]; hybrid
+        layout is w2 [num_local, hidden/2, 2*inter_shard], scale
+        [num_local, hidden/2].  The loader slices the whole-expert files with
+        the matching (ngroup, kgroup) ranges.
+        """
+        w2 = self.w2_weight
+        num_local, hidden, inter_shard = w2.shape
+        hidden_n = hidden // 2
+        inter_k = inter_shard * 2
+        w2.data = torch.empty((num_local, hidden_n, inter_k), dtype=w2.dtype)
+        scale = getattr(self, "w2_weight_scale", None)
+        if scale is not None:
+            shape = list(scale.shape)
+            shape[1] = hidden_n
+            scale.data = torch.empty(tuple(shape), dtype=scale.dtype)
+        logger.info(
+            "KunpengMoE layer %s: ETP down hybrid split, w2 %s -> [%d, %d, %d]",
+            self.layer_id,
+            tuple((num_local, hidden, inter_shard)),
+            num_local,
+            hidden_n,
+            inter_k,
+        )
 
     @KunpengProfiler(depth=1)
     def forward(
@@ -752,6 +790,23 @@ class KunpengMoE(FusedMoE):
         num_local_experts = self.num_local_experts
         max_dispatch_tokens = dispatch_output.max_dispatch_tokens_per_rank
         inter_dim = w13_weight.shape[1] // 2
+        dispatcher_state = _KunpengDispatcherState.get()
+        # Hybrid split (SGLANG_KUNPENG_ETP_DOWN_HYBRID_SPLIT, default on): each
+        # rank's down consumes a published pair of gateup shards
+        # (K = 2 * inter_dim) and owns half of the hidden columns
+        # (N = hidden / 2); a fused reduce-scatter then sums the K-partials of
+        # each half into the leader's rows.  Off = original K split
+        # (K = inter_dim, N = hidden) followed by moe_etp_reduce.
+        etp_down_hybrid = (
+            dispatcher_state.etp_enabled
+            and dispatcher_state.etp_down_hybrid_split
+        )
+        if etp_down_hybrid:
+            down_n = hidden // 2
+            down_k = inter_dim * 2
+        else:
+            down_n = hidden
+            down_k = inter_dim
         if _KunpengDispatcherState.get().etp_enabled:
             # ETP: the group's dense received rows are bounded by the global
             # (token, topk) pairs targeting one expert group, compacted by
@@ -810,10 +865,10 @@ class KunpengMoE(FusedMoE):
                 fusedmoe_fixed_size, inter_dim * 2, hidden
             )[2]
             down_tile_k = torch.ops.sgl_kernel.igemm_find_optimal_tiling_plan(
-                fusedmoe_fixed_size, hidden, inter_dim
+                fusedmoe_fixed_size, down_n, down_k
             )[2]
             self._gateup_blocks_in_k = hidden // gateup_tile_k
-            self._down_blocks_in_k = inter_dim // down_tile_k
+            self._down_blocks_in_k = down_k // down_tile_k
         tmpy_gateup = kunpeng.alloc_buffer(
             fusedmoe_fixed_size * inter_dim * self._gateup_blocks_in_k,
             dtype=torch.float32,
@@ -868,34 +923,57 @@ class KunpengMoE(FusedMoE):
         t_gateup_end = time.perf_counter()
 
         # 2) SiLU + mul + quantize
-        moe_silu_int8 = kunpeng.alloc_buffer(
-            recv_dense_size * inter_dim, dtype=torch.int8, alignment=align_1k
-        ).view(recv_dense_size, inter_dim)
-        moe_silu_scale = kunpeng.alloc_buffer(
-            recv_dense_size, dtype=torch.float32, alignment=align_1k
-        ).view(recv_dense_size, 1)
-
         t_silu_start = time.perf_counter()
-        kunpeng.moe_silu_mul_quant_kunpeng(
-            moe_gateup,
-            moe_silu_int8,
-            moe_silu_scale,
-            dispatch_output.recv_experts_offset,
-        )
+        if etp_down_hybrid:
+            # Hybrid split: exchange row peaks / quantized shards with the
+            # interleaved gateup partner (2k <-> 2k+1) under ONE pairwise sync
+            # round and a shared row scale; each rank then holds the pair's
+            # 2*inter_shard int8 row.
+            kunpeng.moe_etp_silu_quant_publish_pair_kunpeng(
+                moe_gateup,
+                dispatch_output.recv_experts_offset,
+                dispatcher_state.etp_silu_buf,
+                dispatcher_state.etp_peak_buf,
+                dispatcher_state.etp_silu_scale,
+                dispatcher_state.etp_seq,
+                dispatcher_state.moe_tp_size,
+            )
+            moe_silu_int8 = dispatcher_state.etp_silu_buf
+            moe_silu_scale = dispatcher_state.etp_silu_scale
+        else:
+            moe_silu_int8 = kunpeng.alloc_buffer(
+                recv_dense_size * inter_dim, dtype=torch.int8, alignment=align_1k
+            ).view(recv_dense_size, inter_dim)
+            moe_silu_scale = kunpeng.alloc_buffer(
+                recv_dense_size, dtype=torch.float32, alignment=align_1k
+            ).view(recv_dense_size, 1)
+            kunpeng.moe_silu_mul_quant_kunpeng(
+                moe_gateup,
+                moe_silu_int8,
+                moe_silu_scale,
+                dispatch_output.recv_experts_offset,
+            )
         t_silu_end = time.perf_counter()
 
         # 3) down GEMM
         tmpx_down = kunpeng.alloc_buffer(
-            fusedmoe_fixed_size * inter_dim, dtype=torch.int8, alignment=align_512k
+            fusedmoe_fixed_size * down_k, dtype=torch.int8, alignment=align_512k
         )
         tmpy_down = kunpeng.alloc_buffer(
-            fusedmoe_fixed_size * hidden * self._down_blocks_in_k // 2,
+            fusedmoe_fixed_size * down_n * self._down_blocks_in_k // 2,
             dtype=torch.float32,
             alignment=align_512k,
         )
         tmp_scales_down = kunpeng.alloc_buffer(
             fusedmoe_fixed_size * 4, dtype=torch.float32, alignment=align_1k
         )
+        # Hybrid split writes a [rows, hidden/2] K-partial into its SHM
+        # partial buffer; K split writes the partial sum straight into
+        # moe_down as before.
+        if etp_down_hybrid:
+            down_out = dispatcher_state.etp_down_partial_buf
+        else:
+            down_out = moe_down
 
         t_down_start = time.perf_counter()
         kunpeng.igemm_fusedmoe_down_kunpeng(
@@ -905,7 +983,7 @@ class KunpengMoE(FusedMoE):
             self.w2_weight_scale,
             dispatch_output.recv_token_ids_buf,
             dispatch_output.recv_experts_offset,
-            moe_down,
+            down_out,
             tmpx_down,
             tmpy_down,
             tmp_scales_down,
@@ -921,20 +999,34 @@ class KunpengMoE(FusedMoE):
                 profile_name="moe_comm_barrier_kunpeng@down"
             )
 
-        # ETP: each rank's down output is a partial sum over its 1/moe_tp_size
-        # of the intermediate dim.  Reduce the moe_tp_size partials onto the
-        # group leader's moe_down (node-local SHM), which is the buffer
-        # combine_send reads; peers return immediately after publishing.
+        # ETP: hand the leader's moe_down (the only buffer combine_send reads)
+        # the group's down output.  K split: each rank's down output is a
+        # partial sum over its 1/moe_tp_size of the intermediate dim, so the
+        # moe_tp_size partials are reduced onto the leader.  Hybrid split: the
+        # fused reduce-scatter sums the K-partials of each half into the
+        # leader's rows.
         etp_state = _KunpengDispatcherState.get()
         if etp_state.etp_enabled:
             t_etp_reduce_start = time.perf_counter()
-            kunpeng.moe_etp_reduce_kunpeng(
-                moe_down,
-                etp_state.etp_total,
-                etp_state.etp_seq,
-                hidden,
-                etp_state.moe_tp_size,
-            )
+            if etp_state.etp_down_hybrid_split:
+                # K reduce of the two output halves' partials, writing
+                # straight into the leader's row-major moe_down (no scatter).
+                kunpeng.moe_etp_down_reduce_scatter_kunpeng(
+                    etp_state.etp_down_partial_buf,
+                    moe_down,
+                    etp_state.etp_total,
+                    etp_state.etp_seq,
+                    hidden,
+                    etp_state.moe_tp_size,
+                )
+            else:
+                kunpeng.moe_etp_reduce_kunpeng(
+                    moe_down,
+                    etp_state.etp_total,
+                    etp_state.etp_seq,
+                    hidden,
+                    etp_state.moe_tp_size,
+                )
             t_etp_reduce_end = time.perf_counter()
             if envs.SGLANG_KUNPENG_PROFILE.get():
                 logger.info(

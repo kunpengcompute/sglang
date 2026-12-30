@@ -27,6 +27,13 @@ void moe_etp_dispatch_share_kunpeng(at::Tensor packed_recv_x, at::Tensor token_i
 void moe_etp_reduce_kunpeng(at::Tensor moe_down, at::Tensor etp_total, at::Tensor etp_seq,
                             int64_t hidden, int64_t moe_tp_size);
 
+void moe_etp_silu_quant_publish_pair_kunpeng(at::Tensor gateup, at::Tensor experts_offset, at::Tensor silu_buf,
+                                             at::Tensor peak_buf, at::Tensor scale_buf, at::Tensor etp_seq,
+                                             int64_t moe_tp_size);
+
+void moe_etp_down_reduce_scatter_kunpeng(at::Tensor partial, at::Tensor moe_down, at::Tensor etp_total,
+                                         at::Tensor etp_seq, int64_t hidden, int64_t moe_tp_size);
+
 void etp_remap_topk_ids_kunpeng(at::Tensor topk_ids, at::Tensor topk_ids_index_buf,
                                 int64_t num_tokens, int64_t topk, int64_t num_local_experts,
                                 int64_t moe_tp_size);
@@ -38,6 +45,14 @@ static KernelRegistrar _r_moe_etp_dispatch_share(
 static KernelRegistrar _r_moe_etp_reduce(
     "moe_etp_reduce_kunpeng",
     make_dispatch_v<decltype(&moe_etp_reduce_kunpeng), &moe_etp_reduce_kunpeng>);
+
+static KernelRegistrar _r_moe_etp_silu_quant_publish_pair(
+    "moe_etp_silu_quant_publish_pair_kunpeng",
+    make_dispatch_v<decltype(&moe_etp_silu_quant_publish_pair_kunpeng), &moe_etp_silu_quant_publish_pair_kunpeng>);
+
+static KernelRegistrar _r_moe_etp_down_reduce_scatter(
+    "moe_etp_down_reduce_scatter_kunpeng",
+    make_dispatch_v<decltype(&moe_etp_down_reduce_scatter_kunpeng), &moe_etp_down_reduce_scatter_kunpeng>);
 
 static KernelRegistrar _r_etp_remap_topk_ids(
     "etp_remap_topk_ids_kunpeng",

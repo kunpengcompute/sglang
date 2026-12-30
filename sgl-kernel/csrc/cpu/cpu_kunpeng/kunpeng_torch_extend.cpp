@@ -445,6 +445,13 @@ void moe_etp_dispatch_share_kunpeng(at::Tensor packed_recv_x, at::Tensor token_i
 void moe_etp_reduce_kunpeng(at::Tensor moe_down, at::Tensor etp_total, at::Tensor etp_seq,
                             int64_t hidden, int64_t moe_tp_size);
 
+void moe_etp_silu_quant_publish_pair_kunpeng(at::Tensor gateup, at::Tensor experts_offset, at::Tensor silu_buf,
+                                             at::Tensor peak_buf, at::Tensor scale_buf, at::Tensor etp_seq,
+                                             int64_t moe_tp_size);
+
+void moe_etp_down_reduce_scatter_kunpeng(at::Tensor partial, at::Tensor moe_down, at::Tensor etp_total,
+                                         at::Tensor etp_seq, int64_t hidden, int64_t moe_tp_size);
+
 void etp_remap_topk_ids_kunpeng(at::Tensor topk_ids, at::Tensor topk_ids_index_buf,
                                 int64_t num_tokens, int64_t topk, int64_t num_local_experts,
                                 int64_t moe_tp_size);
@@ -1312,6 +1319,19 @@ TORCH_LIBRARY_FRAGMENT(sgl_kernel, m)
         "Tensor(a!) moe_down, Tensor etp_total, Tensor(b!) etp_seq, "
         "int hidden, int moe_tp_size) -> ()");
     m.impl("moe_etp_reduce_kunpeng", moe_etp_reduce_kunpeng);
+
+    m.def(
+        "moe_etp_silu_quant_publish_pair_kunpeng("
+        "Tensor(a!) gateup, Tensor experts_offset, Tensor(b!) silu_buf, "
+        "Tensor(c!) peak_buf, Tensor(d!) scale_buf, Tensor(e!) etp_seq, "
+        "int moe_tp_size) -> ()");
+    m.impl("moe_etp_silu_quant_publish_pair_kunpeng", moe_etp_silu_quant_publish_pair_kunpeng);
+
+    m.def(
+        "moe_etp_down_reduce_scatter_kunpeng("
+        "Tensor partial, Tensor(a!) moe_down, Tensor etp_total, "
+        "Tensor(b!) etp_seq, int hidden, int moe_tp_size) -> ()");
+    m.impl("moe_etp_down_reduce_scatter_kunpeng", moe_etp_down_reduce_scatter_kunpeng);
 
     m.def(
         "etp_remap_topk_ids_kunpeng("

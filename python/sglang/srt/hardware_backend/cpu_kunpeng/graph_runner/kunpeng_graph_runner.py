@@ -2377,6 +2377,12 @@ class KunpengGraphRunner:
                 "etp_experts_offset",
                 "etp_total",
                 "etp_seq",
+                # ETP down hybrid-split buffers; None unless the hybrid path
+                # is enabled.
+                "etp_silu_buf",
+                "etp_peak_buf",
+                "etp_silu_scale",
+                "etp_down_partial_buf",
             ):
                 t = getattr(state, attr, None)
                 if t is not None:

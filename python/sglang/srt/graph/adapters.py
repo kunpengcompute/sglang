@@ -899,6 +899,36 @@ def _setup_etp_remap_topk_ids_kunpeng():
     register_op("etp_remap_topk_ids_kunpeng", shape_infer, eager_fn)
 
 
+def _setup_moe_etp_silu_quant_publish_pair_kunpeng():
+    def shape_infer(
+        gateup, experts_offset, silu_buf, peak_buf, scale_buf, etp_seq, moe_tp_size
+    ):
+        return []
+
+    def eager_fn(
+        gateup, experts_offset, silu_buf, peak_buf, scale_buf, etp_seq, moe_tp_size
+    ):
+        torch.ops.sgl_kernel.moe_etp_silu_quant_publish_pair_kunpeng(
+            gateup, experts_offset, silu_buf, peak_buf, scale_buf, etp_seq, moe_tp_size
+        )
+        return None
+
+    register_op("moe_etp_silu_quant_publish_pair_kunpeng", shape_infer, eager_fn)
+
+
+def _setup_moe_etp_down_reduce_scatter_kunpeng():
+    def shape_infer(partial, moe_down, etp_total, etp_seq, hidden, moe_tp_size):
+        return []
+
+    def eager_fn(partial, moe_down, etp_total, etp_seq, hidden, moe_tp_size):
+        torch.ops.sgl_kernel.moe_etp_down_reduce_scatter_kunpeng(
+            partial, moe_down, etp_total, etp_seq, hidden, moe_tp_size
+        )
+        return None
+
+    register_op("moe_etp_down_reduce_scatter_kunpeng", shape_infer, eager_fn)
+
+
 def _setup_kupl_sdma_memcpy_chunked():
     def shape_infer(
         dst,
@@ -2175,6 +2205,8 @@ def setup():
     _setup_moe_etp_dispatch_share_kunpeng()
     _setup_moe_etp_reduce_kunpeng()
     _setup_etp_remap_topk_ids_kunpeng()
+    _setup_moe_etp_silu_quant_publish_pair_kunpeng()
+    _setup_moe_etp_down_reduce_scatter_kunpeng()
 
 
 setup()

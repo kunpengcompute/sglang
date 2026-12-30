@@ -598,6 +598,15 @@ class Envs:
     SGLANG_ENABLE_BINARY_LAUNCH = EnvBool(True)
     SGLANG_KUNPENG_RDMA_ALLGATHER = EnvBool(True)
     SGLANG_KUNPENG_MAX_SEQ_NUM = EnvInt(128)
+    # ETP down 4K x 2N hybrid split (default on): rank r = (kgroup = r // 2,
+    # ngroup = r % 2) owns down output columns [ngroup * hidden/2, ...) and
+    # down input columns [kgroup * 2*inter_shard, ...).  The interleaved gateup
+    # pair (2k, 2k+1) exchanges row peaks / quantized shards with one pairwise
+    # sync and a shared row scale; the K-partials of a half are reduced and
+    # scattered into the leader's rows by one fused op.
+    # Set SGLANG_KUNPENG_ETP_DOWN_HYBRID_SPLIT=0 for the original K-split +
+    # etp_reduce path.
+    SGLANG_KUNPENG_ETP_DOWN_HYBRID_SPLIT = EnvBool(True)
     # Decode-only per-microbatch request cap (0 = use SGLANG_KUNPENG_MAX_SEQ_NUM).
     # The DP/MLP-sync path requires MAX_SEQ_NUM >= 8, so a smaller decode mb
     # (e.g. 1 request per mb for PP tests) must use this separate knob.

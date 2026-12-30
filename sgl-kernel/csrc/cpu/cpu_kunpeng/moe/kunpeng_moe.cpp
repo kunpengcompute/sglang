@@ -15,12 +15,15 @@
  */
 
 #include <torch/extension.h>
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <cstdlib>
 #include <iostream>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <vector>
 #include <optional>
 #include <unordered_map>
@@ -1561,9 +1564,9 @@ void moe_etp_reduce_kunpeng(at::Tensor moe_down, at::Tensor etp_total, at::Tenso
     TORCH_CHECK(moe_down.is_contiguous() && etp_seq.is_contiguous(),
                 "ETP shared buffers must be contiguous");
     TORCH_CHECK(moe_down.scalar_type() == at::kBFloat16, "moe_down must be bfloat16");
-    TORCH_CHECK(etp_seq.numel() >= 3,
-                "etp_seq needs 3 counters (bcast / gemm-done / segment-done); "
-                "update the token_dispatcher allocation");
+    TORCH_CHECK(etp_seq.numel() >= 4,
+                "etp_seq needs 4 counters (bcast / gemm-done / segment-done / "
+                "reduce-done); update the token_dispatcher allocation");
 
     const int intra_rank = get_intra_node_rank();
     const int group_base = intra_rank - (intra_rank % moe_tp_size);
@@ -1642,8 +1645,12 @@ void moe_etp_reduce_kunpeng(at::Tensor moe_down, at::Tensor etp_total, at::Tenso
         }
     });
 
-    // Segment done.  Only the leader must observe every segment before
-    // returning (combine_send reads its full moe_down); peers may proceed.
+    // Segment done.  Every rank's combine_send consumes the LEADER's shared
+    // moe_down (the only fully summed copy), so a peer must not return before
+    // the leader has observed all segments -- otherwise it can read a segment
+    // another rank has not written yet (rare decode divergence).  Leader
+    // publishes "reduce done" on slot 3 and peers wait for it, which gives a
+    // release/acquire chain: peer write -> peer slot2 -> leader slot3 -> peer read.
     __atomic_store_n(etp_seq.data_ptr<int64_t>() + 2, seq, __ATOMIC_RELEASE);
     if (is_leader) {
         for (int p = 1; p < moe_tp_size; ++p) {
@@ -1651,5 +1658,286 @@ void moe_etp_reduce_kunpeng(at::Tensor moe_down, at::Tensor etp_total, at::Tenso
             get_peer_shm_baseptr(group_base + p, etp_seq.data_ptr<int64_t>(), (void **)&peer_seq);
             etp_spin_until(reinterpret_cast<volatile int64_t *>(peer_seq + 2), seq);
         }
+        __atomic_store_n(etp_seq.data_ptr<int64_t>() + 3, seq, __ATOMIC_RELEASE);
+    } else {
+        int64_t *leader_seq = nullptr;
+        get_peer_shm_baseptr(group_base, etp_seq.data_ptr<int64_t>(), (void **)&leader_seq);
+        etp_spin_until(reinterpret_cast<volatile int64_t *>(leader_seq + 3), seq);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers for the ETP down hybrid split.
+// ---------------------------------------------------------------------------
+
+static int64_t g_etp_publish_calls = 0;
+
+// Phase 1 of kutacc::silu_mul_scales: computes silu(gate)*up in fp32, keeps
+// the bf16-rounded product in the up half (the value kutacc quantizes from)
+// and returns the row absmax measured on the fp32 products.
+static inline float etp_silu_mul_row_peak(bfloat16_t *gateup_row, int64_t inter_shard)
+{
+    const int64_t step = svcnth();
+    const int64_t half_step = svcntw();
+    const svbfloat16_t zero_b = svdup_bf16(0);
+    bfloat16_t *gate = gateup_row;
+    bfloat16_t *up = gateup_row + inter_shard;
+    svfloat32_t absmax = svdup_f32(0.0f);
+    for (int64_t i = 0; i < inter_shard; i += step) {
+        const svbool_t pg = svwhilelt_b16(i, inter_shard);
+        const svbfloat16_t g = svld1(pg, &gate[i]);
+        const svbfloat16_t u = svld1(pg, &up[i]);
+        const svbool_t p0 = svwhilelt_b32(i, inter_shard);
+        const svbool_t p1 = svwhilelt_b32(i + half_step, inter_shard);
+        svfloat32_t g0 = svreinterpret_f32(svzip1(zero_b, g));
+        svfloat32_t g1 = svreinterpret_f32(svzip2(zero_b, g));
+        const svfloat32_t e0 = kmath::fast_exp(p0, svneg_x(p0, g0));
+        const svfloat32_t e1 = kmath::fast_exp(p1, svneg_x(p1, g1));
+        g0 = svdiv_x(p0, g0, svadd_x(p0, e0, 1));
+        g1 = svdiv_x(p1, g1, svadd_x(p1, e1, 1));
+        const svfloat32_t u0 = svreinterpret_f32(svzip1(zero_b, u));
+        const svfloat32_t u1 = svreinterpret_f32(svzip2(zero_b, u));
+        g0 = svmul_x(p0, g0, u0);
+        g1 = svmul_x(p1, g1, u1);
+        absmax = svmax_m(p0, absmax, svabs_x(p0, g0));
+        absmax = svmax_m(p1, absmax, svabs_x(p1, g1));
+        svst1(pg, &up[i], svuzp1(svcvt_bf16_x(p0, g0), svcvt_bf16_x(p1, g1)));
+    }
+    float max = svmaxv(svptrue_b32(), absmax);
+    // kutacc's row-level fallback: a non-finite row peak quantizes to zeros.
+    if (!std::isfinite(max)) max = 0.0f;
+    return max;
+}
+
+// Phase 2 of kutacc::silu_mul_quant_kernel: quantize the bf16 products left
+// by phase 1 with an externally chosen (group-wide) scale.
+static inline void etp_quant_bf16_row(const bfloat16_t *prod, int8_t *out, int64_t width, float quant_scale)
+{
+    const int64_t step = svcnth();
+    const svbfloat16_t zero_b = svdup_bf16(0);
+    for (int64_t i = 0; i < width; i += step) {
+        const svbool_t pg = svwhilelt_b16(i, width);
+        const svbfloat16_t u = svld1(pg, &prod[i]);
+        svfloat32_t u0 = svreinterpret_f32(svzip1(zero_b, u));
+        svfloat32_t u1 = svreinterpret_f32(svzip2(zero_b, u));
+        u0 = svmul_x(svptrue_b32(), u0, quant_scale);
+        u0 = svrintn_x(svptrue_b32(), u0);
+        u1 = svmul_x(svptrue_b32(), u1, quant_scale);
+        u1 = svrintn_x(svptrue_b32(), u1);
+        const svint32_t r0 = svcvt_s32_x(svptrue_b32(), u0);
+        const svint32_t r1 = svcvt_s32_x(svptrue_b32(), u1);
+        svint16_t results = svuzp1(svreinterpret_s16(r0), svreinterpret_s16(r1));
+        results = svmax_x(pg, results, INT8_MIN);
+        results = svmin_x(pg, results, INT8_MAX);
+        svst1b(pg, &out[i], results);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ETP down 4K x 2N hybrid split (SGLANG_KUNPENG_ETP_DOWN_HYBRID_SPLIT, default on)
+//
+// Group rank r = (kgroup = r / 2, ngroup = r % 2) owns:
+//   * gateup intermediate shard r (inter / moe_tp_size columns, unchanged)
+//   * down output columns [ngroup * hidden/2, ... + hidden/2)
+//   * down input columns  [kgroup * 2*inter_shard, ... + 2*inter_shard)
+// The interleaved (rank 2k, rank 2k+1) pair exchanges row peaks and quantized
+// shards so both see the pair's 2*inter_shard intermediate columns with ONE
+// shared row scale; only a pairwise etp_seq round (1 peer) is needed.
+// ---------------------------------------------------------------------------
+
+void moe_etp_silu_quant_publish_pair_kunpeng(at::Tensor gateup,          // [dense_max, 2*inter_shard] bf16
+                                             at::Tensor experts_offset,  // [num_local + 1] int32
+                                             at::Tensor silu_buf,        // [dense_max, 2*inter_shard] int8 (SHM)
+                                             at::Tensor peak_buf,        // [dense_max] float (SHM)
+                                             at::Tensor scale_buf,       // [dense_max] float (local)
+                                             at::Tensor etp_seq,         // int64[>=4]
+                                             int64_t moe_tp_size)
+{
+    TORCH_CHECK(moe_tp_size > 1 && (moe_tp_size % 2) == 0,
+                "moe_etp_silu_quant_publish_pair_kunpeng requires an even moe_tp_size > 1");
+    TORCH_CHECK(gateup.scalar_type() == at::kBFloat16, "gateup must be bfloat16");
+    TORCH_CHECK(silu_buf.scalar_type() == at::kChar, "silu_buf must be int8");
+    TORCH_CHECK(peak_buf.scalar_type() == at::kFloat, "peak_buf must be float32");
+    TORCH_CHECK(scale_buf.scalar_type() == at::kFloat, "scale_buf must be float32");
+    TORCH_CHECK(silu_buf.is_contiguous() && peak_buf.is_contiguous() && scale_buf.is_contiguous() &&
+                    etp_seq.is_contiguous(),
+                "ETP shared buffers must be contiguous");
+    TORCH_CHECK(etp_seq.numel() >= 4, "etp_seq needs 4 counters; update the token_dispatcher allocation");
+
+    const int intra_rank = get_intra_node_rank();
+    const int group_base = intra_rank - (intra_rank % moe_tp_size);
+    const int gid = intra_rank % moe_tp_size;
+    const int partner = gid ^ 1;  // same kgroup, other ngroup
+    const int64_t seq = ++g_etp_publish_calls;
+
+    const int num_local = static_cast<int>(experts_offset.size(0)) - 1;
+    const int64_t total = experts_offset.data_ptr<int32_t>()[num_local];
+    const int64_t inter_shard = gateup.size(1) / 2;
+    const int64_t pair_k = silu_buf.size(1);
+    TORCH_CHECK(pair_k == inter_shard * 2, "ETP pair silu publish: silu_buf width ", pair_k,
+                " != 2 * inter_shard ", inter_shard);
+    TORCH_CHECK(total <= silu_buf.size(0) && total <= peak_buf.size(0) && total <= scale_buf.size(0),
+                "ETP pair silu publish: total rows ", total, " exceed buffer capacity");
+
+    bfloat16_t *gateup_data = reinterpret_cast<bfloat16_t *>(gateup.data_ptr());
+    float *own_peak = peak_buf.data_ptr<float>();
+    int8_t *own_silu = silu_buf.data_ptr<int8_t>();
+    float *scales = scale_buf.data_ptr<float>();
+
+    // Phase 1: own-shard SwiGLU products (bf16-rounded in-place in the up
+    // half, kutacc's contract) + row absmax over this rank's columns.
+    kutacc::parallel_for(0, total, 1, [&](int64_t row_begin, int64_t row_end) {
+        for (int64_t i = row_begin; i < row_end; ++i) {
+            own_peak[i] = etp_silu_mul_row_peak(gateup_data + i * 2 * inter_shard, inter_shard);
+        }
+    });
+
+    float *partner_peak = nullptr;
+    int8_t *partner_silu = nullptr;
+    int64_t *partner_seq = nullptr;
+    get_peer_shm_baseptr(group_base + partner, own_peak, (void **)&partner_peak);
+    get_peer_shm_baseptr(group_base + partner, own_silu, (void **)&partner_silu);
+    get_peer_shm_baseptr(group_base + partner, etp_seq.data_ptr<int64_t>(), (void **)&partner_seq);
+
+    // Publish own peak and wait for the partner's: both derive ONE shared row
+    // scale so the pair's two shards share a single activation scale.
+    __atomic_store_n(etp_seq.data_ptr<int64_t>() + 1, seq, __ATOMIC_RELEASE);
+    etp_spin_until(reinterpret_cast<volatile int64_t *>(partner_seq + 1), seq);
+
+    // Phase 2: pair-wide row scale, quantize the own shard and write it into
+    // both buffers at this rank's shard column slot (gid % 2).
+    const int64_t col_off = static_cast<int64_t>(gid & 1) * inter_shard;
+    kutacc::parallel_for(0, total, 1, [&](int64_t row_begin, int64_t row_end) {
+        for (int64_t i = row_begin; i < row_end; ++i) {
+            const float own = own_peak[i];
+            const float other = partner_peak[i];
+            const float pmax = other > own ? other : own;
+            float quant_scale = 0.0f;
+            float online_scale = 1.0f;
+            if (pmax != 0.0f) {
+                quant_scale = 127.0f / pmax;
+                online_scale = pmax / 127.0f;
+                if (online_scale == 0.0f) online_scale = std::numeric_limits<float>::denorm_min();
+            }
+            scales[i] = online_scale;
+            int8_t *own_dst = own_silu + i * pair_k + col_off;
+            if (quant_scale == 0.0f) {
+                std::fill_n(own_dst, inter_shard, int8_t{0});
+            } else {
+                etp_quant_bf16_row(gateup_data + i * 2 * inter_shard + inter_shard, own_dst, inter_shard,
+                                   quant_scale);
+            }
+            memcpy(partner_silu + i * pair_k + col_off, own_dst, inter_shard);
+        }
+    });
+
+    // Publish the quantized shard and wait for the partner's write into this
+    // rank's buffer before the down GEMM reads the pair's 2*inter_shard row.
+    __atomic_store_n(etp_seq.data_ptr<int64_t>() + 2, seq, __ATOMIC_RELEASE);
+    etp_spin_until(reinterpret_cast<volatile int64_t *>(partner_seq + 2), seq);
+}
+
+static int64_t g_etp_hybrid_reduce_calls = 0;
+
+// 4-way K reduce of the 4K x 2N hybrid partials with a fused scatter into the
+// leader's rows: group rank r = (kgroup = r / 2, ngroup = r % 2) owns row
+// segment kgroup and sums the k_groups = moe_tp_size / 2 partials of its
+// ngroup half (ranks ngroup + 2*pk) directly into the leader's moe_down at
+// column ngroup * hidden/2 with row stride hidden.
+void moe_etp_down_reduce_scatter_kunpeng(at::Tensor partial,  // [dense_max, hidden/2] bf16 (SHM)
+                                         at::Tensor moe_down,  // [dense_max, hidden] bf16 (leader's is target)
+                                         at::Tensor etp_total, at::Tensor etp_seq, int64_t hidden,
+                                         int64_t moe_tp_size)
+{
+    TORCH_CHECK(moe_tp_size > 1 && (moe_tp_size % 2) == 0,
+                "moe_etp_down_reduce_scatter_kunpeng requires an even moe_tp_size > 1");
+    TORCH_CHECK(partial.scalar_type() == at::kBFloat16, "partial must be bfloat16");
+    TORCH_CHECK(moe_down.scalar_type() == at::kBFloat16, "moe_down must be bfloat16");
+    TORCH_CHECK(partial.is_contiguous() && moe_down.is_contiguous() && etp_seq.is_contiguous(),
+                "ETP shared buffers must be contiguous");
+    TORCH_CHECK(etp_seq.numel() >= 8,
+                "etp_seq needs 8 counters for the hybrid reduce; update the token_dispatcher allocation");
+
+    const int intra_rank = get_intra_node_rank();
+    const int group_base = intra_rank - (intra_rank % moe_tp_size);
+    const int gid = intra_rank % moe_tp_size;
+    const int ngroup = gid & 1;   // output hidden half
+    const int kgroup = gid >> 1;  // K partial index inside the half
+    const int k_groups = static_cast<int>(moe_tp_size / 2);
+    const bool is_leader = (gid == 0);
+    const int64_t seq = ++g_etp_hybrid_reduce_calls;
+    const int64_t total = etp_total.data_ptr<int32_t>()[0];
+    const int64_t n_cols = partial.size(1);
+    TORCH_CHECK(n_cols * 2 == hidden, "ETP hybrid reduce: partial width ", n_cols, " x 2 != hidden ", hidden);
+
+    // Publish my partial (slot 4), then wait for the K peers of my half.
+    __atomic_store_n(etp_seq.data_ptr<int64_t>() + 4, seq, __ATOMIC_RELEASE);
+
+    bfloat16_t *mine = reinterpret_cast<bfloat16_t *>(partial.data_ptr());
+    bfloat16_t *dst = nullptr;
+    if (is_leader) {
+        dst = reinterpret_cast<bfloat16_t *>(moe_down.data_ptr());
+    } else {
+        get_peer_shm_baseptr(group_base, moe_down.data_ptr(), (void **)&dst);
+    }
+    std::vector<bfloat16_t *> srcs(k_groups, nullptr);
+    for (int pk = 0; pk < k_groups; ++pk) {
+        const int rank_p = ngroup + 2 * pk;
+        if (rank_p == gid) {
+            srcs[pk] = mine;
+        } else {
+            get_peer_shm_baseptr(group_base + rank_p, partial.data_ptr(), (void **)&srcs[pk]);
+        }
+    }
+    for (int pk = 0; pk < k_groups; ++pk) {
+        const int rank_p = ngroup + 2 * pk;
+        if (rank_p == gid) continue;
+        int64_t *peer_seq = nullptr;
+        get_peer_shm_baseptr(group_base + rank_p, etp_seq.data_ptr<int64_t>(), (void **)&peer_seq);
+        etp_spin_until(reinterpret_cast<volatile int64_t *>(peer_seq + 4), seq);
+    }
+
+    const int64_t chunk = (total + k_groups - 1) / k_groups;
+    int64_t seg_begin = static_cast<int64_t>(kgroup) * chunk;
+    int64_t seg_end = seg_begin + chunk;
+    if (seg_begin > total) seg_begin = total;
+    if (seg_end > total) seg_end = total;
+
+    kutacc::parallel_for(seg_begin, seg_end, 1, [&](int64_t row_begin, int64_t row_end) {
+        const int64_t vec_bf16 = svcnth();
+        const svbool_t ptrue32 = svptrue_b16();
+        const svbfloat16_t sve_zero = svdup_bf16(0.0f);
+        for (int64_t i = row_begin; i < row_end; ++i) {
+            bfloat16_t *row = dst + i * hidden + ngroup * n_cols;
+            for (int64_t d = 0; d < n_cols; d += vec_bf16) {
+                const svbool_t pred = svwhilelt_b16((uint64_t)d, (uint64_t)n_cols);
+                svfloat32_t acc0 = svdup_f32(0.0f);
+                svfloat32_t acc1 = svdup_f32(0.0f);
+                for (int pk = 0; pk < k_groups; ++pk) {
+                    const bfloat16_t *src = srcs[pk] + i * n_cols + d;
+                    const svbfloat16_t v = svldnt1(pred, src);
+                    acc0 = svadd_m(pred, acc0, svreinterpret_f32(svzip1(sve_zero, v)));
+                    acc1 = svadd_m(pred, acc1, svreinterpret_f32(svzip2(sve_zero, v)));
+                }
+                const svbfloat16_t out = svuzp1(svcvt_bf16_x(ptrue32, acc0), svcvt_bf16_x(ptrue32, acc1));
+                svstnt1(pred, row + d, out);
+            }
+        }
+    });
+
+    // Segment done (slot 5) -> leader collects all -> all-done (slot 6); the
+    // chain keeps every rank from returning before its partial buffer is dead.
+    __atomic_store_n(etp_seq.data_ptr<int64_t>() + 5, seq, __ATOMIC_RELEASE);
+    if (is_leader) {
+        for (int p = 1; p < moe_tp_size; ++p) {
+            int64_t *peer_seq = nullptr;
+            get_peer_shm_baseptr(group_base + p, etp_seq.data_ptr<int64_t>(), (void **)&peer_seq);
+            etp_spin_until(reinterpret_cast<volatile int64_t *>(peer_seq + 5), seq);
+        }
+        __atomic_store_n(etp_seq.data_ptr<int64_t>() + 6, seq, __ATOMIC_RELEASE);
+    } else {
+        int64_t *leader_seq = nullptr;
+        get_peer_shm_baseptr(group_base, etp_seq.data_ptr<int64_t>(), (void **)&leader_seq);
+        etp_spin_until(reinterpret_cast<volatile int64_t *>(leader_seq + 6), seq);
     }
 }

@@ -224,6 +224,14 @@ export SGLANG_DISABLE_RADIX_CACHE=0  # 1 = append --disable-radix-cache to serve
 export SGLANG_ENABLE_OVERLAP=0
 export SGLANG_ENABLE_OVERLAP_TRACE=0
 export SGLANG_ENABLE_KUCCL=0  # set to 1 to use kuccl backend instead of gloo
+
+# kqmalloc allocator defaults (inert unless a rank preload is requested):
+# set SGLANG_KUNPENG_RANK_LD_PRELOAD=<libkqmalloc.so> or KQMALLOC_PATH=<install
+# prefix / .so file> in the user env to enable rank-only LD_PRELOAD; leaving
+# both unset keeps the original behavior with no preload.
+export KQMALLOC_ALIGNMENT="${KQMALLOC_ALIGNMENT:-16}"
+export KQMALLOC_USE_THP="${KQMALLOC_USE_THP:-1}"
+
 # Kunpeng SHM pool
 export SGLANG_KUNPENG_ENABLE_SHM_FENCE=0
 export KUPL_SHM_TYPE=sls

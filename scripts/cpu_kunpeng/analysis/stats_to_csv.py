@@ -32,15 +32,25 @@
 #   k=3.5, at most 10% dropped). --run-outlier-ratio R switches the global
 #   fallback to a fixed ratio, and --run-filter MODE[@BS]=R|off|auto
 #   overrides individual groups. Without these flags nothing is dropped.
+#   Prefill modes (EXTEND/MIXED/SPLIT_PREFILL) are never filtered unless
+#   explicitly overridden with --run-filter: a prefill request is split into
+#   several chunk forwards whose cost trends with the prefix length, and with
+#   MTP the same EXTEND group also mixes target prefill with draft
+#   prefill-extend, so dropping individual chunks is biased.
+#   A (forward_mode, batch_size) group holding several captured graphs (e.g.
+#   MTP target prefill vs draft prefill-extend) is split per graph by its
+#   op-name signature into separate groups labelled EXTEND[target] /
+#   EXTEND[draft].
 
 import argparse
+import bisect
 import glob
 import json
 import os
 import re
 import statistics
 from collections import defaultdict
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from itertools import zip_longest
 
 _decoder = json.JSONDecoder()
@@ -184,6 +194,7 @@ def to_csv(
     filter_enabled=False,
     run_outlier_ratio=None,
     run_filters=None,
+    run_keep=None,
 ):
     # Pool ALL runs per (forward_mode, batch_size) across the whole file via
     # load_stage_file + merge_stats. The same key may appear in several
@@ -191,7 +202,7 @@ def to_csv(
     # old per-segment implementation keyed op_stats/op_order by (mode, bs),
     # so later segments silently overwrote earlier ones with the same key.
     # merge_stats also drops each graph's first (warmup) run.
-    group_order, groups = load_stage_file(input_path, split_shapes)
+    group_order, groups = load_stage_file(input_path, split_shapes, run_keep)
     filter_log = []
     results = merge_stats(
         [(group_order, groups)],
@@ -233,38 +244,6 @@ def to_csv(
     _write_filter_log(output_path, filter_log)
 
 
-def load_stage_file(path, split_shapes=False):
-    """Parse one profile jsonl into per-(mode, bs) run lists.
-
-    Returns (group_order, groups):
-      group_order: first-appearance order of (forward_mode, batch_size) keys
-      groups: {(mode, bs): [run, ...]}, run = [(op_name, dur_us), ...]
-    """
-    group_order = []
-    groups = {}
-    cur_key = None
-    cur_run = None
-    norm = _make_norm_fn(split_shapes)
-
-    def close_run():
-        # Keep empty runs too so run counts stay aligned across stages.
-        if cur_run is not None and cur_key is not None:
-            groups.setdefault(cur_key, []).append(cur_run)
-
-    for line in open(path):
-        for obj in parse_line_objs(line):
-            if obj.get("_type") == "meta":
-                close_run()
-                cur_key = (obj.get("forward_mode", "unknown"), obj.get("batch_size"))
-                if cur_key not in groups:
-                    group_order.append(cur_key)
-                cur_run = []
-            elif obj.get("_type") == "op" and cur_run is not None:
-                cur_run.append((norm(obj["name"]), obj["dur_ns"] / 1000.0))
-    close_run()
-    return group_order, groups
-
-
 def _run_graph_signature(run):
     """Op-name sequence identifying the captured graph a run came from.
 
@@ -277,6 +256,94 @@ def _run_graph_signature(run):
     draft prefill-extend's warmup run.
     """
     return tuple(name for name, _ in run)
+
+
+def _graph_tag(mode, sig, idx, used):
+    """Display label for one captured graph inside a multi-graph group."""
+    if mode in PREFILL_MODES:
+        # Target prefill runs the GDN layers; the draft prefill-extend only
+        # has its single full-attention layer.
+        tag = "target" if any(n.startswith("qwen_gdn_prefill") for n in sig) else "draft"
+    else:
+        tag = f"g{idx + 1}"
+    if tag in used:
+        n = 2
+        while f"{tag}#{n}" in used:
+            n += 1
+        tag = f"{tag}#{n}"
+    used.add(tag)
+    return tag
+
+
+def load_stage_file(path, split_shapes=False, run_keep=None):
+    """Parse one profile jsonl into per-group run lists.
+
+    Returns (group_order, groups):
+      group_order: first-appearance order of the group keys
+      groups: {key: [run, ...]}, run = [(op_name, dur_us), ...]
+      run_keep: optional callable(meta_dict) -> bool. Metas returning False are
+                dropped together with their ops (used by --running to keep only
+                forwards whose real #running-req matches).
+
+    Runs are keyed by (forward_mode, batch_size); when that group holds
+    several captured graphs (MTP records target prefill and draft
+    prefill-extend both as EXTEND/bs1), the runs are clustered by their
+    op-name signature (_run_graph_signature) and each graph gets its own
+    key ``f"{mode}[{tag}]"`` (EXTEND[target] / EXTEND[draft]).  Single-graph
+    groups keep the plain (mode, bs) key.
+    """
+    raw_runs = []  # [(mode, bs, sig, run), ...] in appearance order
+    cur_key = None
+    cur_run = None
+    norm = _make_norm_fn(split_shapes)
+
+    def close_run():
+        # Keep empty runs too so run counts stay aligned across stages.
+        if cur_run is not None and cur_key is not None:
+            raw_runs.append((cur_key[0], cur_key[1], _run_graph_signature(cur_run), cur_run))
+
+    for line in open(path):
+        for obj in parse_line_objs(line):
+            if obj.get("_type") == "meta":
+                close_run()
+                cur_key = (obj.get("forward_mode", "unknown"), obj.get("batch_size"))
+                if run_keep is not None and not run_keep(obj):
+                    cur_run = None
+                    continue
+                cur_run = []
+            elif obj.get("_type") == "op" and cur_run is not None:
+                cur_run.append((norm(obj["name"]), obj["dur_ns"] / 1000.0))
+    close_run()
+
+    # Cluster each (mode, bs) group by graph signature; only groups holding
+    # more than one graph are split into labelled keys.
+    sigs_by_group = {}
+    for mode, bs, sig, _ in raw_runs:
+        sigs_by_group.setdefault((mode, bs), {})
+        if sig not in sigs_by_group[(mode, bs)]:
+            sigs_by_group[(mode, bs)][sig] = len(sigs_by_group[(mode, bs)])
+    sig_tags = {}
+    multi = set()
+    for (mode, bs), sig_index in sigs_by_group.items():
+        if len(sig_index) < 2:
+            continue
+        multi.add((mode, bs))
+        used = set()
+        for sig, idx in sig_index.items():
+            sig_tags[(mode, bs, sig)] = _graph_tag(mode, sig, idx, used)
+
+    group_order = []
+    groups = {}
+    seen_keys = set()
+    for mode, bs, sig, run in raw_runs:
+        key = (mode, bs)
+        if key in multi:
+            key = (f"{mode}[{sig_tags[(mode, bs, sig)]}]", bs)
+        if key not in seen_keys:
+            seen_keys.add(key)
+            group_order.append(key)
+        groups.setdefault(key, []).append(run)
+    return group_order, groups
 
 
 def _run_totals(stage_runs):
@@ -315,10 +382,30 @@ def _pick_runs(totals, ratio):
     return keep, dropped, median_us
 
 
+# Output order of forward modes within one batch-size block: prefill first,
+# then the MTP target verify, the draft extend and finally the draft decode
+# steps.  Unknown modes keep their first-appearance order after these.
+_MODE_ORDER = {
+    "EXTEND": 0,
+    "MIXED": 1,
+    "TARGET_VERIFY": 2,
+    "DRAFT_EXTEND": 3,
+    "DRAFT_EXTEND_V2": 4,
+    "decode": 5,
+    "DECODE": 5,
+}
+
+
 def _bs_sort_key(key):
-    """Order groups by batch size ascending (groups without a batch size last)."""
+    """Order groups by batch size ascending, then by forward-mode order
+    (prefill -> TARGET_VERIFY -> DRAFT_EXTEND -> decode; groups without a
+    batch size last)."""
     bs = key[1]
-    return (bs is None, bs if bs is not None else 0)
+    mode = key[0]
+    # Multi-graph groups carry a label suffix, e.g. "EXTEND[target]".
+    base_mode = mode.partition("[")[0] if isinstance(mode, str) else mode
+    mode_rank = _MODE_ORDER.get(base_mode, len(_MODE_ORDER) + 1)
+    return (bs is None, bs if bs is not None else 0, mode_rank)
 
 
 # Adaptive run filter: keep runs within median +- k * 1.4826 * MAD, where MAD
@@ -330,6 +417,14 @@ AUTO_MAD_K = 3.5
 AUTO_MAX_DROP_FRAC = 0.1
 # Fallback ratio used when MAD is zero (more than half the runs are identical).
 AUTO_FALLBACK_RATIO = 0.1
+# Prefill modes skipped by whole-run outlier filtering by default: a prefill
+# request is split into several chunk forwards whose cost trends with the
+# prefix length (and MTP records target prefill and draft prefill-extend under
+# the same EXTEND group), so dropping individual chunks is biased.  An
+# explicit --run-filter MODE=B|auto still enables filtering for them.
+PREFILL_MODES = frozenset({"EXTEND", "MIXED", "SPLIT_PREFILL"})
+# Decode-side modes (decode / TARGET_VERIFY / DRAFT_EXTEND ...) keep the
+# original per-round filtering behavior.
 
 
 def _pick_runs_mad(totals, k=AUTO_MAD_K, max_drop_frac=AUTO_MAX_DROP_FRAC):
@@ -392,10 +487,14 @@ def _resolve_filter(key, filter_enabled, run_outlier_ratio, run_filters):
     When enabled without a ratio, the adaptive MAD rule applies.
     """
     mode, bs = key
-    for probe in ((mode, bs), (mode, None)):
+    # Multi-graph groups carry a label suffix, e.g. "EXTEND[target]".
+    base_mode = mode.partition("[")[0] if isinstance(mode, str) else mode
+    for probe in ((mode, bs), (mode, None), (base_mode, bs), (base_mode, None)):
         if probe in run_filters:
             return run_filters[probe]
     if not filter_enabled:
+        return "off"
+    if base_mode in PREFILL_MODES:
         return "off"
     return run_outlier_ratio if run_outlier_ratio is not None else "auto"
 
@@ -708,6 +807,7 @@ def merge_to_csv(
     filter_enabled=False,
     run_outlier_ratio=None,
     run_filters=None,
+    run_keep=None,
 ):
     """Merge per-stage profile files into a side-by-side stats csv."""
     profiler_dir = (
@@ -734,7 +834,7 @@ def merge_to_csv(
 
     stages = []
     for file_path in files:
-        group_order, groups = load_stage_file(file_path, split_shapes)
+        group_order, groups = load_stage_file(file_path, split_shapes, run_keep)
         stages.append((group_order, groups))
 
     # Write the summary CSV to the current working directory instead of the
@@ -825,6 +925,30 @@ def _parse_split_shapes(values, parser=None):
     return ShapeSplitPolicy(patterns=ordered)
 
 
+def _load_running_timeline(log_path, tz_hours=8.0):
+    """Parse a decode rank log into a sorted [(epoch_ns, running_req), ...].
+
+    Log timestamps are naive local time; ``tz_hours`` fixes their offset
+    (default +8, the cluster's CST) so they compare with the profile meta's
+    epoch-ns ``ts_ns``.
+    """
+    tz = timezone(timedelta(hours=tz_hours))
+    ts_re = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})")
+    run_re = re.compile(r"\] Decode batch, #running-req: (\d+)")
+    out = []
+    for line in open(log_path, errors="ignore"):
+        m = ts_re.match(line)
+        if not m:
+            continue
+        r = run_re.search(line)
+        if not r:
+            continue
+        dt = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=tz)
+        out.append((int(dt.timestamp() * 1e9), int(r.group(1))))
+    out.sort()
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Convert Kunpeng graph profile jsonl(s) into stats csv. "
@@ -862,10 +986,12 @@ def main():
     parser.add_argument(
         "--run-outlier",
         action="store_true",
-        help="enable whole-run outlier filtering; with no other filter "
-        "option every group uses the adaptive median+-k*MAD rule "
-        "(k=3.5, at most 10%% of runs dropped). Without this flag (or "
-        "--run-outlier-ratio / --run-filter) nothing is dropped.",
+        help="enable whole-run outlier filtering for decode-side groups; with "
+        "no other filter option every group uses the adaptive median+-k*MAD "
+        "rule (k=3.5, at most 10%% of runs dropped). Prefill groups "
+        "(EXTEND/MIXED/SPLIT_PREFILL) are left unfiltered unless overridden "
+        "with --run-filter; pass MODE=auto/off to change that. Without this "
+        "flag (or --run-outlier-ratio / --run-filter) nothing is dropped.",
     )
     parser.add_argument(
         "--run-outlier-ratio",
@@ -886,6 +1012,37 @@ def main():
         "'TARGET_VERIFY@8=0.5', 'decode=off', 'DRAFT_EXTEND=auto'. An exact "
         "MODE@BS entry wins over a MODE-only entry, which wins over "
         "--run-outlier-ratio. 'off' disables filtering for that group.",
+    )
+    parser.add_argument(
+        "--running-log",
+        default=None,
+        metavar="LOG",
+        help="decode rank log (pp0_dp0_tp0_*.log) used to recover the real "
+        "#running-req of each forward; required by --running",
+    )
+    parser.add_argument(
+        "--running",
+        type=int,
+        default=None,
+        metavar="N",
+        help="keep only runs whose real #running-req == N (read from "
+        "--running-log). Needed because the profile jsonl only records the "
+        "padded graph batch shape (bs is padded up to 8), so low-load and "
+        "saturated forwards look identical.",
+    )
+    parser.add_argument(
+        "--running-tol-ms",
+        type=float,
+        default=3000.0,
+        help="max delay (ms) between a meta ts and the log line written when "
+        "that forward finishes (default: 3000)",
+    )
+    parser.add_argument(
+        "--log-tz-hours",
+        type=float,
+        default=8.0,
+        help="timezone offset of the decode log's naive timestamps "
+        "(default: 8 = CST)",
     )
     ns = parser.parse_args()
     inputs = ns.inputs
@@ -925,6 +1082,38 @@ def main():
         ns.run_outlier or run_outlier_ratio is not None or bool(run_filters)
     )
 
+    # Optional real-load filter: the profile jsonl only holds the graph's
+    # padded batch shape (bs is always padded up to 8), so the real
+    # #running-req must come from the decode rank log. Each meta's ts_ns is
+    # matched to the first 'Decode batch' line at/after it (the log line is
+    # written when that forward finishes).
+    run_keep = None
+    run_match = None
+    if ns.running is not None:
+        if not ns.running_log:
+            parser.error("--running requires --running-log <decode rank log>")
+        timeline = _load_running_timeline(ns.running_log, ns.log_tz_hours)
+        if not timeline:
+            parser.error(f"no 'Decode batch' lines parsed from {ns.running_log}")
+        times = [t for t, _ in timeline]
+        tol_ns = int(ns.running_tol_ms * 1e6)
+        want = ns.running
+        run_match = {"total": 0, "matched": 0, "kept": 0}
+
+        def run_keep(meta):
+            ts = meta.get("ts_ns")
+            run_match["total"] += 1
+            if ts is None:
+                return False
+            i = bisect.bisect_left(times, ts)
+            if i >= len(times) or times[i] - ts > tol_ns:
+                return False
+            run_match["matched"] += 1
+            if timeline[i][1] == want:
+                run_match["kept"] += 1
+                return True
+            return False
+
     if len(inputs) == 2 and inputs[1].lstrip("-").isdigit():
         merge_to_csv(
             inputs[0],
@@ -934,6 +1123,7 @@ def main():
             filter_enabled=filter_enabled,
             run_outlier_ratio=run_outlier_ratio,
             run_filters=run_filters,
+            run_keep=run_keep,
         )
     elif 2 <= len(inputs) <= 3:
         to_csv(
@@ -944,12 +1134,28 @@ def main():
             filter_enabled=filter_enabled,
             run_outlier_ratio=run_outlier_ratio,
             run_filters=run_filters,
+            run_keep=run_keep,
         )
     else:
         parser.error(
             "expected either <profiler_dir_or_jsonl> <tp_rank> "
             "or <in.jsonl> <out.csv> [batch_size]"
         )
+
+    if run_match is not None:
+        total = run_match["total"]
+        pct = 100.0 * run_match["matched"] / total if total else 0.0
+        print(
+            f"[running] meta runs={total} matched_to_log={run_match['matched']} "
+            f"({pct:.1f}%) kept(#running-req=={ns.running})={run_match['kept']}"
+        )
+        if pct < 90:
+            print(
+                "[running][warn] only {:.1f}% of runs matched the decode log; the "
+                "log is throttled/incomplete, so the filter is unreliable. "
+                "Raise decode_log_interval coverage or record running_reqs in the "
+                "profile meta instead.".format(pct)
+            )
 
 
 if __name__ == "__main__":
